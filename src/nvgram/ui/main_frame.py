@@ -12,7 +12,13 @@ import wx.adv
 import wx.dataview as dv
 
 from nvgram.core.event_bus import EventBus
-from nvgram.core.events import CallStateChanged, ChatFoldersUpdated, ChatUpdated, NewMessageReceived
+from nvgram.core.events import (
+    CallStateChanged,
+    ChatFoldersUpdated,
+    ChatUpdated,
+    NewMessageReceived,
+    SpeechAnnounceRequested,
+)
 from nvgram.media.audio_service import AudioService
 from nvgram.media.call_service import CallService
 from nvgram.services.auth_service import AuthService
@@ -284,11 +290,15 @@ class MainFrame(wx.Frame):
         if code == wx.WXK_ESCAPE and self._conv_panel.IsShown():
             self._show_chat_list()
             return
+        if event.ControlDown() and code in (ord("K"), ord("F")):
+            # Search is reachable from a conversation too: a keyboard-only user
+            # should not have to back out to the chat list first.
+            if self._conv_panel.IsShown():
+                self._show_chat_list()
+            self._search_ctrl.SetFocus()
+            self._search_ctrl.SelectAll()
+            return
         if self._chats_panel.IsShown() and event.ControlDown():
-            if code in (ord("K"), ord("F")):
-                self._search_ctrl.SetFocus()
-                self._search_ctrl.SelectAll()
-                return
             if ord("1") <= code <= ord("9"):
                 idx = code - ord("1")
                 if idx < len(self._folder_choices):
@@ -415,8 +425,19 @@ class MainFrame(wx.Frame):
             )
             self._call_dialogs[event.call_id] = dlg
             dlg.Show()
+            # The ringtone alone tells a screen-reader user nothing about who is
+            # calling, so announce the call and put focus on its window.
+            peer = self._client.users.get(event.user_id, {}).get("first_name") or "unknown caller"
+            self._bus.publish_soon(
+                SpeechAnnounceRequested(
+                    f"Calling {peer}" if event.is_outgoing else f"Incoming call from {peer}",
+                    True,
+                )
+            )
+            dlg.Raise()
         elif event.state in ("callStateDiscarded", "callStateError"):
-            self._call_dialogs.pop(event.call_id, None)
+            if self._call_dialogs.pop(event.call_id, None) is not None:
+                self._bus.publish_soon(SpeechAnnounceRequested("Call ended", True))
 
     def _on_new_message_notify(self, event: NewMessageReceived) -> None:
         msg = event.message

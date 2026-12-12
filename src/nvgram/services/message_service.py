@@ -34,6 +34,13 @@ class MessageService:
         return list(res.get("messages", []))
 
     @staticmethod
+    def _topic(topic_id: int) -> dict[str, Any] | None:
+        """TDLib addresses a forum topic with a MessageTopic object."""
+        if topic_id <= 0:
+            return None
+        return {"@type": "messageTopicForum", "forum_topic_id": int(topic_id)}
+
+    @staticmethod
     def _build_send_options(
         schedule_date: int = 0, disable_notification: bool = False
     ) -> dict[str, Any] | None:
@@ -67,7 +74,7 @@ class MessageService:
         payload: dict[str, Any] = {
             "@type": "sendMessage",
             "chat_id": chat_id,
-            "message_thread_id": message_thread_id,
+            "topic_id": self._topic(message_thread_id),
             "input_message_content": {
                 "@type": "inputMessageText",
                 "text": formatted,
@@ -129,7 +136,7 @@ class MessageService:
         payload: dict[str, Any] = {
             "@type": "sendMessage",
             "chat_id": chat_id,
-            "message_thread_id": message_thread_id,
+            "topic_id": self._topic(message_thread_id),
             "input_message_content": content,
         }
         if reply_to_message_id:
@@ -170,7 +177,7 @@ class MessageService:
         payload: dict[str, Any] = {
             "@type": "sendMessage",
             "chat_id": chat_id,
-            "message_thread_id": message_thread_id,
+            "topic_id": self._topic(message_thread_id),
             "input_message_content": {
                 "@type": "inputMessageVoiceNote",
                 "voice_note": {
@@ -203,23 +210,30 @@ class MessageService:
         if correct_option_id is not None:
             poll_type: dict[str, Any] = {
                 "@type": "pollTypeQuiz",
-                "correct_option_id": correct_option_id,
-                "explanation": {"@type": "formattedText", "text": explanation},
+                "correct_option_ids": [int(correct_option_id)],
+                "explanation": {"@type": "formattedText", "text": explanation, "entities": []},
+                "explanation_media": None,
             }
         else:
-            poll_type = {
-                "@type": "pollTypeRegular",
-                "allow_multiple_answers": allows_multiple_answers,
-            }
+            poll_type = {"@type": "pollTypeRegular"}
         return await self._gateway.request(
             {
                 "@type": "sendMessage",
                 "chat_id": chat_id,
                 "input_message_content": {
                     "@type": "inputMessagePoll",
-                    "question": {"@type": "formattedText", "text": question},
-                    "options": [{"@type": "formattedText", "text": opt} for opt in options],
+                    "question": {"@type": "formattedText", "text": question, "entities": []},
+                    "options": [
+                        {
+                            "@type": "inputPollOption",
+                            "text": {"@type": "formattedText", "text": opt, "entities": []},
+                            "media": None,
+                        }
+                        for opt in options
+                    ],
                     "is_anonymous": is_anonymous,
+                    # Multiple answers moved from the poll type onto the poll itself.
+                    "allows_multiple_answers": allows_multiple_answers,
                     "type": poll_type,
                 },
             }
@@ -343,6 +357,7 @@ class MessageService:
                 "chat_id": chat_id,
                 "message_id": message_id,
                 "disable_notification": disable_notification,
+                "only_for_self": False,
             }
         )
 
@@ -376,9 +391,15 @@ class MessageService:
         res = await self._gateway.request(
             {
                 "@type": "searchMessages",
+                "chat_list": {"@type": "chatListMain"},
                 "query": query,
                 "offset": "",
                 "limit": limit,
+                "filter": {"@type": "searchMessagesFilterEmpty"},
+                # null = search every chat type.
+                "chat_type_filter": None,
+                "min_date": 0,
+                "max_date": 0,
             }
         )
         return list(res.get("messages", []))
@@ -464,7 +485,7 @@ class MessageService:
         payload: dict[str, Any] = {
             "@type": "sendInlineQueryResultMessage",
             "chat_id": chat_id,
-            "message_thread_id": message_thread_id,
+            "topic_id": self._topic(message_thread_id),
             "query_id": query_id,
             "result_id": result_id,
             "hide_via_bot": False,

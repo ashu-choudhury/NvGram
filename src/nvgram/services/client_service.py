@@ -19,6 +19,8 @@ from nvgram.core.events import (
     GroupCallUpdated,
     MessageEdited,
     MessageInteractionUpdated,
+    MessageSendFailed,
+    MessageSendSucceeded,
     MessagesDeleted,
     NewMessageReceived,
     SecretChatUpdated,
@@ -213,6 +215,27 @@ class ClientService:
                 msg = data.get("message", {})
                 chat_id = int(msg["chat_id"])
                 await self._bus.publish(NewMessageReceived(chat_id=chat_id, message=msg))
+
+            case "updateMessageSendSucceeded":
+                msg = data.get("message", {})
+                await self._bus.publish(
+                    MessageSendSucceeded(
+                        chat_id=int(msg.get("chat_id", 0)),
+                        old_message_id=int(data.get("old_message_id", 0)),
+                        message=msg,
+                    )
+                )
+
+            case "updateMessageSendFailed":
+                msg = data.get("message", {})
+                err = data.get("error", {})
+                await self._bus.publish(
+                    MessageSendFailed(
+                        chat_id=int(msg.get("chat_id", 0)),
+                        message=msg,
+                        error=str(err.get("message", "send failed")),
+                    )
+                )
 
             case "updateMessageContent":
                 chat_id = int(data["chat_id"])

@@ -21,6 +21,8 @@ from nvgram.core.events import (
     NewMessageReceived,
     SecretChatUpdated,
     UserStatusChanged,
+    MessageSendFailed,
+    MessageSendSucceeded,
 )
 from nvgram.core.tdlib_gateway import TDLibError, TDLibGateway
 from nvgram.services.auth_service import AuthService
@@ -107,6 +109,14 @@ async def test_auth_flow_and_client_updates(tmp_path: Path, monkeypatch) -> None
     bus.subscribe(NewMessageReceived, lambda e: messages.append(e.message["content"]["text"]["text"]), weak=False)
     bus.subscribe(CallStateChanged, lambda e: calls.append(e.state), weak=False)
     bus.subscribe(SecretChatUpdated, lambda e: secret_chats.append(e.secret_chat_id), weak=False)
+    sent_ok: list[tuple[int, int]] = []
+    sent_failed: list[str] = []
+    bus.subscribe(
+        MessageSendSucceeded,
+        lambda e: sent_ok.append((e.old_message_id, int(e.message.get("id", 0)))),
+        weak=False,
+    )
+    bus.subscribe(MessageSendFailed, lambda e: sent_failed.append(e.error), weak=False)
 
     await gateway.start()
     try:
@@ -158,6 +168,26 @@ async def test_auth_flow_and_client_updates(tmp_path: Path, monkeypatch) -> None
         assert messages == ["Hello from TDLib!"]
         assert secret_chats == [77]
         assert calls == ["callStatePending"]
+
+        # 4b. Sending a message: the temporary id is replaced by the real one
+        transport.push(
+            {
+                "@type": "updateMessageSendSucceeded",
+                "old_message_id": -1001,
+                "message": {"id": 2001, "chat_id": 42, "is_outgoing": True},
+            }
+        )
+        transport.push(
+            {
+                "@type": "updateMessageSendFailed",
+                "old_message_id": -1002,
+                "message": {"id": -1002, "chat_id": 42, "is_outgoing": True},
+                "error": {"@type": "error", "code": 400, "message": "CHAT_WRITE_FORBIDDEN"},
+            }
+        )
+        await asyncio.sleep(0.08)
+        assert sent_ok == [(-1001, 2001)]
+        assert sent_failed == ["CHAT_WRITE_FORBIDDEN"]
 
         # 5. Chat positions & Archive sorting
         transport.push({"@type": "updateNewChat", "chat": {"id": 100, "title": "Pinned", "positions": [{"list": {"@type": "chatListMain"}, "order": "200"}]}})

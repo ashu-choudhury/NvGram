@@ -33,6 +33,11 @@ class _ServiceFakeTransport:
         self._loop = loop
         self._incoming = asyncio.Queue()
 
+    def push(self, payload: dict[str, Any]) -> None:
+        """Deliver an unsolicited TDLib update to the gateway."""
+        assert self._loop is not None and self._incoming is not None
+        self._loop.call_soon_threadsafe(self._incoming.put_nowait, json.dumps(payload).encode())
+
     def create_client_id(self) -> int:
         return 1
 
@@ -58,8 +63,29 @@ class _ServiceFakeTransport:
             case "joinVideoChat":
                 # td_api: joinVideoChat ... = Text; text{text:string}
                 resp = {"@type": "text", "text": "{}", "@extra": extra}
-            case "getChatFilters":
-                resp = {"@type": "chatFilters", "chat_filters": [{"id": 2, "title": "Work"}], "@extra": extra}
+            case "importContacts":
+                # td_api: importContacts ... = ImportedContacts; user_ids + importer_count
+                resp = {"@type": "importedContacts", "user_ids": [42], "importer_count": [1], "@extra": extra}
+            case "getChatFolder":
+                resp = {
+                    "@type": "chatFolder",
+                    "name": {"@type": "chatFolderName", "text": {"@type": "formattedText", "text": "Work", "entities": []}, "animate_custom_emoji": False},
+                    "icon": {"@type": "chatFolderIcon", "name": "Custom"},
+                    "color_id": 1,
+                    "is_shareable": False,
+                    "pinned_chat_ids": [],
+                    "included_chat_ids": [10],
+                    "excluded_chat_ids": [],
+                    "exclude_muted": False,
+                    "exclude_read": False,
+                    "exclude_archived": False,
+                    "include_contacts": False,
+                    "include_non_contacts": False,
+                    "include_bots": False,
+                    "include_groups": False,
+                    "include_channels": False,
+                    "@extra": extra,
+                }
             case "getForumTopics":
                 resp = {"@type": "forumTopics", "topics": [{"info": {"name": "General"}}], "@extra": extra}
             case "getGroupsInCommon":
@@ -108,9 +134,39 @@ async def test_chat_message_secret_settings_and_multicall(tmp_path: Path) -> Non
 
     await gateway.start()
     try:
-        # ChatService: folders, forum topics, common groups, support
+        # ChatService: folders arrive through updateChatFolders and are cached
+        transport.push(
+            {
+                "@type": "updateChatFolders",
+                "chat_folders": [
+                    {
+                        "id": 2,
+                        "name": {
+                            "@type": "chatFolderName",
+                            "text": {"@type": "formattedText", "text": "Work", "entities": []},
+                            "animate_custom_emoji": False,
+                        },
+                        "icon": {"@type": "chatFolderIcon", "name": "Custom"},
+                        "color_id": 0,
+                        "is_shareable": False,
+                        "has_my_invite_links": False,
+                    }
+                ],
+                "main_chat_list_position": 0,
+                "are_tags_enabled": False,
+            }
+        )
+        await asyncio.sleep(0.05)
         folders = await chats.get_chat_folders()
-        assert folders[0]["title"] == "Work"
+        assert folders[0]["name"]["text"]["text"] == "Work"
+        # Writing a folder must use chatFolder.name/icon, not the removed title field
+        await chats.create_chat_folder("Work", [10])
+        create_req = [r for r in transport.sent if r.get("@type") == "createChatFolder"][-1]
+        assert "name" in create_req["folder"] and "title" not in create_req["folder"]
+        assert create_req["folder"]["icon"] == {"@type": "chatFolderIcon", "name": "Custom"}
+        await chats.edit_chat_folder(2, "Work", [10])
+        edit_req = [r for r in transport.sent if r.get("@type") == "editChatFolder"][-1]
+        assert edit_req["folder"]["icon"] == {"@type": "chatFolderIcon", "name": "Custom"}
         topics = await chats.get_forum_topics(10)
         assert topics[0]["info"]["name"] == "General"
         common = await chats.get_common_groups(user_id=42)

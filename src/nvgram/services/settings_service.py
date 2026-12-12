@@ -104,7 +104,18 @@ class SettingsService:
 
     async def optimize_storage(self, ttl_seconds: int = 604800) -> dict[str, Any]:
         return await self._gateway.request(
-            {"@type": "optimizeStorage", "ttl": ttl_seconds}
+            {
+                "@type": "optimizeStorage",
+                "size": 0,
+                "ttl": ttl_seconds,
+                "count": 0,
+                "immunity_delay": 0,
+                "file_types": [],
+                "chat_ids": [],
+                "exclude_chat_ids": [],
+                "return_deleted_file_statistics": False,
+                "chat_limit": 0,
+            }
         )
 
     async def get_proxies(self) -> list[dict[str, Any]]:
@@ -122,14 +133,18 @@ class SettingsService:
         return await self._gateway.request(
             {
                 "@type": "addProxy",
-                "server": server,
-                "port": port,
-                "enable": enable,
-                "type": {
-                    "@type": "proxyTypeSocks5",
-                    "username": username,
-                    "password": password,
+                "proxy": {
+                    "@type": "proxy",
+                    "server": server,
+                    "port": port,
+                    "type": {
+                        "@type": "proxyTypeSocks5",
+                        "username": username,
+                        "password": password,
+                    },
                 },
+                "enable": enable,
+                "comment": "",
             }
         )
 
@@ -144,15 +159,19 @@ class SettingsService:
         return await self._gateway.request(
             {
                 "@type": "addProxy",
-                "server": server,
-                "port": port,
-                "enable": enable,
-                "type": {
-                    "@type": "proxyTypeHttp",
-                    "username": username,
-                    "password": password,
-                    "http_only": False,
+                "proxy": {
+                    "@type": "proxy",
+                    "server": server,
+                    "port": port,
+                    "type": {
+                        "@type": "proxyTypeHttp",
+                        "username": username,
+                        "password": password,
+                        "http_only": False,
+                    },
                 },
+                "enable": enable,
+                "comment": "",
             }
         )
 
@@ -166,10 +185,14 @@ class SettingsService:
         return await self._gateway.request(
             {
                 "@type": "addProxy",
-                "server": server,
-                "port": port,
+                "proxy": {
+                    "@type": "proxy",
+                    "server": server,
+                    "port": port,
+                    "type": {"@type": "proxyTypeMtproto", "secret": secret},
+                },
                 "enable": enable,
-                "type": {"@type": "proxyTypeMtproto", "secret": secret},
+                "comment": "",
             }
         )
 
@@ -183,7 +206,11 @@ class SettingsService:
         await self._gateway.request({"@type": "removeProxy", "proxy_id": proxy_id})
 
     async def ping_proxy(self, proxy_id: int) -> dict[str, Any]:
-        return await self._gateway.request({"@type": "pingProxy", "proxy_id": proxy_id})
+        """Ping one saved proxy. TDLib wants the proxy object, not its id."""
+        for proxy in await self.get_proxies():
+            if int(proxy.get("id", 0)) == int(proxy_id):
+                return await self._gateway.request({"@type": "pingProxy", "proxy": proxy})
+        raise ValueError(f"Unknown proxy id {proxy_id}")
 
     # --- Own Profile, Blocked Users & 2FA ---
 

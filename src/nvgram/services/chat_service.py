@@ -49,6 +49,8 @@ class ChatService:
             {
                 "@type": "sendChatAction",
                 "chat_id": chat_id,
+                "topic_id": None,
+                "business_connection_id": "",
                 "action": {"@type": action_type},
             }
         )
@@ -74,17 +76,32 @@ class ChatService:
             draft = {
                 "@type": "draftMessage",
                 "reply_to": (
-                    {"@type": "inputMessageReplyToMessage", "message_id": reply_to_message_id}
+                    {
+                        "@type": "inputMessageReplyToMessage",
+                        "message_id": reply_to_message_id,
+                        "quote": None,
+                        "checklist_task_id": 0,
+                        "poll_option_id": "",
+                    }
                     if reply_to_message_id
                     else None
                 ),
-                "input_message_text": {
-                    "@type": "inputMessageText",
-                    "text": {"@type": "formattedText", "text": text},
+                "date": 0,
+                "content": {
+                    "@type": "draftMessageContentText",
+                    "text": {"@type": "formattedText", "text": text, "entities": []},
+                    "link_preview_options": None,
                 },
+                "effect_id": 0,
+                "suggested_post_info": None,
             }
         await self._gateway.request(
-            {"@type": "setChatDraftMessage", "chat_id": chat_id, "draft_message": draft}
+            {
+                "@type": "setChatDraftMessage",
+                "chat_id": chat_id,
+                "topic_id": None,
+                "draft_message": draft,
+            }
         )
 
     async def toggle_chat_pinned(
@@ -134,8 +151,50 @@ class ChatService:
     # --- Chat Folders ---
 
     async def get_chat_folders(self) -> list[dict[str, Any]]:
-        res = await self._gateway.request({"@type": "getChatFilters"})
-        return list(res.get("chat_filters", []))
+        """Return the user's chat folders.
+
+        TDLib has no "list my folders" request: folders arrive once through
+        ``updateChatFolders`` and ClientService caches them, so read that cache
+        instead of the removed ``getChatFilters`` call.
+        """
+        return [dict(folder) for folder in self._client.chat_folders]
+
+    @staticmethod
+    def _chat_folder_payload(
+        title: str,
+        included_chat_ids: list[int],
+        *,
+        include_contacts: bool = False,
+        include_non_contacts: bool = False,
+        include_groups: bool = False,
+        include_channels: bool = False,
+        include_bots: bool = False,
+        exclude_read: bool = False,
+        exclude_muted: bool = False,
+    ) -> dict[str, Any]:
+        """Build a complete ``chatFolder``; TDLib replaces the whole object on edit."""
+        return {
+            "@type": "chatFolder",
+            "name": {
+                "@type": "chatFolderName",
+                "text": {"@type": "formattedText", "text": title, "entities": []},
+                "animate_custom_emoji": False,
+            },
+            "icon": {"@type": "chatFolderIcon", "name": "Custom"},
+            "color_id": 0,
+            "is_shareable": False,
+            "pinned_chat_ids": [],
+            "included_chat_ids": included_chat_ids,
+            "excluded_chat_ids": [],
+            "exclude_muted": exclude_muted,
+            "exclude_read": exclude_read,
+            "exclude_archived": False,
+            "include_contacts": include_contacts,
+            "include_non_contacts": include_non_contacts,
+            "include_bots": include_bots,
+            "include_groups": include_groups,
+            "include_channels": include_channels,
+        }
 
     async def create_chat_folder(
         self,
@@ -153,18 +212,17 @@ class ChatService:
         return await self._gateway.request(
             {
                 "@type": "createChatFolder",
-                "folder": {
-                    "@type": "chatFolder",
-                    "title": {"@type": "chatFolderName", "text": {"@type": "formattedText", "text": title}},
-                    "included_chat_ids": included_chat_ids,
-                    "include_contacts": include_contacts,
-                    "include_non_contacts": include_non_contacts,
-                    "include_groups": include_groups,
-                    "include_channels": include_channels,
-                    "include_bots": include_bots,
-                    "exclude_read": exclude_read,
-                    "exclude_muted": exclude_muted,
-                },
+                "folder": self._chat_folder_payload(
+                    title,
+                    included_chat_ids,
+                    include_contacts=include_contacts,
+                    include_non_contacts=include_non_contacts,
+                    include_groups=include_groups,
+                    include_channels=include_channels,
+                    include_bots=include_bots,
+                    exclude_read=exclude_read,
+                    exclude_muted=exclude_muted,
+                ),
             }
         )
 
@@ -182,27 +240,34 @@ class ChatService:
         exclude_read: bool = False,
         exclude_muted: bool = False,
     ) -> dict[str, Any]:
+        folder = self._chat_folder_payload(
+            title,
+            included_chat_ids,
+            include_contacts=include_contacts,
+            include_non_contacts=include_non_contacts,
+            include_groups=include_groups,
+            include_channels=include_channels,
+            include_bots=include_bots,
+            exclude_read=exclude_read,
+            exclude_muted=exclude_muted,
+        )
+        try:
+            current = await self._gateway.request(
+                {"@type": "getChatFolder", "chat_folder_id": folder_id}
+            )
+        except Exception:
+            current = {}
+        if current.get("icon"):
+            folder["icon"] = current["icon"]
+        folder["color_id"] = int(current.get("color_id", 0) or 0)
         return await self._gateway.request(
-            {
-                "@type": "editChatFolder",
-                "chat_folder_id": folder_id,
-                "folder": {
-                    "@type": "chatFolder",
-                    "title": {"@type": "chatFolderName", "text": {"@type": "formattedText", "text": title}},
-                    "included_chat_ids": included_chat_ids,
-                    "include_contacts": include_contacts,
-                    "include_non_contacts": include_non_contacts,
-                    "include_groups": include_groups,
-                    "include_channels": include_channels,
-                    "include_bots": include_bots,
-                    "exclude_read": exclude_read,
-                    "exclude_muted": exclude_muted,
-                },
-            }
+            {"@type": "editChatFolder", "chat_folder_id": folder_id, "folder": folder}
         )
 
     async def delete_chat_folder(self, folder_id: int) -> None:
-        await self._gateway.request({"@type": "deleteChatFolder", "chat_folder_id": folder_id})
+        await self._gateway.request(
+            {"@type": "deleteChatFolder", "chat_folder_id": folder_id, "leave_chat_ids": []}
+        )
 
     # --- Forum Topics ---
 
@@ -217,9 +282,12 @@ class ChatService:
                 "@type": "getForumTopics",
                 "chat_id": chat_id,
                 "query": query,
+                "icon_custom_emoji_id": 0,
+                "exclude_open": False,
+                "exclude_closed": False,
                 "offset_date": 0,
                 "offset_message_id": 0,
-                "offset_message_thread_id": 0,
+                "offset_forum_topic_id": 0,
                 "limit": limit,
             }
         )
@@ -231,39 +299,42 @@ class ChatService:
                 "@type": "createForumTopic",
                 "chat_id": chat_id,
                 "name": name,
+                "is_name_implicit": False,
+                # Default Telegram topic blue; 0 would leave the icon unset.
+                "icon": {"@type": "forumTopicIcon", "color": 0x6FB9F0, "custom_emoji_id": 0},
             }
         )
 
     async def close_forum_topic(
-        self, chat_id: int, message_thread_id: int, is_closed: bool
+        self, chat_id: int, forum_topic_id: int, is_closed: bool
     ) -> None:
         await self._gateway.request(
             {
                 "@type": "toggleForumTopicIsClosed",
                 "chat_id": chat_id,
-                "message_thread_id": message_thread_id,
+                "forum_topic_id": forum_topic_id,
                 "is_closed": is_closed,
             }
         )
 
     async def toggle_forum_topic_pinned(
-        self, chat_id: int, message_thread_id: int, is_pinned: bool
+        self, chat_id: int, forum_topic_id: int, is_pinned: bool
     ) -> None:
         await self._gateway.request(
             {
                 "@type": "toggleForumTopicIsPinned",
                 "chat_id": chat_id,
-                "message_thread_id": message_thread_id,
+                "forum_topic_id": forum_topic_id,
                 "is_pinned": is_pinned,
             }
         )
 
-    async def delete_forum_topic(self, chat_id: int, message_thread_id: int) -> None:
+    async def delete_forum_topic(self, chat_id: int, forum_topic_id: int) -> None:
         await self._gateway.request(
             {
                 "@type": "deleteForumTopic",
                 "chat_id": chat_id,
-                "message_thread_id": message_thread_id,
+                "forum_topic_id": forum_topic_id,
             }
         )
 
@@ -275,6 +346,7 @@ class ChatService:
                 "@type": "createNewBasicGroupChat",
                 "user_ids": user_ids,
                 "title": title.strip(),
+                "message_auto_delete_time": 0,
             }
         )
 
@@ -285,9 +357,12 @@ class ChatService:
             {
                 "@type": "createNewSupergroupChat",
                 "title": title.strip(),
+                "is_forum": False,
                 "is_channel": is_channel,
                 "description": description.strip(),
-                "is_forum": False,
+                "location": None,
+                "message_auto_delete_time": 0,
+                "for_import": False,
             }
         )
 
@@ -484,20 +559,32 @@ class ChatService:
         ]
 
     async def add_contact(self, phone_number: str, first_name: str, last_name: str = "") -> None:
-        await self._gateway.request(
-            {
-                "@type": "addContact",
-                "contact": {
-                    "@type": "contact",
-                    "phone_number": phone_number.strip(),
-                    "first_name": first_name.strip(),
-                    "last_name": last_name.strip(),
-                    "vcard": "",
-                    "user_id": 0,
-                },
-                "share_phone_number": False,
-            }
-        )
+        """Add a contact from a phone number.
+
+        TDLib cannot add someone from a number alone: ``importContacts`` uploads
+        the number and resolves it to a Telegram user, then ``addContact`` links
+        that user id. The old code sent a bare ``addContact`` with no user id.
+        """
+        imported = {
+            "@type": "importedContact",
+            "phone_number": phone_number.strip(),
+            "first_name": first_name.strip(),
+            "last_name": last_name.strip(),
+            "note": None,
+        }
+        res = await self._gateway.request({"@type": "importContacts", "contacts": [imported]})
+        for raw_id in res.get("user_ids", ()):
+            user_id = int(raw_id)
+            if user_id == 0:
+                continue
+            await self._gateway.request(
+                {
+                    "@type": "addContact",
+                    "user_id": user_id,
+                    "contact": imported,
+                    "share_phone_number": False,
+                }
+            )
 
     async def remove_contacts(self, user_ids: list[int]) -> None:
         await self._gateway.request({"@type": "removeContacts", "user_ids": user_ids})

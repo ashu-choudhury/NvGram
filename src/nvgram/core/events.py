@@ -109,6 +109,24 @@ class MessageEdited(DomainEvent):
 
 
 @dataclass(slots=True, frozen=True)
+class MessageSendSucceeded(DomainEvent):
+    """Emitted when TDLib replaces a just-sent message's temporary id with the real one."""
+
+    chat_id: int
+    old_message_id: int
+    message: dict[str, Any]
+
+
+@dataclass(slots=True, frozen=True)
+class MessageSendFailed(DomainEvent):
+    """Emitted when an outgoing message could not be sent."""
+
+    chat_id: int
+    message: dict[str, Any]
+    error: str
+
+
+@dataclass(slots=True, frozen=True)
 class MessagesDeleted(DomainEvent):
     """Emitted when messages are deleted from a chat."""
 

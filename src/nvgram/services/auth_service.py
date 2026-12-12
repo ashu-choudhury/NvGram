@@ -165,7 +165,9 @@ class AuthService:
     async def request_qr_login(self) -> None:
         """Switch to QR code authentication."""
         try:
-            await self._gateway.request({"@type": "requestQrCodeAuthentication"})
+            await self._gateway.request(
+                {"@type": "requestQrCodeAuthentication", "other_user_ids": []}
+            )
         except TDLibError as err:
             await self._bus.publish(AuthErrorEvent(code=err.code, message=err.message))
 

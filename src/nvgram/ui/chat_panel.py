@@ -21,6 +21,8 @@ from nvgram.core.events import (
     FileDownloadProgress,
     MessageEdited,
     MessageInteractionUpdated,
+    MessageSendFailed,
+    MessageSendSucceeded,
     MessagesDeleted,
     NewMessageReceived,
     PlaybackStateChanged,
@@ -460,6 +462,8 @@ class ConversationPanel(wx.Panel):
         self._unsubs = [
             self._bus.subscribe_ui(NewMessageReceived, self._on_new_message),
             self._bus.subscribe_ui(MessageEdited, self._on_message_edited),
+            self._bus.subscribe_ui(MessageSendSucceeded, self._on_message_send_succeeded),
+            self._bus.subscribe_ui(MessageSendFailed, self._on_message_send_failed),
             self._bus.subscribe_ui(MessagesDeleted, self._on_messages_deleted),
             self._bus.subscribe_ui(MessageInteractionUpdated, self._on_interaction_updated),
             self._bus.subscribe_ui(ChatUpdated, self._on_chat_updated),
@@ -852,6 +856,30 @@ class ConversationPanel(wx.Panel):
                 m["content"] = event.content
                 self._msg_list._model.refresh_message_id(event.message_id)
                 break
+
+    def _on_message_send_succeeded(self, event: MessageSendSucceeded) -> None:
+        """Swap the temporary id TDLib used locally for the real one.
+
+        Without this the row keeps a negative id, so replying to, editing or
+        pinning a message you just sent asks Telegram for a message that does
+        not exist.
+        """
+        if event.chat_id != self._chat_id:
+            return
+        for m in self._msg_list._model.messages:
+            if int(m.get("id", -1)) == event.old_message_id:
+                m.update(event.message)
+                self._msg_list._model.refresh_message_id(int(event.message.get("id", -1)))
+                break
+
+    def _on_message_send_failed(self, event: MessageSendFailed) -> None:
+        if event.chat_id != self._chat_id:
+            return
+        self._run_async(
+            self._bus.publish(
+                SpeechAnnounceRequested(f"Message not sent: {event.error}", True)
+            )
+        )
 
     def _on_messages_deleted(self, event: MessagesDeleted) -> None:
         if event.chat_id != self._chat_id:
