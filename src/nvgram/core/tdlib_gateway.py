@@ -1,0 +1,183 @@
+"""Non-polling asyncio gateway over TDLib (tdjson) using msgspec."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from typing import Any, Protocol
+
+import msgspec
+import tdjson
+
+from nvgram.core.event_bus import EventBus
+from nvgram.core.events import TDLibUpdateEvent
+
+logger = logging.getLogger(__name__)
+
+
+class TDLibError(Exception):
+    """Raised when TDLib responds to a request with an error object."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(f"TDLib error {code}: {message}")
+        self.code = code
+        self.message = message
+
+
+class TDLibTransport(Protocol):
+    """Transport abstraction over tdjson for testability and clean boundaries."""
+
+    def create_client_id(self) -> int: ...
+    def send(self, client_id: int, request: bytes) -> None: ...
+    def receive(self, timeout: float) -> bytes | None: ...
+    def execute(self, request: bytes) -> bytes | None: ...
+
+
+class TdJsonTransport:
+    """Production transport backed by official TDLib C++ bindings (tdjson)."""
+
+    def create_client_id(self) -> int:
+        return tdjson.td_create_client_id()
+
+    def send(self, client_id: int, request: bytes) -> None:
+        tdjson.td_send(client_id, request)
+
+    def receive(self, timeout: float) -> bytes | None:
+        return tdjson.td_receive(timeout)
+
+    def execute(self, request: bytes) -> bytes | None:
+        return tdjson.td_execute(request)
+
+
+class TDLibGateway:
+    """Async, non-polling bridge between TDLib's C++ event loop and the EventBus."""
+
+    def __init__(
+        self,
+        bus: EventBus,
+        transport: TDLibTransport | None = None,
+        receive_timeout: float = 1.0,
+    ) -> None:
+        self._bus = bus
+        self._transport = transport or TdJsonTransport()
+        self._receive_timeout = receive_timeout
+        self._client_id: int | None = None
+        self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._update_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._running = False
+        self._reader_task: asyncio.Task[None] | None = None
+        self._dispatch_task: asyncio.Task[None] | None = None
+        self._encoder = msgspec.json.Encoder()
+        self._decoder = msgspec.json.Decoder()
+
+    @property
+    def client_id(self) -> int | None:
+        return self._client_id
+
+    def configure_logging(self, verbosity_level: int = 1) -> None:
+        """Reduce TDLib's internal C++ stdout log noise before starting."""
+        self.execute({"@type": "setLogVerbosityLevel", "new_verbosity_level": verbosity_level})
+
+    def execute(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        """Run a synchronous TDLib utility call (e.g., setLogVerbosityLevel, getOption)."""
+        raw = self._transport.execute(self._encoder.encode(payload))
+        if raw is None:
+            return None
+        return self._decoder.decode(raw)
+
+    async def start(self) -> None:
+        """Initialize TDLib client and start the single non-polling receiver task."""
+        if self._running:
+            return
+        self.configure_logging(1)
+        self._client_id = self._transport.create_client_id()
+        self._running = True
+        self._dispatch_task = asyncio.create_task(self._dispatch_loop(), name="tdlib-dispatch")
+        self._reader_task = asyncio.create_task(self._receive_loop(), name="tdlib-receiver")
+        # Trigger TDLib's initial authorizationStateWaitTdlibParameters update
+        self.send({"@type": "getOption", "name": "version"})
+
+    async def stop(self) -> None:
+        """Gracefully close TDLib and cancel pending futures."""
+        if not self._running:
+            return
+        if self._client_id is not None:
+            self.send({"@type": "close"})
+        self._running = False
+        for task in (self._reader_task, self._dispatch_task):
+            if task is not None:
+                try:
+                    await asyncio.wait_for(task, timeout=2.5)
+                except TimeoutError:
+                    task.cancel()
+        self._reader_task = None
+        self._dispatch_task = None
+        for fut in self._pending.values():
+            if not fut.done():
+                fut.cancel()
+        self._pending.clear()
+
+    def send(self, payload: dict[str, Any]) -> None:
+        """Fire-and-forget a JSON command to TDLib."""
+        if self._client_id is None:
+            raise RuntimeError("TDLibGateway has not been started")
+        self._transport.send(self._client_id, self._encoder.encode(payload))
+
+    async def request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Send a TDLib command and await its correlated response via @extra."""
+        if self._client_id is None:
+            raise RuntimeError("TDLibGateway has not been started")
+        req_id = uuid.uuid4().hex
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._pending[req_id] = fut
+        body = {**payload, "@extra": req_id}
+        self._transport.send(self._client_id, self._encoder.encode(body))
+        return await fut
+
+    async def _receive_loop(self) -> None:
+        """Block on td_receive in a worker thread; wakes immediately on TDLib updates."""
+        while self._running:
+            try:
+                raw = await asyncio.to_thread(self._transport.receive, self._receive_timeout)
+                if raw is None:
+                    continue
+                msg = self._decoder.decode(raw)
+                self._handle_incoming(msg)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logger.exception("Unexpected error in TDLib receive loop")
+
+    def _handle_incoming(self, msg: dict[str, Any]) -> None:
+        extra = msg.get("@extra")
+        if isinstance(extra, str) and extra in self._pending:
+            fut = self._pending.pop(extra)
+            if not fut.done():
+                if msg.get("@type") == "error":
+                    fut.set_exception(
+                        TDLibError(int(msg.get("code", 0)), str(msg.get("message", "Unknown error")))
+                    )
+                else:
+                    fut.set_result(msg)
+            return
+
+        if msg.get("@type"):
+            self._update_queue.put_nowait(msg)
+
+    async def _dispatch_loop(self) -> None:
+        """Publish queued TDLib updates in strict FIFO order without blocking _receive_loop."""
+        while self._running or not self._update_queue.empty():
+            try:
+                msg = await asyncio.wait_for(self._update_queue.get(), timeout=0.2)
+            except TimeoutError:
+                continue
+            except asyncio.CancelledError:
+                break
+            msg_type = str(msg.get("@type", ""))
+            if msg_type:
+                try:
+                    await self._bus.publish(TDLibUpdateEvent(update_type=msg_type, data=msg))
+                except Exception:
+                    logger.exception("Error dispatching TDLib update %s", msg_type)

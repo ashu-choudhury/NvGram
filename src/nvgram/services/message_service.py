@@ -1,0 +1,557 @@
+"""Message history, sending, editing, attachments, reactions, polls, scheduling, bots, and search."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from nvgram.core.tdlib_gateway import TDLibGateway
+
+
+class MessageService:
+    """Handles all message operations including attachments, threads, bots, polls, and search."""
+
+    def __init__(self, gateway: TDLibGateway) -> None:
+        self._gateway = gateway
+
+    async def get_chat_history(
+        self,
+        chat_id: int,
+        from_message_id: int = 0,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        res = await self._gateway.request(
+            {
+                "@type": "getChatHistory",
+                "chat_id": chat_id,
+                "from_message_id": from_message_id,
+                "offset": offset,
+                "limit": limit,
+                "only_local": False,
+            }
+        )
+        return list(res.get("messages", []))
+
+    @staticmethod
+    def _build_send_options(
+        schedule_date: int = 0, disable_notification: bool = False
+    ) -> dict[str, Any] | None:
+        if not disable_notification and schedule_date <= 0:
+            return None
+        opts: dict[str, Any] = {
+            "@type": "messageSendOptions",
+            "disable_notification": disable_notification,
+        }
+        if schedule_date > 0:
+            opts["scheduling_state"] = {
+                "@type": "messageSchedulingStateSendAtDate",
+                "send_date": schedule_date,
+            }
+        return opts
+
+    async def send_text(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        reply_to_message_id: int = 0,
+        message_thread_id: int = 0,
+        schedule_date: int = 0,
+        disable_notification: bool = False,
+        entities: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        formatted: dict[str, Any] = {"@type": "formattedText", "text": text}
+        if entities:
+            formatted["entities"] = entities
+        payload: dict[str, Any] = {
+            "@type": "sendMessage",
+            "chat_id": chat_id,
+            "message_thread_id": message_thread_id,
+            "input_message_content": {
+                "@type": "inputMessageText",
+                "text": formatted,
+            },
+        }
+        if reply_to_message_id:
+            payload["reply_to"] = {
+                "@type": "inputMessageReplyToMessage",
+                "message_id": reply_to_message_id,
+            }
+        if opts := self._build_send_options(schedule_date, disable_notification):
+            payload["options"] = opts
+        return await self._gateway.request(payload)
+
+    async def _send_media_file(
+        self,
+        chat_id: int,
+        file_path: str,
+        media_kind: str,
+        *,
+        caption: str = "",
+        reply_to_message_id: int = 0,
+        message_thread_id: int = 0,
+        schedule_date: int = 0,
+        disable_notification: bool = False,
+    ) -> dict[str, Any]:
+        path_obj = Path(file_path).resolve()
+        if not path_obj.is_file():
+            raise FileNotFoundError(f"File not found: {path_obj}")
+        input_file = {"@type": "inputFileLocal", "path": str(path_obj)}
+        cap_obj = {"@type": "formattedText", "text": caption}
+
+        match media_kind:
+            case "photo":
+                content: dict[str, Any] = {
+                    "@type": "inputMessagePhoto",
+                    "photo": input_file,
+                    "caption": cap_obj,
+                }
+            case "video":
+                content = {
+                    "@type": "inputMessageVideo",
+                    "video": input_file,
+                    "caption": cap_obj,
+                }
+            case "audio":
+                content = {
+                    "@type": "inputMessageAudio",
+                    "audio": input_file,
+                    "caption": cap_obj,
+                }
+            case _:
+                content = {
+                    "@type": "inputMessageDocument",
+                    "document": input_file,
+                    "caption": cap_obj,
+                }
+
+        payload: dict[str, Any] = {
+            "@type": "sendMessage",
+            "chat_id": chat_id,
+            "message_thread_id": message_thread_id,
+            "input_message_content": content,
+        }
+        if reply_to_message_id:
+            payload["reply_to"] = {
+                "@type": "inputMessageReplyToMessage",
+                "message_id": reply_to_message_id,
+            }
+        if opts := self._build_send_options(schedule_date, disable_notification):
+            payload["options"] = opts
+        return await self._gateway.request(payload)
+
+    async def send_photo(self, chat_id: int, file_path: str, caption: str = "", **kw: Any) -> dict[str, Any]:
+        return await self._send_media_file(chat_id, file_path, "photo", caption=caption, **kw)
+
+    async def send_video(self, chat_id: int, file_path: str, caption: str = "", **kw: Any) -> dict[str, Any]:
+        return await self._send_media_file(chat_id, file_path, "video", caption=caption, **kw)
+
+    async def send_audio(self, chat_id: int, file_path: str, caption: str = "", **kw: Any) -> dict[str, Any]:
+        return await self._send_media_file(chat_id, file_path, "audio", caption=caption, **kw)
+
+    async def send_document(self, chat_id: int, file_path: str, caption: str = "", **kw: Any) -> dict[str, Any]:
+        return await self._send_media_file(chat_id, file_path, "document", caption=caption, **kw)
+
+    async def send_voice_note(
+        self,
+        chat_id: int,
+        file_path: str,
+        duration: int,
+        *,
+        reply_to_message_id: int = 0,
+        message_thread_id: int = 0,
+    ) -> dict[str, Any]:
+        path_obj = Path(file_path).resolve()
+        if not path_obj.is_file() or path_obj.stat().st_size == 0:
+            raise FileNotFoundError(f"Voice note file missing or empty: {path_obj}")
+        resolved = str(path_obj)
+
+        payload: dict[str, Any] = {
+            "@type": "sendMessage",
+            "chat_id": chat_id,
+            "message_thread_id": message_thread_id,
+            "input_message_content": {
+                "@type": "inputMessageVoiceNote",
+                "voice_note": {
+                    "@type": "inputVoiceNote",
+                    "voice_note": {"@type": "inputFileLocal", "path": resolved},
+                    "duration": max(1, int(duration)),
+                    "waveform": "",
+                },
+                "caption": {"@type": "formattedText", "text": ""},
+            },
+        }
+        if reply_to_message_id:
+            payload["reply_to"] = {
+                "@type": "inputMessageReplyToMessage",
+                "message_id": reply_to_message_id,
+            }
+        return await self._gateway.request(payload)
+
+    async def send_poll(
+        self,
+        chat_id: int,
+        question: str,
+        options: list[str],
+        *,
+        is_anonymous: bool = True,
+        allows_multiple_answers: bool = False,
+        correct_option_id: int | None = None,
+        explanation: str = "",
+    ) -> dict[str, Any]:
+        if correct_option_id is not None:
+            poll_type: dict[str, Any] = {
+                "@type": "pollTypeQuiz",
+                "correct_option_id": correct_option_id,
+                "explanation": {"@type": "formattedText", "text": explanation},
+            }
+        else:
+            poll_type = {
+                "@type": "pollTypeRegular",
+                "allow_multiple_answers": allows_multiple_answers,
+            }
+        return await self._gateway.request(
+            {
+                "@type": "sendMessage",
+                "chat_id": chat_id,
+                "input_message_content": {
+                    "@type": "inputMessagePoll",
+                    "question": {"@type": "formattedText", "text": question},
+                    "options": [{"@type": "formattedText", "text": opt} for opt in options],
+                    "is_anonymous": is_anonymous,
+                    "type": poll_type,
+                },
+            }
+        )
+
+    async def set_poll_answer(
+        self, chat_id: int, message_id: int, option_ids: list[int]
+    ) -> None:
+        await self._gateway.request(
+            {
+                "@type": "setPollAnswer",
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "option_ids": option_ids,
+            }
+        )
+
+    async def stop_poll(self, chat_id: int, message_id: int) -> None:
+        await self._gateway.request(
+            {"@type": "stopPoll", "chat_id": chat_id, "message_id": message_id}
+        )
+
+    async def edit_message_text(self, chat_id: int, message_id: int, text: str) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "editMessageText",
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "input_message_content": {
+                    "@type": "inputMessageText",
+                    "text": {"@type": "formattedText", "text": text},
+                },
+            }
+        )
+
+    async def delete_messages(
+        self,
+        chat_id: int,
+        message_ids: list[int],
+        revoke: bool = True,
+    ) -> None:
+        await self._gateway.request(
+            {
+                "@type": "deleteMessages",
+                "chat_id": chat_id,
+                "message_ids": message_ids,
+                "revoke": revoke,
+            }
+        )
+
+    async def forward_messages(
+        self,
+        chat_id: int,
+        from_chat_id: int,
+        message_ids: list[int],
+        *,
+        remove_caption: bool = False,
+        send_copy: bool = False,
+    ) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "forwardMessages",
+                "chat_id": chat_id,
+                "from_chat_id": from_chat_id,
+                "message_ids": message_ids,
+                "send_copy": send_copy,
+                "remove_caption": remove_caption,
+            }
+        )
+
+    async def add_reaction(self, chat_id: int, message_id: int, emoji: str) -> None:
+        await self._gateway.request(
+            {
+                "@type": "addMessageReaction",
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "reaction_type": {"@type": "reactionTypeEmoji", "emoji": emoji},
+                "is_big": False,
+                "update_recent_reactions": True,
+            }
+        )
+
+    async def remove_reaction(self, chat_id: int, message_id: int, emoji: str) -> None:
+        await self._gateway.request(
+            {
+                "@type": "removeMessageReaction",
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "reaction_type": {"@type": "reactionTypeEmoji", "emoji": emoji},
+            }
+        )
+
+    async def get_available_reactions(self, chat_id: int, message_id: int) -> list[str]:
+        res = await self._gateway.request(
+            {
+                "@type": "getMessageAvailableReactions",
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "row_size": 8,
+            }
+        )
+        emojis: list[str] = []
+        for group_key in ("top_reactions", "recent_reactions", "popular_reactions"):
+            for r in res.get(group_key, ()):
+                rt = r.get("type", {})
+                if rt.get("@type") == "reactionTypeEmoji":
+                    em = str(rt.get("emoji", ""))
+                    if em and em not in emojis:
+                        emojis.append(em)
+        return emojis
+
+    async def pin_message(
+        self,
+        chat_id: int,
+        message_id: int,
+        disable_notification: bool = False,
+    ) -> None:
+        await self._gateway.request(
+            {
+                "@type": "pinChatMessage",
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "disable_notification": disable_notification,
+            }
+        )
+
+    async def search_chat_messages(
+        self,
+        chat_id: int,
+        query: str,
+        *,
+        from_message_id: int = 0,
+        limit: int = 50,
+        sender_user_id: int = 0,
+        filter_type: str = "searchMessagesFilterEmpty",
+    ) -> list[dict[str, Any]]:
+        """Search messages inside a specific group, channel, or private chat."""
+        payload: dict[str, Any] = {
+            "@type": "searchChatMessages",
+            "chat_id": chat_id,
+            "query": query,
+            "from_message_id": from_message_id,
+            "offset": 0,
+            "limit": limit,
+            "filter": {"@type": filter_type},
+        }
+        if sender_user_id:
+            payload["sender_id"] = {"@type": "messageSenderUser", "user_id": sender_user_id}
+        res = await self._gateway.request(payload)
+        return list(res.get("messages", []))
+
+    async def search_messages_global(self, query: str, limit: int = 30) -> list[dict[str, Any]]:
+        """Search messages across all chats."""
+        res = await self._gateway.request(
+            {
+                "@type": "searchMessages",
+                "query": query,
+                "offset": "",
+                "limit": limit,
+            }
+        )
+        return list(res.get("messages", []))
+
+    async def download_file(self, file_id: int, priority: int = 16) -> dict[str, Any]:
+        """Download a TDLib file synchronously (awaits completion) and return the File object."""
+        return await self._gateway.request(
+            {
+                "@type": "downloadFile",
+                "file_id": file_id,
+                "priority": priority,
+                "offset": 0,
+                "limit": 0,
+                "synchronous": True,
+            }
+        )
+
+    async def start_download_file(self, file_id: int, priority: int = 16) -> dict[str, Any]:
+        """Start an asynchronous TDLib file download so updateFile streams live progress."""
+        return await self._gateway.request(
+            {
+                "@type": "downloadFile",
+                "file_id": file_id,
+                "priority": priority,
+                "offset": 0,
+                "limit": 0,
+                "synchronous": False,
+            }
+        )
+
+    async def delete_file(self, file_id: int) -> None:
+        """Delete a downloaded file from TDLib's local cache."""
+        await self._gateway.request({"@type": "deleteFile", "file_id": file_id})
+
+    # --- Bots, Inline Keyboards & Inline Queries ---
+
+    async def send_bot_start(
+        self, bot_user_id: int, chat_id: int, parameter: str = ""
+    ) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "sendBotStartMessage",
+                "bot_user_id": bot_user_id,
+                "chat_id": chat_id,
+                "parameter": parameter,
+            }
+        )
+
+    async def click_inline_button(
+        self, chat_id: int, message_id: int, data_b64: str
+    ) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "getCallbackQueryAnswer",
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "payload": {"@type": "callbackQueryPayloadData", "data": data_b64},
+            }
+        )
+
+    async def get_inline_bot_results(
+        self, bot_user_id: int, chat_id: int, query: str, offset: str = ""
+    ) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "getInlineQueryResults",
+                "bot_user_id": bot_user_id,
+                "chat_id": chat_id,
+                "query": query,
+                "offset": offset,
+            }
+        )
+
+    async def send_inline_result(
+        self,
+        chat_id: int,
+        query_id: int,
+        result_id: str,
+        *,
+        reply_to_message_id: int = 0,
+        message_thread_id: int = 0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "@type": "sendInlineQueryResultMessage",
+            "chat_id": chat_id,
+            "message_thread_id": message_thread_id,
+            "query_id": query_id,
+            "result_id": result_id,
+            "hide_via_bot": False,
+        }
+        if reply_to_message_id:
+            payload["reply_to"] = {
+                "@type": "inputMessageReplyToMessage",
+                "message_id": reply_to_message_id,
+            }
+        return await self._gateway.request(payload)
+
+    # --- Stickers, Scheduled Messages, Viewers & Formatting ---
+
+    async def get_installed_sticker_sets(self) -> list[dict[str, Any]]:
+        res = await self._gateway.request(
+            {"@type": "getInstalledStickerSets", "sticker_type": {"@type": "stickerTypeRegular"}}
+        )
+        return list(res.get("sets", []))
+
+    async def search_stickers(self, query: str, limit: int = 30) -> list[dict[str, Any]]:
+        res = await self._gateway.request(
+            {
+                "@type": "searchStickers",
+                "sticker_type": {"@type": "stickerTypeRegular"},
+                "emojis": query,
+                "query": query,
+                "input_language_codes": ["en"],
+                "offset": 0,
+                "limit": limit,
+            }
+        )
+        return list(res.get("stickers", []))
+
+    async def send_sticker(
+        self, chat_id: int, sticker_file_id: int, *, reply_to_message_id: int = 0
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "@type": "sendMessage",
+            "chat_id": chat_id,
+            "input_message_content": {
+                "@type": "inputMessageSticker",
+                "sticker": {"@type": "inputFileId", "id": sticker_file_id},
+            },
+        }
+        if reply_to_message_id:
+            payload["reply_to"] = {
+                "@type": "inputMessageReplyToMessage",
+                "message_id": reply_to_message_id,
+            }
+        return await self._gateway.request(payload)
+
+    async def get_scheduled_messages(self, chat_id: int) -> list[dict[str, Any]]:
+        res = await self._gateway.request(
+            {"@type": "getChatScheduledMessages", "chat_id": chat_id}
+        )
+        return list(res.get("messages", []))
+
+    async def send_scheduled_now(self, chat_id: int, message_id: int) -> None:
+        await self._gateway.request(
+            {
+                "@type": "editMessageSchedulingState",
+                "chat_id": chat_id,
+                "message_id": message_id,
+            }
+        )
+
+    async def get_message(self, chat_id: int, message_id: int) -> dict[str, Any]:
+        return await self._gateway.request(
+            {"@type": "getMessage", "chat_id": chat_id, "message_id": message_id}
+        )
+
+    async def get_message_thread(self, chat_id: int, message_id: int) -> dict[str, Any]:
+        return await self._gateway.request(
+            {"@type": "getMessageThread", "chat_id": chat_id, "message_id": message_id}
+        )
+
+    async def get_message_viewers(self, chat_id: int, message_id: int) -> list[dict[str, Any]]:
+        res = await self._gateway.request(
+            {"@type": "getMessageViewers", "chat_id": chat_id, "message_id": message_id}
+        )
+        return list(res.get("viewers", []))
+
+    async def parse_markdown_entities(self, text: str) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "parseTextEntities",
+                "text": text,
+                "parse_mode": {"@type": "textParseModeMarkdown", "version": 2},
+            }
+        )

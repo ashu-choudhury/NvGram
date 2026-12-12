@@ -1,0 +1,549 @@
+"""Chat list, folders, forum topics, profiles, contacts, and global search service."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from nvgram.core.event_bus import EventBus
+from nvgram.core.tdlib_gateway import TDLibGateway
+from nvgram.services.client_service import ClientService
+
+
+class ChatService:
+    """High-level async API for chats, folders, topics, profiles, and search."""
+
+    def __init__(
+        self,
+        gateway: TDLibGateway,
+        bus: EventBus,
+        client: ClientService,
+    ) -> None:
+        self._gateway = gateway
+        self._bus = bus
+        self._client = client
+
+    async def load_chats(
+        self, list_type: str = "chatListMain", limit: int = 50, folder_id: int = 0
+    ) -> None:
+        """Request TDLib to load chats into the specified list (Main, Archive, or Folder)."""
+        chat_list: dict[str, Any] = {"@type": list_type}
+        if list_type == "chatListFolder":
+            chat_list["chat_folder_id"] = folder_id
+        await self._gateway.request(
+            {
+                "@type": "loadChats",
+                "chat_list": chat_list,
+                "limit": limit,
+            }
+        )
+
+    async def open_chat(self, chat_id: int) -> None:
+        await self._gateway.request({"@type": "openChat", "chat_id": chat_id})
+
+    async def close_chat(self, chat_id: int) -> None:
+        await self._gateway.request({"@type": "closeChat", "chat_id": chat_id})
+
+    async def send_chat_action(self, chat_id: int, action_type: str = "chatActionTyping") -> None:
+        """Notify Telegram that the user is typing or recording in a chat."""
+        await self._gateway.request(
+            {
+                "@type": "sendChatAction",
+                "chat_id": chat_id,
+                "action": {"@type": action_type},
+            }
+        )
+
+    async def set_online(self, online: bool) -> None:
+        """Inform TDLib whether the client window is actively focused."""
+        await self._gateway.request(
+            {
+                "@type": "setOption",
+                "name": "online",
+                "value": {"@type": "optionValueBoolean", "value": online},
+            }
+        )
+
+    async def set_chat_draft(
+        self,
+        chat_id: int,
+        text: str,
+        reply_to_message_id: int = 0,
+    ) -> None:
+        draft = None
+        if text:
+            draft = {
+                "@type": "draftMessage",
+                "reply_to": (
+                    {"@type": "inputMessageReplyToMessage", "message_id": reply_to_message_id}
+                    if reply_to_message_id
+                    else None
+                ),
+                "input_message_text": {
+                    "@type": "inputMessageText",
+                    "text": {"@type": "formattedText", "text": text},
+                },
+            }
+        await self._gateway.request(
+            {"@type": "setChatDraftMessage", "chat_id": chat_id, "draft_message": draft}
+        )
+
+    async def toggle_chat_pinned(
+        self,
+        chat_id: int,
+        is_pinned: bool,
+        list_type: str = "chatListMain",
+    ) -> None:
+        await self._gateway.request(
+            {
+                "@type": "toggleChatIsPinned",
+                "chat_list": {"@type": list_type},
+                "chat_id": chat_id,
+                "is_pinned": is_pinned,
+            }
+        )
+
+    async def move_chat_to_archive(self, chat_id: int, archive: bool = True) -> None:
+        target = "chatListArchive" if archive else "chatListMain"
+        await self._gateway.request(
+            {
+                "@type": "addChatToList",
+                "chat_id": chat_id,
+                "chat_list": {"@type": target},
+            }
+        )
+
+    async def mark_all_as_read(self, chat_id: int, message_ids: list[int]) -> None:
+        await self._gateway.request(
+            {
+                "@type": "viewMessages",
+                "chat_id": chat_id,
+                "message_ids": message_ids,
+                "force_read": True,
+            }
+        )
+
+    async def toggle_chat_marked_as_unread(self, chat_id: int, is_marked: bool) -> None:
+        await self._gateway.request(
+            {
+                "@type": "toggleChatIsMarkedAsUnread",
+                "chat_id": chat_id,
+                "is_marked_as_unread": is_marked,
+            }
+        )
+
+    # --- Chat Folders ---
+
+    async def get_chat_folders(self) -> list[dict[str, Any]]:
+        res = await self._gateway.request({"@type": "getChatFilters"})
+        return list(res.get("chat_filters", []))
+
+    async def create_chat_folder(
+        self,
+        title: str,
+        included_chat_ids: list[int],
+        *,
+        include_contacts: bool = False,
+        include_non_contacts: bool = False,
+        include_groups: bool = False,
+        include_channels: bool = False,
+        include_bots: bool = False,
+        exclude_read: bool = False,
+        exclude_muted: bool = False,
+    ) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "createChatFolder",
+                "folder": {
+                    "@type": "chatFolder",
+                    "title": {"@type": "chatFolderName", "text": {"@type": "formattedText", "text": title}},
+                    "included_chat_ids": included_chat_ids,
+                    "include_contacts": include_contacts,
+                    "include_non_contacts": include_non_contacts,
+                    "include_groups": include_groups,
+                    "include_channels": include_channels,
+                    "include_bots": include_bots,
+                    "exclude_read": exclude_read,
+                    "exclude_muted": exclude_muted,
+                },
+            }
+        )
+
+    async def edit_chat_folder(
+        self,
+        folder_id: int,
+        title: str,
+        included_chat_ids: list[int],
+        *,
+        include_contacts: bool = False,
+        include_non_contacts: bool = False,
+        include_groups: bool = False,
+        include_channels: bool = False,
+        include_bots: bool = False,
+        exclude_read: bool = False,
+        exclude_muted: bool = False,
+    ) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "editChatFolder",
+                "chat_folder_id": folder_id,
+                "folder": {
+                    "@type": "chatFolder",
+                    "title": {"@type": "chatFolderName", "text": {"@type": "formattedText", "text": title}},
+                    "included_chat_ids": included_chat_ids,
+                    "include_contacts": include_contacts,
+                    "include_non_contacts": include_non_contacts,
+                    "include_groups": include_groups,
+                    "include_channels": include_channels,
+                    "include_bots": include_bots,
+                    "exclude_read": exclude_read,
+                    "exclude_muted": exclude_muted,
+                },
+            }
+        )
+
+    async def delete_chat_folder(self, folder_id: int) -> None:
+        await self._gateway.request({"@type": "deleteChatFolder", "chat_folder_id": folder_id})
+
+    # --- Forum Topics ---
+
+    async def get_forum_topics(
+        self,
+        chat_id: int,
+        query: str = "",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        res = await self._gateway.request(
+            {
+                "@type": "getForumTopics",
+                "chat_id": chat_id,
+                "query": query,
+                "offset_date": 0,
+                "offset_message_id": 0,
+                "offset_message_thread_id": 0,
+                "limit": limit,
+            }
+        )
+        return list(res.get("topics", []))
+
+    async def create_forum_topic(self, chat_id: int, name: str) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "createForumTopic",
+                "chat_id": chat_id,
+                "name": name,
+            }
+        )
+
+    async def close_forum_topic(
+        self, chat_id: int, message_thread_id: int, is_closed: bool
+    ) -> None:
+        await self._gateway.request(
+            {
+                "@type": "toggleForumTopicIsClosed",
+                "chat_id": chat_id,
+                "message_thread_id": message_thread_id,
+                "is_closed": is_closed,
+            }
+        )
+
+    async def toggle_forum_topic_pinned(
+        self, chat_id: int, message_thread_id: int, is_pinned: bool
+    ) -> None:
+        await self._gateway.request(
+            {
+                "@type": "toggleForumTopicIsPinned",
+                "chat_id": chat_id,
+                "message_thread_id": message_thread_id,
+                "is_pinned": is_pinned,
+            }
+        )
+
+    async def delete_forum_topic(self, chat_id: int, message_thread_id: int) -> None:
+        await self._gateway.request(
+            {
+                "@type": "deleteForumTopic",
+                "chat_id": chat_id,
+                "message_thread_id": message_thread_id,
+            }
+        )
+
+    # --- Groups, Channels, Invite Links & Pinned Messages ---
+
+    async def create_basic_group(self, title: str, user_ids: list[int]) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "createNewBasicGroupChat",
+                "user_ids": user_ids,
+                "title": title.strip(),
+            }
+        )
+
+    async def create_supergroup(
+        self, title: str, *, is_channel: bool = False, description: str = ""
+    ) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "createNewSupergroupChat",
+                "title": title.strip(),
+                "is_channel": is_channel,
+                "description": description.strip(),
+                "is_forum": False,
+            }
+        )
+
+    async def join_chat(self, chat_id: int) -> None:
+        await self._gateway.request({"@type": "joinChat", "chat_id": chat_id})
+
+    async def leave_chat(self, chat_id: int) -> None:
+        await self._gateway.request({"@type": "leaveChat", "chat_id": chat_id})
+
+    async def delete_chat_history(
+        self, chat_id: int, *, remove_from_chat_list: bool = True, revoke: bool = False
+    ) -> None:
+        await self._gateway.request(
+            {
+                "@type": "deleteChatHistory",
+                "chat_id": chat_id,
+                "remove_from_chat_list": remove_from_chat_list,
+                "revoke": revoke,
+            }
+        )
+
+    async def check_invite_link(self, invite_link: str) -> dict[str, Any]:
+        return await self._gateway.request(
+            {"@type": "checkChatInviteLink", "invite_link": invite_link.strip()}
+        )
+
+    async def join_by_invite_link(self, invite_link: str) -> dict[str, Any]:
+        return await self._gateway.request(
+            {"@type": "joinChatByInviteLink", "invite_link": invite_link.strip()}
+        )
+
+    async def set_chat_title(self, chat_id: int, title: str) -> None:
+        await self._gateway.request(
+            {"@type": "setChatTitle", "chat_id": chat_id, "title": title.strip()}
+        )
+
+    async def set_chat_description(self, chat_id: int, description: str) -> None:
+        await self._gateway.request(
+            {"@type": "setChatDescription", "chat_id": chat_id, "description": description.strip()}
+        )
+
+    async def set_chat_member_status(
+        self, chat_id: int, user_id: int, status: dict[str, Any]
+    ) -> None:
+        await self._gateway.request(
+            {
+                "@type": "setChatMemberStatus",
+                "chat_id": chat_id,
+                "member_id": {"@type": "messageSenderUser", "user_id": user_id},
+                "status": status,
+            }
+        )
+
+    async def add_chat_members(self, chat_id: int, user_ids: list[int]) -> None:
+        await self._gateway.request(
+            {"@type": "addChatMembers", "chat_id": chat_id, "user_ids": user_ids}
+        )
+
+    async def get_pinned_messages(self, chat_id: int, limit: int = 50) -> list[dict[str, Any]]:
+        res = await self._gateway.request(
+            {
+                "@type": "searchChatMessages",
+                "chat_id": chat_id,
+                "query": "",
+                "from_message_id": 0,
+                "offset": 0,
+                "limit": limit,
+                "filter": {"@type": "searchMessagesFilterPinned"},
+            }
+        )
+        return list(res.get("messages", []))
+
+    async def unpin_message(self, chat_id: int, message_id: int) -> None:
+        await self._gateway.request(
+            {"@type": "unpinChatMessage", "chat_id": chat_id, "message_id": message_id}
+        )
+
+    # --- Global Search & Profiles ---
+
+    async def search_chats_local(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
+        res = await self._gateway.request(
+            {"@type": "searchChats", "query": query, "limit": limit}
+        )
+        return [
+            self._client.chats[cid]
+            for cid in res.get("chat_ids", [])
+            if cid in self._client.chats
+        ]
+
+    async def search_contacts(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
+        res = await self._gateway.request(
+            {"@type": "searchContacts", "query": query, "limit": limit}
+        )
+        return [
+            self._client.users[uid]
+            for uid in res.get("user_ids", [])
+            if uid in self._client.users
+        ]
+
+    async def search_public_chats(self, query: str) -> list[dict[str, Any]]:
+        res = await self._gateway.request({"@type": "searchPublicChats", "query": query})
+        return [
+            self._client.chats[cid]
+            for cid in res.get("chat_ids", [])
+            if cid in self._client.chats
+        ]
+
+    async def open_or_create_private_chat(self, user_id: int) -> dict[str, Any]:
+        chat = await self._gateway.request({"@type": "createPrivateChat", "user_id": user_id, "force": False})
+        if "id" in chat:
+            self._client.chats[int(chat["id"])] = chat
+        return chat
+
+    async def get_saved_messages_chat(self) -> dict[str, Any]:
+        my_id = self._client.options.get("my_id")
+        if not my_id:
+            me = await self._gateway.request({"@type": "getMe"})
+            my_id = int(me["id"])
+        return await self.open_or_create_private_chat(int(my_id))
+
+    async def get_user_full_info(self, user_id: int) -> dict[str, Any]:
+        return await self._gateway.request({"@type": "getUserFullInfo", "user_id": user_id})
+
+    async def get_supergroup_full_info(self, supergroup_id: int) -> dict[str, Any]:
+        return await self._gateway.request(
+            {"@type": "getSupergroupFullInfo", "supergroup_id": supergroup_id}
+        )
+
+    async def get_supergroup_members(
+        self,
+        supergroup_id: int,
+        offset: int = 0,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        res = await self._gateway.request(
+            {
+                "@type": "getSupergroupMembers",
+                "supergroup_id": supergroup_id,
+                "offset": offset,
+                "limit": limit,
+            }
+        )
+        return list(res.get("members", []))
+
+    async def set_chat_notification_settings(self, chat_id: int, mute_for: int) -> None:
+        """Mute (seconds > 0) or unmute (0) a specific chat."""
+        await self._gateway.request(
+            {
+                "@type": "setChatNotificationSettings",
+                "chat_id": chat_id,
+                "notification_settings": {
+                    "@type": "chatNotificationSettings",
+                    "use_default_mute_for": False,
+                    "mute_for": mute_for,
+                    "use_default_sound": True,
+                    "use_default_show_preview": True,
+                },
+            }
+        )
+
+    async def get_basic_group_full_info(self, basic_group_id: int) -> dict[str, Any]:
+        return await self._gateway.request(
+            {"@type": "getBasicGroupFullInfo", "basic_group_id": basic_group_id}
+        )
+
+    async def get_common_groups(
+        self,
+        user_id: int,
+        offset_chat_id: int = 0,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        res = await self._gateway.request(
+            {
+                "@type": "getGroupsInCommon",
+                "user_id": user_id,
+                "offset_chat_id": offset_chat_id,
+                "limit": limit,
+            }
+        )
+        return [
+            self._client.chats[cid]
+            for cid in res.get("chat_ids", [])
+            if cid in self._client.chats
+        ]
+
+    # --- Contacts & Telegram Support ---
+
+    async def get_contacts(self) -> list[dict[str, Any]]:
+        res = await self._gateway.request({"@type": "getContacts"})
+        return [
+            self._client.users[uid]
+            for uid in res.get("user_ids", [])
+            if uid in self._client.users
+        ]
+
+    async def add_contact(self, phone_number: str, first_name: str, last_name: str = "") -> None:
+        await self._gateway.request(
+            {
+                "@type": "addContact",
+                "contact": {
+                    "@type": "contact",
+                    "phone_number": phone_number.strip(),
+                    "first_name": first_name.strip(),
+                    "last_name": last_name.strip(),
+                    "vcard": "",
+                    "user_id": 0,
+                },
+                "share_phone_number": False,
+            }
+        )
+
+    async def remove_contacts(self, user_ids: list[int]) -> None:
+        await self._gateway.request({"@type": "removeContacts", "user_ids": user_ids})
+
+    async def block_user(self, user_id: int, block: bool = True) -> None:
+        await self._gateway.request(
+            {
+                "@type": "setMessageSenderBlockList",
+                "sender_id": {"@type": "messageSenderUser", "user_id": user_id},
+                "block_list": {"@type": "blockListMain"} if block else None,
+            }
+        )
+
+    async def get_support_user(self) -> dict[str, Any]:
+        """Return Telegram's official Support user/chat for direct help."""
+        return await self._gateway.request({"@type": "getSupportUser"})
+
+    def can_start_or_join_call(self, chat_id: int) -> bool:
+        """Check TDLib permissions/state to determine if audio calls are allowed in this chat."""
+        chat = self._client.chats.get(chat_id, {})
+        ctype = chat.get("type", {})
+        ctype_name = ctype.get("@type", "")
+
+        if ctype_name == "chatTypePrivate":
+            uid = int(ctype.get("user_id", 0))
+            user = self._client.users.get(uid, {})
+            if user.get("type", {}).get("@type") == "userTypeBot":
+                return False
+            return True
+
+        if ctype_name == "chatTypeSecret":
+            return False
+
+        # Basic group, supergroup, or channel: allow only if an active voice chat exists
+        # or the user has permission to manage/start voice chats.
+        video_chat = chat.get("video_chat", {})
+        if int(video_chat.get("group_call_id", 0)) != 0:
+            return True
+        perms = chat.get("permissions", {})
+        if ctype_name == "chatTypeSupergroup":
+            sg = self._client.supergroups.get(int(ctype.get("supergroup_id", 0)), {})
+            status = sg.get("status", {}).get("@type", "")
+            if status == "chatMemberStatusCreator":
+                return True
+            if status == "chatMemberStatusAdministrator":
+                return bool(sg["status"].get("rights", {}).get("can_manage_video_chats", False))
+            if sg.get("is_channel"):
+                return False
+        return bool(perms.get("can_manage_video_chats", False))

@@ -1,0 +1,1936 @@
+"""Accessible Conversation View with native GTK3 virtual DataViewCtrl, Space playback, and Context Menu."""
+
+from __future__ import annotations
+
+import re
+import shutil
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import wx
+import wx.dataview as dv
+
+from nvgram.core.event_bus import EventBus
+from nvgram.core.events import (
+    ChatActionUpdated,
+    ChatDraftUpdated,
+    ChatOnlineCountChanged,
+    ChatUpdated,
+    FileDownloadProgress,
+    MessageEdited,
+    MessageInteractionUpdated,
+    MessagesDeleted,
+    NewMessageReceived,
+    PlaybackStateChanged,
+    SpeechAnnounceRequested,
+    UserStatusChanged,
+)
+from nvgram.media.audio_service import AudioService
+from nvgram.media.call_service import CallService
+from nvgram.services.chat_service import ChatService
+from nvgram.services.client_service import ClientService, format_user_status
+from nvgram.services.message_service import MessageService
+from nvgram.services.secret_chat_service import SecretChatService
+from nvgram.ui.bot_keyboard_dialog import BotKeyboardDialog
+from nvgram.ui.group_call_dialog import GroupCallDialog
+from nvgram.ui.group_manage_dialog import GroupManageDialog, PinnedMessagesDialog
+from nvgram.ui.poll_dialog import CreatePollDialog, ViewPollDialog
+from nvgram.ui.profile_dialog import ProfileDialog
+from nvgram.ui.schedule_dialog import ScheduledQueueDialog, ScheduleSendDialog
+from nvgram.ui.sticker_dialog import StickerDialog
+from nvgram.ui.topics_panel import TopicsDialog
+
+
+def _utf16_slice(text: str, offset: int, length: int) -> str:
+    """Slice a string using TDLib's UTF-16 code-unit offset and length."""
+    if offset < 0 or length <= 0:
+        return ""
+    raw = text.encode("utf-16-le")
+    start = offset * 2
+    end = (offset + length) * 2
+    return raw[start:end].decode("utf-16-le", errors="ignore")
+
+
+def extract_message_interactive_items(msg: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Extract clickable links, /commands, @mentions, #tags, and inline buttons from a message."""
+    if not msg or msg.get("@type") == "unread_separator":
+        return []
+    items: list[dict[str, Any]] = []
+    seen_values: set[str] = set()
+    content = msg.get("content", {})
+    ft = content.get("text") or content.get("caption")
+    if isinstance(ft, dict):
+        text = str(ft.get("text", ""))
+        for ent in ft.get("entities", ()):
+            etype = ent.get("type", {})
+            tname = etype.get("@type", "")
+            sub = _utf16_slice(text, int(ent.get("offset", 0)), int(ent.get("length", 0)))
+            if not sub:
+                continue
+            if tname == "textEntityTypeUrl":
+                url = sub if "://" in sub else f"https://{sub}"
+                items.append({"kind": "url", "label": f"Link: {sub}", "value": url})
+                seen_values.add(url)
+            elif tname == "textEntityTypeTextUrl":
+                url = str(etype.get("url", ""))
+                if url:
+                    items.append({"kind": "url", "label": f"Link: {sub}", "value": url})
+                    seen_values.add(url)
+            elif tname == "textEntityTypeEmailAddress":
+                val = f"mailto:{sub}"
+                items.append({"kind": "url", "label": f"Email: {sub}", "value": val})
+                seen_values.add(val)
+            elif tname == "textEntityTypeBotCommand":
+                val = f"{sub} "
+                items.append({"kind": "populate", "label": f"Command: {sub}", "value": val})
+                seen_values.add(val)
+            elif tname == "textEntityTypeMention":
+                val = f"{sub} "
+                items.append({"kind": "populate", "label": f"Mention: {sub}", "value": val})
+                seen_values.add(val)
+            elif tname == "textEntityTypeHashtag":
+                val = f"{sub} "
+                items.append({"kind": "populate", "label": f"Tag: {sub}", "value": val})
+                seen_values.add(val)
+
+        # Fallback regex scan in case TDLib omitted entities for plain URLs, /commands, or @mentions
+        for m in re.finditer(r"(https?://[^\s<>()]+|www\.[^\s<>()]+|t\.me/[^\s<>()]+)", text):
+            raw_url = m.group(1).rstrip(".,;:!?)]}")
+            url = raw_url if "://" in raw_url else f"https://{raw_url}"
+            if url not in seen_values:
+                items.append({"kind": "url", "label": f"Link: {raw_url}", "value": url})
+                seen_values.add(url)
+        for m in re.finditer(r"(?:^|\s)(/[a-zA-Z0-9_]{1,32}(?:@[a-zA-Z0-9_]+)?)", text):
+            cmd = m.group(1)
+            val = f"{cmd} "
+            if val not in seen_values:
+                items.append({"kind": "populate", "label": f"Command: {cmd}", "value": val})
+                seen_values.add(val)
+        for m in re.finditer(r"(?:^|\s)(@[a-zA-Z0-9_]{3,32})", text):
+            mention = m.group(1)
+            val = f"{mention} "
+            if val not in seen_values:
+                items.append({"kind": "populate", "label": f"Mention: {mention}", "value": val})
+                seen_values.add(val)
+
+    rm = msg.get("reply_markup", {})
+    if rm.get("@type") == "replyMarkupInlineKeyboard":
+        mid = int(msg.get("id", 0))
+        for row in rm.get("rows", ()):
+            for btn in row:
+                btext = str(btn.get("text", "Button"))
+                btype = btn.get("type", {})
+                btname = btype.get("@type", "")
+                if btname == "inlineKeyboardButtonTypeUrl":
+                    url = str(btype.get("url", ""))
+                    items.append({"kind": "url", "label": f"Button: {btext}", "value": url})
+                elif btname == "inlineKeyboardButtonTypeCallback":
+                    items.append(
+                        {
+                            "kind": "callback",
+                            "label": f"Button: {btext}",
+                            "value": str(btype.get("data", "")),
+                            "message_id": mid,
+                        }
+                    )
+                elif btname == "inlineKeyboardButtonTypeSwitchInline":
+                    items.append(
+                        {
+                            "kind": "populate",
+                            "label": f"Button: {btext}",
+                            "value": str(btype.get("query", "")),
+                        }
+                    )
+                elif btname == "inlineKeyboardButtonTypeCopyText":
+                    items.append(
+                        {
+                            "kind": "copy",
+                            "label": f"Button: {btext}",
+                            "value": str(btype.get("text", "")),
+                        }
+                    )
+                else:
+                    items.append({"kind": "unsupported", "label": f"Button: {btext}", "value": btname})
+    return items
+
+
+class _MessageListModel(dv.DataViewVirtualListModel):
+    """Virtual model for native GtkTreeView / DataViewCtrl message list."""
+
+    def __init__(self, formatter: Callable[[dict[str, Any]], str]) -> None:
+        super().__init__(0)
+        self._formatter = formatter
+        self.messages: list[dict[str, Any]] = []
+        self._text_cache: dict[int, str] = {}
+        self.playing_message_id: int | None = None
+        self.file_progress: dict[int, FileDownloadProgress] = {}
+
+    def GetColumnCount(self) -> int:  # noqa: N802
+        return 1
+
+    def GetColumnType(self, col: int) -> str:  # noqa: N802
+        return "string"
+
+    def GetValueByRow(self, row: int, col: int) -> str:  # noqa: N802
+        if not (0 <= row < len(self.messages)):
+            return ""
+        msg = self.messages[row]
+        mid = int(msg.get("id", row))
+        cached = self._text_cache.get(mid)
+        if cached is None:
+            cached = self._formatter(msg)
+            self._text_cache[mid] = cached
+        if self.playing_message_id == mid:
+            return f"Playing: {cached}"
+        return cached
+
+    def set_messages(self, messages: list[dict[str, Any]]) -> None:
+        self.messages = messages
+        self._text_cache.clear()
+        self.Reset(len(messages))
+
+    def prepend_messages(self, older: list[dict[str, Any]]) -> None:
+        self.messages = older + self.messages
+        self._text_cache.clear()
+        self.Reset(len(self.messages))
+
+    def append_message(self, msg: dict[str, Any]) -> None:
+        self.messages.append(msg)
+        self.RowAppended()
+
+    def refresh_message_id(self, message_id: int) -> None:
+        self._text_cache.pop(message_id, None)
+        for idx, m in enumerate(self.messages):
+            if int(m.get("id", -1)) == message_id:
+                self.RowChanged(idx)
+                break
+
+
+class _VirtualMessageList(dv.DataViewCtrl):
+    """Native virtual message list (GtkTreeView on Linux) with lazy pagination."""
+
+    def __init__(
+        self,
+        parent: wx.Window,
+        formatter: Callable[[dict[str, Any]], str],
+        on_reach_top: Callable[[], None],
+        on_message_viewed: Callable[[int], None] | None = None,
+        on_message_selected: Callable[[dict[str, Any] | None], None] | None = None,
+    ) -> None:
+        super().__init__(parent, style=dv.DV_SINGLE | dv.DV_NO_HEADER)
+        self.SetName("Messages")
+        self._model = _MessageListModel(formatter)
+        self.AssociateModel(self._model)
+        self._col = self.AppendTextColumn("Message", 0, width=780)
+        self._on_reach_top = on_reach_top
+        self._on_message_viewed = on_message_viewed
+        self._on_message_selected = on_message_selected
+        self._suppress_select_event = False
+
+        self.Bind(wx.EVT_SIZE, self._on_resize)
+        self.Bind(dv.EVT_DATAVIEW_SELECTION_CHANGED, self._on_selection_changed)
+
+    def _on_resize(self, event: wx.SizeEvent) -> None:
+        w = max(200, self.GetClientSize().width - 24)
+        self._col.SetWidth(w)
+        event.Skip()
+
+    def get_selected_index(self) -> int:
+        item = self.GetSelection()
+        return self._model.GetRow(item) if item.IsOk() else -1
+
+    def get_selected_message(self) -> dict[str, Any] | None:
+        idx = self.get_selected_index()
+        if 0 <= idx < len(self._model.messages):
+            msg = self._model.messages[idx]
+            if msg.get("@type") == "unread_separator":
+                return None
+            return msg
+        return None
+
+    def select_row(self, row: int) -> None:
+        if 0 <= row < len(self._model.messages):
+            self._suppress_select_event = True
+            try:
+                item = self._model.GetItem(row)
+                self.Select(item)
+                self.EnsureVisible(item)
+            finally:
+                self._suppress_select_event = False
+
+    def _on_selection_changed(self, event: dv.DataViewEvent) -> None:
+        if self._suppress_select_event:
+            event.Skip()
+            return
+        idx = self.get_selected_index()
+        if idx == 0 and self._model.messages:
+            self._on_reach_top()
+        if 0 <= idx < len(self._model.messages) and self._on_message_viewed is not None:
+            mid = int(self._model.messages[idx].get("id", 0))
+            if mid > 0:
+                self._on_message_viewed(mid)
+        if self._on_message_selected is not None:
+            self._on_message_selected(self.get_selected_message())
+        event.Skip()
+
+    def set_messages(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        select_last: bool = True,
+        select_index: int | None = None,
+    ) -> None:
+        self._model.set_messages(messages)
+        if not messages:
+            if self._on_message_selected is not None:
+                self._on_message_selected(None)
+            return
+        if select_index is not None and 0 <= select_index < len(messages):
+            self.select_row(select_index)
+        elif select_last:
+            self.select_row(len(messages) - 1)
+        if self._on_message_selected is not None:
+            self._on_message_selected(self.get_selected_message())
+
+    def prepend_messages(self, older: list[dict[str, Any]]) -> None:
+        if not older:
+            return
+        prev_idx = max(0, self.get_selected_index())
+        self._model.prepend_messages(older)
+        self.select_row(prev_idx + len(older))
+
+    def append_message(self, msg: dict[str, Any]) -> None:
+        self._model.append_message(msg)
+
+    def oldest_message_id(self) -> int:
+        return int(self._model.messages[0]["id"]) if self._model.messages else 0
+
+
+class ConversationPanel(wx.Panel):
+    """Chat conversation panel: Header -> Virtual Messages List -> Composer."""
+
+    def __init__(
+        self,
+        parent: wx.Window,
+        bus: EventBus,
+        client: ClientService,
+        chat_svc: ChatService,
+        msg_svc: MessageService,
+        secret_svc: SecretChatService,
+        call_svc: CallService,
+        audio_svc: AudioService,
+        run_async: Callable[[Any], None],
+        on_back: Callable[[], None],
+        on_open_chat: Callable[[int], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._bus = bus
+        self._client = client
+        self._chat_svc = chat_svc
+        self._msg_svc = msg_svc
+        self._secret_svc = secret_svc
+        self._call_svc = call_svc
+        self._audio_svc = audio_svc
+        self._run_async = run_async
+        self._on_back = on_back
+        self._on_open_chat = on_open_chat
+        self._chat_id: int | None = None
+        self._reply_to_id: int = 0
+        self._loading_older = False
+        self._active_action: str = ""
+        self._last_typing_sent: float = 0.0
+        self._draft_timer: wx.CallLater | None = None
+        self._updating_draft_from_remote = False
+        self._bot_commands: list[tuple[str, str]] = []
+        self._suggestion_mode: str = ""  # "" | "cmd" | "inline"
+        self._inline_query_id: int = 0
+        self._inline_results: list[dict[str, Any]] = []
+        self._inline_timer: wx.CallLater | None = None
+        self._inline_seq: int = 0
+        self._bot_user_id: int = 0
+        self._selected_ids: set[int] = set()
+        self._message_thread_id: int = 0
+
+        root = wx.BoxSizer(wx.VERTICAL)
+
+        # 1. Header Bar (Audio-only Call + E2EE key button for Secret Chats)
+        header = wx.BoxSizer(wx.HORIZONTAL)
+        self._back_btn = wx.Button(self, label="&Back")
+        self._profile_btn = wx.Button(self, label="Profile")
+        self._e2ee_btn = wx.Button(self, label="🔒 E2EE &Key")
+        self._e2ee_btn.Hide()
+        self._start_bot_btn = wx.Button(self, label="Start &Bot")
+        self._start_bot_btn.Hide()
+        self._join_btn = wx.Button(self, label="&Join")
+        self._join_btn.Hide()
+        self._topics_btn = wx.Button(self, label="&Topics")
+        self._topics_btn.Hide()
+        self._pinned_btn = wx.Button(self, label="Pi&nned")
+        self._manage_btn = wx.Button(self, label="Mana&ge")
+        self._manage_btn.Hide()
+        self._search_btn = wx.Button(self, label="Sea&rch")
+        self._voice_call_btn = wx.Button(self, label="&Call")
+
+        header.Add(self._back_btn, 0, wx.RIGHT, 6)
+        header.Add(self._profile_btn, 1, wx.RIGHT, 6)
+        header.Add(self._e2ee_btn, 0, wx.RIGHT, 6)
+        header.Add(self._start_bot_btn, 0, wx.RIGHT, 6)
+        header.Add(self._join_btn, 0, wx.RIGHT, 6)
+        header.Add(self._topics_btn, 0, wx.RIGHT, 6)
+        header.Add(self._pinned_btn, 0, wx.RIGHT, 6)
+        header.Add(self._manage_btn, 0, wx.RIGHT, 6)
+        header.Add(self._search_btn, 0, wx.RIGHT, 6)
+        header.Add(self._voice_call_btn, 0)
+        root.Add(header, 0, wx.ALL | wx.EXPAND, 8)
+
+        # 2. Virtual Lazy Messages List
+        self._msg_list = _VirtualMessageList(
+            self,
+            formatter=self._format_message,
+            on_reach_top=self._on_reach_top,
+            on_message_viewed=self._on_message_viewed,
+            on_message_selected=self._on_message_selected,
+        )
+        root.Add(self._msg_list, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 8)
+
+        # 2a. Selected Message Interactive Links & Buttons Bar (Unigram-style Tab target)
+        self._msg_actions_panel = wx.Panel(self)
+        self._msg_actions_panel.SetName("Message Links and Buttons")
+        self._msg_actions_sizer = wx.WrapSizer(wx.HORIZONTAL)
+        self._msg_actions_panel.SetSizer(self._msg_actions_sizer)
+        self._msg_actions_panel.Hide()
+        root.Add(self._msg_actions_panel, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 8)
+
+        # 2b. Bot Reply Keyboard Bar (hidden unless bot sends replyMarkupShowKeyboard)
+        self._reply_kb_panel = wx.Panel(self)
+        self._reply_kb_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        self._reply_kb_panel.SetSizer(self._reply_kb_sizer)
+        self._reply_kb_panel.Hide()
+        root.Add(self._reply_kb_panel, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 8)
+
+        # 2d. Reply Preview Banner (hidden unless replying)
+        self._reply_banner = wx.StaticText(self, label="")
+        self._reply_banner.Hide()
+        root.Add(self._reply_banner, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 8)
+
+        # 3. Composer (Label + Input Box + Attach + More + Voice Message + Send)
+        composer = wx.BoxSizer(wx.HORIZONTAL)
+        self._msg_label = wx.StaticText(self, label="&Message:")
+        self._input_ctrl = wx.TextCtrl(self, style=wx.TE_PROCESS_ENTER)
+        self._input_ctrl.SetName("Message")
+        self._input_ctrl.SetHint("Type a message...")
+        self._attach_btn = wx.Button(self, label="&Attach")
+        self._more_btn = wx.Button(self, label="M&ore")
+        self._voice_msg_btn = wx.Button(self, label="Voice &Message")
+        self._send_btn = wx.Button(self, label="&Send")
+
+        composer.Add(self._msg_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+        composer.Add(self._input_ctrl, 1, wx.RIGHT | wx.EXPAND, 6)
+        composer.Add(self._attach_btn, 0, wx.RIGHT, 6)
+        composer.Add(self._more_btn, 0, wx.RIGHT, 6)
+        composer.Add(self._voice_msg_btn, 0, wx.RIGHT, 6)
+        composer.Add(self._send_btn, 0)
+        root.Add(composer, 0, wx.ALL | wx.EXPAND, 8)
+
+        self.SetSizer(root)
+
+        self._back_btn.Bind(wx.EVT_BUTTON, lambda _e: self._on_back())
+        self._profile_btn.Bind(wx.EVT_BUTTON, self._on_open_profile)
+        self._e2ee_btn.Bind(wx.EVT_BUTTON, self._on_show_e2ee_key)
+        self._start_bot_btn.Bind(wx.EVT_BUTTON, self._on_start_bot)
+        self._join_btn.Bind(wx.EVT_BUTTON, self._on_join_chat)
+        self._topics_btn.Bind(wx.EVT_BUTTON, self._on_open_topics)
+        self._pinned_btn.Bind(wx.EVT_BUTTON, self._on_open_pinned)
+        self._manage_btn.Bind(wx.EVT_BUTTON, self._on_manage_group)
+        self._search_btn.Bind(wx.EVT_BUTTON, self._on_search_chat)
+        self._voice_call_btn.Bind(wx.EVT_BUTTON, lambda _e: self._start_call())
+        self._attach_btn.Bind(wx.EVT_BUTTON, self._on_attach_file)
+        self._more_btn.Bind(wx.EVT_BUTTON, self._on_composer_more)
+        self._voice_msg_btn.Bind(wx.EVT_BUTTON, self._on_toggle_voice_record)
+        self._send_btn.Bind(wx.EVT_BUTTON, self._on_send)
+        self._input_ctrl.Bind(wx.EVT_TEXT_ENTER, self._on_send)
+        self._input_ctrl.Bind(wx.EVT_TEXT, self._on_input_text)
+        self._input_ctrl.Bind(wx.EVT_KEY_DOWN, self._on_input_key)
+
+        self._msg_list.Bind(wx.EVT_KEY_DOWN, self._on_msg_list_key)
+        self._msg_list.Bind(wx.EVT_CONTEXT_MENU, self._on_msg_context_menu)
+
+        self._unsubs = [
+            self._bus.subscribe_ui(NewMessageReceived, self._on_new_message),
+            self._bus.subscribe_ui(MessageEdited, self._on_message_edited),
+            self._bus.subscribe_ui(MessagesDeleted, self._on_messages_deleted),
+            self._bus.subscribe_ui(MessageInteractionUpdated, self._on_interaction_updated),
+            self._bus.subscribe_ui(ChatUpdated, self._on_chat_updated),
+            self._bus.subscribe_ui(ChatOnlineCountChanged, self._on_online_count),
+            self._bus.subscribe_ui(ChatActionUpdated, self._on_chat_action),
+            self._bus.subscribe_ui(ChatDraftUpdated, self._on_draft_updated),
+            self._bus.subscribe_ui(UserStatusChanged, self._on_user_status),
+            self._bus.subscribe_ui(PlaybackStateChanged, self._on_playback_state),
+            self._bus.subscribe_ui(FileDownloadProgress, self._on_file_progress),
+        ]
+
+    def _on_message_viewed(self, message_id: int) -> None:
+        """Mark a message as read only when the user actually focuses/navigates to it."""
+        if self._chat_id is not None and message_id > 0 and self._msg_list.HasFocus():
+            self._run_async(self._chat_svc.mark_all_as_read(self._chat_id, [message_id]))
+
+    def _on_message_selected(self, msg: dict[str, Any] | None) -> None:
+        """Rebuild native Tab-focusable links, commands, and inline buttons for the selected message."""
+        self._msg_actions_sizer.Clear(delete_windows=True)
+        items = extract_message_interactive_items(msg)
+        if not items:
+            self._msg_actions_panel.Hide()
+            self.Layout()
+            return
+        for item in items[:24]:
+            btn = wx.Button(self._msg_actions_panel, label=item["label"])
+            btn.SetName(item["label"])
+            self.Bind(
+                wx.EVT_BUTTON,
+                lambda _e, it=item: self._activate_interactive_item(it),
+                btn,
+            )
+            self._msg_actions_sizer.Add(btn, 0, wx.RIGHT | wx.BOTTOM, 4)
+        self._msg_actions_panel.Show()
+        self.Layout()
+
+    def _activate_interactive_item(self, item: dict[str, Any]) -> None:
+        kind = item.get("kind")
+        val = str(item.get("value", ""))
+        if kind == "url":
+            if val:
+                wx.LaunchDefaultBrowser(val)
+        elif kind == "populate":
+            self._updating_draft_from_remote = True
+            try:
+                self._input_ctrl.SetValue(val)
+                self._input_ctrl.SetInsertionPointEnd()
+            finally:
+                self._updating_draft_from_remote = False
+            self._input_ctrl.SetFocus()
+        elif kind == "callback":
+            if self._chat_id is not None:
+                self._run_async(
+                    self._send_inline_callback(self._chat_id, int(item.get("message_id", 0)), val)
+                )
+        elif kind == "copy":
+            if val and wx.TheClipboard.Open():
+                wx.TheClipboard.SetData(wx.TextDataObject(val))
+                wx.TheClipboard.Close()
+                self._run_async(self._bus.publish(SpeechAnnounceRequested("Copied", False)))
+        else:
+            self._run_async(
+                self._bus.publish(SpeechAnnounceRequested(f"Unsupported button: {val}", True))
+            )
+
+    async def _send_inline_callback(self, chat_id: int, message_id: int, data_b64: str) -> None:
+        try:
+            res = await self._msg_svc.click_inline_button(chat_id, message_id, data_b64)
+            text = str(res.get("text", "")).strip()
+            if text:
+                await self._bus.publish(SpeechAnnounceRequested(text, True))
+        except Exception as err:
+            await self._bus.publish(SpeechAnnounceRequested(f"Button error: {err}", True))
+
+    def close_current_chat(self) -> None:
+        if self._draft_timer is not None and self._draft_timer.IsRunning():
+            self._draft_timer.Stop()
+        if self._chat_id is not None:
+            cid = self._chat_id
+            text = self._input_ctrl.GetValue()
+            self._run_async(self._chat_svc.set_chat_draft(cid, text, self._reply_to_id))
+            self._run_async(self._chat_svc.close_chat(cid))
+            self._chat_id = None
+
+    def open_chat(self, chat_id: int, *, message_thread_id: int = 0) -> None:
+        self._chat_id = chat_id
+        self._message_thread_id = message_thread_id
+        self._reply_to_id = 0
+        self._selected_ids.clear()
+        self._active_action = ""
+        self._bot_commands = []
+        self._bot_user_id = 0
+        self._update_reply_keyboard(None)
+        self._reply_banner.Hide()
+        self._msg_label.SetLabel("&Message:")
+        self._loading_older = False
+        self._msg_list.set_messages([], select_last=False)
+
+        # Load existing cloud draft synced from phone/other devices
+        chat = self._client.chats.get(chat_id, {})
+        draft = chat.get("draft_message")
+        draft_text = (
+            draft.get("input_message_text", {}).get("text", {}).get("text", "")
+            if isinstance(draft, dict)
+            else ""
+        )
+        self._updating_draft_from_remote = True
+        try:
+            self._input_ctrl.SetValue(draft_text)
+        finally:
+            self._updating_draft_from_remote = False
+
+        self._update_header()
+        self._run_async(self._load_chat(chat_id))
+        self._run_async(self._load_bot_commands(chat_id))
+        self._input_ctrl.SetFocus()
+
+    async def _load_bot_commands(self, chat_id: int) -> None:
+        chat = self._client.chats.get(chat_id, {})
+        ctype = chat.get("type", {})
+        tname = ctype.get("@type", "")
+        cmds: list[tuple[str, str]] = []
+        bot_uid = 0
+        try:
+            if tname == "chatTypePrivate":
+                uid = int(ctype.get("user_id", 0))
+                if uid:
+                    user = self._client.users.get(uid, {})
+                    full = await self._chat_svc.get_user_full_info(uid)
+                    bot_info = full.get("bot_info")
+                    if bot_info or user.get("type", {}).get("@type") == "userTypeBot":
+                        bot_uid = uid
+                    for c in (bot_info or {}).get("commands", ()):
+                        cmds.append((str(c.get("command", "")), str(c.get("description", ""))))
+            elif tname == "chatTypeSupergroup":
+                sg_id = int(ctype.get("supergroup_id", 0))
+                full = await self._chat_svc.get_supergroup_full_info(sg_id)
+                for bc in full.get("bot_commands", ()):
+                    for c in bc.get("commands", ()):
+                        cmds.append((str(c.get("command", "")), str(c.get("description", ""))))
+            elif tname == "chatTypeBasicGroup":
+                bg_id = int(ctype.get("basic_group_id", 0))
+                full = await self._chat_svc.get_basic_group_full_info(bg_id)
+                for bc in full.get("bot_commands", ()):
+                    for c in bc.get("commands", ()):
+                        cmds.append((str(c.get("command", "")), str(c.get("description", ""))))
+        except Exception:
+            pass
+        wx.CallAfter(self._apply_bot_commands, chat_id, bot_uid, cmds)
+
+    def _apply_bot_commands(self, chat_id: int, bot_uid: int, cmds: list[tuple[str, str]]) -> None:
+        if chat_id != self._chat_id:
+            return
+        self._bot_user_id = bot_uid
+        self._bot_commands = cmds
+        self._start_bot_btn.Show(bot_uid > 0 and len(self._msg_list._model.messages) == 0)
+        self.Layout()
+
+    async def _load_chat(self, chat_id: int) -> None:
+        await self._chat_svc.open_chat(chat_id)
+        chat = self._client.chats.get(chat_id, {})
+        unread_count = int(chat.get("unread_count", 0))
+        last_read_id = int(chat.get("last_read_inbox_message_id", 0))
+
+        collected: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+
+        if unread_count > 0 and last_read_id > 0:
+            # Fetch messages around the unread boundary so we drop right at the first unread message
+            batch = await self._gateway_history_around(chat_id, last_read_id)
+            collected.extend(batch)
+        else:
+            from_id = 0
+            for _ in range(5):
+                batch = await self._msg_svc.get_chat_history(
+                    chat_id, from_message_id=from_id, limit=30
+                )
+                if not batch:
+                    break
+                added = 0
+                for m in batch:
+                    mid = int(m["id"])
+                    if mid not in seen_ids:
+                        seen_ids.add(mid)
+                        collected.append(m)
+                        added += 1
+                if len(collected) >= 30 or added == 0:
+                    break
+                from_id = int(batch[-1]["id"])
+
+        ordered = sorted(collected, key=lambda m: int(m["id"]))
+        select_idx: int | None = None
+        if unread_count > 0 and last_read_id > 0 and ordered:
+            # Insert "--- Unread Messages ---" separator right after last_read_id
+            insert_at = next(
+                (i for i, m in enumerate(ordered) if int(m["id"]) > last_read_id),
+                len(ordered),
+            )
+            sep = {"id": -1, "@type": "unread_separator", "unread_count": unread_count}
+            ordered.insert(insert_at, sep)
+            select_idx = insert_at
+
+        wx.CallAfter(
+            self._apply_initial_messages,
+            chat_id,
+            ordered,
+            select_idx,
+        )
+
+    def _apply_initial_messages(
+        self, chat_id: int, ordered: list[dict[str, Any]], select_idx: int | None
+    ) -> None:
+        if chat_id != self._chat_id:
+            return
+        self._msg_list.set_messages(
+            ordered,
+            select_last=(select_idx is None),
+            select_index=select_idx,
+        )
+        self._start_bot_btn.Show(self._bot_user_id > 0 and len(ordered) == 0)
+        if ordered:
+            for m in reversed(ordered):
+                if m.get("reply_markup", {}).get("@type") == "replyMarkupShowKeyboard":
+                    self._update_reply_keyboard(m["reply_markup"])
+                    break
+        self.Layout()
+
+    async def _gateway_history_around(self, chat_id: int, last_read_id: int) -> list[dict[str, Any]]:
+        seen: dict[int, dict[str, Any]] = {}
+        for offset in (-25, 0):
+            batch = await self._msg_svc.get_chat_history(
+                chat_id, from_message_id=last_read_id, offset=offset, limit=40
+            )
+            for m in batch:
+                seen[int(m["id"])] = m
+        return list(seen.values())
+
+    def _on_reach_top(self) -> None:
+        if self._chat_id is None or self._loading_older:
+            return
+        oldest = self._msg_list.oldest_message_id()
+        if oldest <= 0:
+            return
+        self._loading_older = True
+        self._run_async(self._load_older(self._chat_id, oldest))
+
+    async def _load_older(self, chat_id: int, from_message_id: int) -> None:
+        try:
+            older = await self._msg_svc.get_chat_history(
+                chat_id, from_message_id=from_message_id, limit=30
+            )
+            wx.CallAfter(self._apply_older, chat_id, list(reversed(older)))
+        finally:
+            self._loading_older = False
+
+    def _apply_older(self, chat_id: int, older: list[dict[str, Any]]) -> None:
+        if chat_id == self._chat_id and older:
+            self._msg_list.prepend_messages(older)
+
+    def _update_header(self) -> None:
+        if self._chat_id is None:
+            return
+        chat = self._client.chats.get(self._chat_id, {})
+        title = chat.get("title", f"Chat {self._chat_id}")
+        ctype = chat.get("type", {})
+        ctype_name = ctype.get("@type", "")
+        parts: list[str] = []
+
+        if ctype_name == "chatTypePrivate":
+            uid = int(ctype["user_id"])
+            user = self._client.users.get(uid, {})
+            parts.append(format_user_status(user.get("status")))
+        elif ctype_name == "chatTypeSecret":
+            parts.append("🔒 100% End-to-End Encrypted")
+        elif ctype_name == "chatTypeSupergroup":
+            sg = self._client.supergroups.get(int(ctype["supergroup_id"]), {})
+            mcount = int(sg.get("member_count", 0))
+            if sg.get("is_channel"):
+                if mcount:
+                    parts.append(f"{mcount} subscribers")
+            else:
+                if mcount:
+                    parts.append(f"{mcount} members")
+                if online := self._client.online_counts.get(self._chat_id):
+                    parts.append(f"{online} online")
+        elif ctype_name == "chatTypeBasicGroup":
+            bg = self._client.basic_groups.get(int(ctype["basic_group_id"]), {})
+            if mcount := int(bg.get("member_count", 0)):
+                parts.append(f"{mcount} members")
+            if online := self._client.online_counts.get(self._chat_id):
+                parts.append(f"{online} online")
+
+        if self._active_action:
+            parts.append(self._active_action)
+
+        subtitle = f" — {', '.join(parts)}" if parts else ""
+        self._profile_btn.SetLabel(f"{title}{subtitle}")
+        self._e2ee_btn.Show(ctype_name == "chatTypeSecret")
+        is_group = ctype_name in ("chatTypeBasicGroup", "chatTypeSupergroup")
+        is_forum = False
+        can_join = False
+        if ctype_name == "chatTypeSupergroup":
+            sg = self._client.supergroups.get(int(ctype["supergroup_id"]), {})
+            is_forum = bool(sg.get("is_forum", False))
+            status_type = sg.get("status", {}).get("@type", "")
+            can_join = status_type == "chatMemberStatusLeft"
+        self._join_btn.Show(can_join)
+        self._topics_btn.Show(is_forum)
+        self._manage_btn.Show(is_group)
+        self._voice_call_btn.Show(self._chat_svc.can_start_or_join_call(self._chat_id))
+        self.Layout()
+
+    def _on_show_e2ee_key(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is None:
+            return
+        chat = self._client.chats.get(self._chat_id, {})
+        ctype = chat.get("type", {})
+        if ctype.get("@type") != "chatTypeSecret":
+            return
+        sc_id = int(ctype.get("secret_chat_id", 0))
+        sc = self._client.secret_chats.get(sc_id, {})
+        key_hash = str(sc.get("key_hash", ""))
+        fp = self._secret_svc.format_key_fingerprint(key_hash) if key_hash else "Pending key exchange..."
+        ttl = int(chat.get("message_auto_delete_time", 0))
+
+        ttl_options = [
+            ("Off (0s)", 0),
+            ("5 seconds", 5),
+            ("1 minute", 60),
+            ("1 hour", 3600),
+            ("1 day", 86400),
+            ("1 week", 604800),
+        ]
+        dlg = wx.SingleChoiceDialog(
+            self,
+            f"🔒 100% End-to-End Encrypted\n\nKey Fingerprint:\n{fp}\n\n"
+            f"Current Self-Destruct Timer: {ttl}s\nSelect new timer (or Cancel to keep):",
+            "End-to-End Encryption & Self-Destruct Timer",
+            [opt[0] for opt in ttl_options],
+        )
+        if dlg.ShowModal() == wx.ID_OK:
+            new_ttl = ttl_options[dlg.GetSelection()][1]
+            self._run_async(self._secret_svc.set_auto_delete_time(self._chat_id, new_ttl))
+        dlg.Destroy()
+
+    def _on_chat_updated(self, event: ChatUpdated) -> None:
+        if event.chat_id == self._chat_id:
+            self._msg_list._model._text_cache.clear()
+            for idx in range(len(self._msg_list._model.messages)):
+                self._msg_list._model.RowChanged(idx)
+
+    def _on_online_count(self, event: ChatOnlineCountChanged) -> None:
+        if event.chat_id == self._chat_id:
+            self._update_header()
+
+    def _on_chat_action(self, event: ChatActionUpdated) -> None:
+        if event.chat_id != self._chat_id:
+            return
+        if not event.action_text:
+            self._active_action = ""
+        else:
+            name = self._client.users.get(event.user_id, {}).get("first_name", "")
+            self._active_action = f"{name} is {event.action_text}".strip() if name else event.action_text
+        self._update_header()
+
+    def _on_interaction_updated(self, event: MessageInteractionUpdated) -> None:
+        if event.chat_id != self._chat_id:
+            return
+        for m in self._msg_list._model.messages:
+            if int(m.get("id", -1)) == event.message_id:
+                m["interaction_info"] = event.interaction_info
+                self._msg_list._model.refresh_message_id(event.message_id)
+                break
+
+    def _on_new_message(self, event: NewMessageReceived) -> None:
+        if event.chat_id == self._chat_id:
+            self._msg_list.append_message(event.message)
+            self._start_bot_btn.Hide()
+            rm = event.message.get("reply_markup", {})
+            if rm.get("@type") == "replyMarkupShowKeyboard":
+                self._update_reply_keyboard(rm)
+            elif rm.get("@type") == "replyMarkupRemoveKeyboard":
+                self._update_reply_keyboard(None)
+
+    def _on_message_edited(self, event: MessageEdited) -> None:
+        if event.chat_id != self._chat_id:
+            return
+        for m in self._msg_list._model.messages:
+            if int(m.get("id", -1)) == event.message_id:
+                m["content"] = event.content
+                self._msg_list._model.refresh_message_id(event.message_id)
+                break
+
+    def _on_messages_deleted(self, event: MessagesDeleted) -> None:
+        if event.chat_id != self._chat_id:
+            return
+        deleted = set(event.message_ids)
+        remaining = [m for m in self._msg_list._model.messages if int(m.get("id", -1)) not in deleted]
+        if len(remaining) != len(self._msg_list._model.messages):
+            self._msg_list.set_messages(remaining, select_last=False)
+
+    def _on_user_status(self, event: UserStatusChanged) -> None:
+        if self._chat_id is None:
+            return
+        chat = self._client.chats.get(self._chat_id, {})
+        ctype = chat.get("type", {})
+        if ctype.get("@type") == "chatTypePrivate" and int(ctype.get("user_id", 0)) == event.user_id:
+            self._update_header()
+
+    def _on_playback_state(self, event: PlaybackStateChanged) -> None:
+        prev_id = self._msg_list._model.playing_message_id
+        self._msg_list._model.playing_message_id = (
+            event.message_id if event.state == "playing" else None
+        )
+        if prev_id is not None:
+            self._msg_list._model.refresh_message_id(prev_id)
+        if event.message_id != prev_id:
+            self._msg_list._model.refresh_message_id(event.message_id)
+
+        if event.natural_end and event.state == "stopped":
+            self._auto_advance_playback(event.message_id)
+
+    def _auto_advance_playback(self, finished_msg_id: int) -> None:
+        msgs = self._msg_list._model.messages
+        start_idx = next(
+            (i for i, m in enumerate(msgs) if int(m.get("id", -1)) == finished_msg_id),
+            -1,
+        )
+        if start_idx < 0:
+            return
+        for idx in range(start_idx + 1, len(msgs)):
+            f_obj, _ = self._extract_playable_file(msgs[idx])
+            if f_obj is not None:
+                self._msg_list.select_row(idx)
+                self._run_async(self._download_and_toggle_play(int(msgs[idx]["id"]), f_obj))
+                break
+
+    def _on_draft_updated(self, event: ChatDraftUpdated) -> None:
+        if event.chat_id != self._chat_id:
+            return
+        if self._input_ctrl.GetValue() != event.draft_text:
+            self._updating_draft_from_remote = True
+            try:
+                self._input_ctrl.SetValue(event.draft_text)
+                self._input_ctrl.SetInsertionPointEnd()
+            finally:
+                self._updating_draft_from_remote = False
+
+    def _on_input_text(self, _event: wx.CommandEvent) -> None:
+        if self._updating_draft_from_remote or self._chat_id is None:
+            return
+        val = self._input_ctrl.GetValue()
+        if val == "/" and self._bot_commands:
+            wx.CallAfter(self._show_command_menu)
+        elif val.startswith("@") and " " in val:
+            bot_part, query = val[1:].split(" ", 1)
+            bot_part = bot_part.strip()
+            if bot_part:
+                if self._inline_timer is not None and self._inline_timer.IsRunning():
+                    self._inline_timer.Stop()
+                self._inline_seq += 1
+                seq = self._inline_seq
+                self._inline_timer = wx.CallLater(
+                    350, self._trigger_inline_query, bot_part, query, seq
+                )
+
+        now = time.monotonic()
+        if now - self._last_typing_sent >= 4.0 and val:
+            self._last_typing_sent = now
+            self._run_async(self._chat_svc.send_chat_action(self._chat_id, "chatActionTyping"))
+        if self._draft_timer is not None and self._draft_timer.IsRunning():
+            self._draft_timer.Stop()
+        cid = self._chat_id
+        self._draft_timer = wx.CallLater(
+            1000,
+            lambda: self._run_async(
+                self._chat_svc.set_chat_draft(cid, self._input_ctrl.GetValue(), self._reply_to_id)
+            ),
+        )
+
+    def _show_command_menu(self) -> None:
+        if not self._bot_commands or self._input_ctrl.GetValue() != "/":
+            return
+        menu = wx.Menu()
+        for cmd, desc in self._bot_commands:
+            label = f"/{cmd} — {desc}" if desc else f"/{cmd}"
+            item = menu.Append(wx.ID_ANY, label)
+            self.Bind(
+                wx.EVT_MENU,
+                lambda _e, c=cmd: self._insert_bot_command(c),
+                item,
+            )
+        self._input_ctrl.PopupMenu(menu)
+        menu.Destroy()
+
+    def _insert_bot_command(self, cmd: str) -> None:
+        self._updating_draft_from_remote = True
+        try:
+            self._input_ctrl.SetValue(f"/{cmd} ")
+            self._input_ctrl.SetInsertionPointEnd()
+        finally:
+            self._updating_draft_from_remote = False
+        self._input_ctrl.SetFocus()
+
+    def _on_input_key(self, event: wx.KeyEvent) -> None:
+        code = event.GetKeyCode()
+        if code == wx.WXK_ESCAPE and self._reply_to_id > 0:
+            self._cancel_reply()
+            return
+        if event.ControlDown() and code == ord("O"):
+            self._on_attach_file(event)
+            return
+        event.Skip()
+
+    def _trigger_inline_query(self, bot_username: str, query: str, seq: int) -> None:
+        if self._chat_id is None:
+            return
+        self._run_async(self._fetch_inline_results(self._chat_id, bot_username, query, seq))
+
+    async def _fetch_inline_results(
+        self, chat_id: int, bot_username: str, query: str, seq: int
+    ) -> None:
+        try:
+            chats = await self._chat_svc.search_public_chats(bot_username)
+            bot_uid = 0
+            for c in chats:
+                ctype = c.get("type", {})
+                if ctype.get("@type") == "chatTypePrivate":
+                    uid = int(ctype.get("user_id", 0))
+                    u = self._client.users.get(uid, {})
+                    if u.get("type", {}).get("@type") == "userTypeBot":
+                        bot_uid = uid
+                        break
+            if not bot_uid:
+                return
+            res = await self._msg_svc.get_inline_bot_results(bot_uid, chat_id, query)
+            qid = int(res.get("inline_query_id", 0))
+            items = list(res.get("results", ()))
+            wx.CallAfter(self._apply_inline_results, seq, qid, items)
+        except Exception:
+            pass
+
+    def _apply_inline_results(self, seq: int, qid: int, items: list[dict[str, Any]]) -> None:
+        if seq != self._inline_seq or not items or self._chat_id is None:
+            return
+        menu = wx.Menu()
+        for r in items[:15]:
+            title = r.get("title") or r.get("type") or r.get("@type", "Result")
+            desc = r.get("description", "")
+            label = f"{title} — {desc}" if desc else str(title)
+            rid = str(r.get("id", ""))
+            item = menu.Append(wx.ID_ANY, label)
+            self.Bind(
+                wx.EVT_MENU,
+                lambda _e, r_id=rid, q_id=qid: self._send_inline_choice(q_id, r_id),
+                item,
+            )
+        self._input_ctrl.PopupMenu(menu)
+        menu.Destroy()
+
+    def _send_inline_choice(self, query_id: int, result_id: str) -> None:
+        if self._chat_id is None or not result_id:
+            return
+        reply_id = self._reply_to_id
+        self._cancel_reply()
+        self._input_ctrl.Clear()
+        self._run_async(
+            self._msg_svc.send_inline_result(
+                self._chat_id, query_id, result_id, reply_to_message_id=reply_id
+            )
+        )
+
+    def _update_reply_keyboard(self, markup: dict[str, Any] | None) -> None:
+        self._reply_kb_sizer.Clear(delete_windows=True)
+        if not markup or markup.get("@type") != "replyMarkupShowKeyboard":
+            self._reply_kb_panel.Hide()
+            self.Layout()
+            return
+        for row in markup.get("rows", ())[:3]:
+            for btn in row[:4]:
+                lbl = str(btn.get("text", "Button"))
+                b = wx.Button(self._reply_kb_panel, label=lbl)
+                self.Bind(
+                    wx.EVT_BUTTON,
+                    lambda _e, txt=lbl: self._send_quick_text(txt),
+                    b,
+                )
+                self._reply_kb_sizer.Add(b, 0, wx.RIGHT, 6)
+        self._reply_kb_panel.Show()
+        self.Layout()
+
+    def _send_quick_text(self, text: str) -> None:
+        if self._chat_id is not None and text:
+            self._run_async(self._msg_svc.send_text(self._chat_id, text))
+
+    def _on_start_bot(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is not None and self._bot_user_id:
+            self._run_async(self._msg_svc.send_bot_start(self._bot_user_id, self._chat_id))
+            self._start_bot_btn.Hide()
+            self.Layout()
+
+    def _on_join_chat(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is not None:
+            self._run_async(self._chat_svc.join_chat(self._chat_id))
+            self._join_btn.Hide()
+            self.Layout()
+
+    def _on_open_topics(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is None:
+            return
+        title = self._client.chats.get(self._chat_id, {}).get("title", "Forum")
+        dlg = TopicsDialog(
+            self,
+            self._chat_id,
+            title,
+            self._chat_svc,
+            self._run_async,
+            lambda cid, tid: self.open_chat(cid, message_thread_id=tid),
+        )
+        dlg.ShowModal()
+        dlg.Destroy()
+
+    def _on_open_pinned(self, _event: wx.Event) -> None:
+        if self._chat_id is None:
+            return
+        dlg = PinnedMessagesDialog(
+            self,
+            self._chat_id,
+            self._chat_svc,
+            self._run_async,
+            on_jump=self._jump_to_message_id,
+        )
+        dlg.ShowModal()
+        dlg.Destroy()
+
+    def _jump_to_message_id(self, message_id: int) -> None:
+        for idx, m in enumerate(self._msg_list._model.messages):
+            if int(m.get("id", -1)) == message_id:
+                self._msg_list.select_row(idx)
+                return
+
+    def _on_manage_group(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is None:
+            return
+        dlg = GroupManageDialog(
+            self,
+            self._chat_id,
+            self._client,
+            self._chat_svc,
+            self._run_async,
+            on_left_chat=self._on_back,
+        )
+        dlg.ShowModal()
+        dlg.Destroy()
+
+    def _open_comments_selected(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None or self._chat_id is None:
+            return
+        self._run_async(self._load_comments_thread(self._chat_id, int(msg["id"])))
+
+    async def _load_comments_thread(self, chat_id: int, message_id: int) -> None:
+        try:
+            thread = await self._msg_svc.get_message_thread(chat_id, message_id)
+            target_cid = int(thread.get("chat_id", 0))
+            thread_id = int(thread.get("message_thread_id", 0))
+            if target_cid:
+                wx.CallAfter(self.open_chat, target_cid, message_thread_id=thread_id)
+        except Exception as err:
+            await self._bus.publish(SpeechAnnounceRequested(f"Comments unavailable: {err}", True))
+
+    def _format_message(self, msg: dict[str, Any]) -> str:
+        if msg.get("@type") == "unread_separator":
+            cnt = int(msg.get("unread_count", 0))
+            return f"--- {cnt} Unread Messages ---" if cnt else "--- Unread Messages ---"
+        sender = msg.get("sender_id", {})
+        sender_name = "Unknown"
+        if sender.get("@type") == "messageSenderUser":
+            uid = int(sender["user_id"])
+            sender_name = self._client.users.get(uid, {}).get("first_name", f"User {uid}")
+        elif sender.get("@type") == "messageSenderChat":
+            cid = int(sender["chat_id"])
+            sender_name = self._client.chats.get(cid, {}).get("title", f"Chat {cid}")
+
+        content = msg.get("content", {})
+        match content.get("@type"):
+            case "messageText":
+                body = content.get("text", {}).get("text", "")
+            case "messageVoiceNote":
+                dur = int(content.get("voice_note", {}).get("duration", 0))
+                body = f"[Voice Note — {self._format_duration(dur)}]" if dur else "[Voice Note]"
+            case "messageCall":
+                body = self._format_call(content, is_outgoing=bool(msg.get("is_outgoing", False)))
+            case "messagePhoto":
+                cap = content.get("caption", {}).get("text", "")
+                body = f"[Photo: {cap}]" if cap else "[Photo]"
+            case "messageVideo":
+                cap = content.get("caption", {}).get("text", "")
+                body = f"[Video: {cap}]" if cap else "[Video]"
+            case "messageDocument":
+                name = content.get("document", {}).get("file_name", "")
+                body = f"[File: {name}]" if name else "[File]"
+            case "messageAudio":
+                audio = content.get("audio", {})
+                title = audio.get("title") or audio.get("file_name") or "Audio"
+                body = f"[Audio: {title}]"
+            case "messageSticker":
+                emoji = content.get("sticker", {}).get("emoji", "")
+                body = f"[Sticker {emoji}]".strip()
+            case "messageAnimation":
+                body = "[GIF]"
+            case "messagePoll":
+                body = f"[Poll: {content.get('poll', {}).get('question', {}).get('text', '')}]"
+            case "messagePinMessage":
+                body = "[Pinned a message]"
+            case other:
+                body = f"[{other or 'Message'}]"
+
+        extras: list[str] = []
+        # Reactions
+        reactions = (
+            msg.get("interaction_info", {}).get("reactions", {}).get("reactions", ())
+        )
+        if reactions:
+            r_parts = []
+            for r in reactions:
+                rtype = r.get("type", {})
+                if rtype.get("@type") == "reactionTypeEmoji":
+                    r_parts.append(f"{rtype.get('emoji', '')} {r.get('total_count', 1)}")
+            if r_parts:
+                extras.append(f"[Reactions: {', '.join(r_parts)}]")
+
+        # Download progress (live MB / % when active)
+        f_obj, _ = self._extract_downloadable_file(msg)
+        if f_obj is not None:
+            fid = int(f_obj.get("id", 0))
+            if prog := self._msg_list._model.file_progress.get(fid):
+                if prog.is_downloading_active and prog.expected_size > 0:
+                    dl_mb = prog.downloaded_size / (1024 * 1024)
+                    tot_mb = prog.expected_size / (1024 * 1024)
+                    pct = int((prog.downloaded_size / prog.expected_size) * 100)
+                    extras.append(f"[Downloading {dl_mb:.1f} MB / {tot_mb:.1f} MB ({pct}%)]")
+                elif prog.is_downloading_completed:
+                    extras.append("[Downloaded]")
+
+        # Inline Keyboard Buttons
+        rm = msg.get("reply_markup", {})
+        if rm.get("@type") == "replyMarkupInlineKeyboard":
+            btn_count = sum(len(row) for row in rm.get("rows", ()))
+            if btn_count:
+                extras.append(f"[{btn_count} buttons]")
+
+        # Delivery / Read Status for outgoing messages
+        if msg.get("is_outgoing"):
+            sending = msg.get("sending_state", {}).get("@type")
+            if sending == "messageSendingStatePending":
+                extras.append("[Sending...]")
+            elif sending == "messageSendingStateFailed":
+                extras.append("[Failed]")
+            else:
+                chat = self._client.chats.get(self._chat_id or 0, {})
+                last_read = int(chat.get("last_read_outbox_message_id", 0))
+                extras.append("[Read]" if int(msg.get("id", 0)) <= last_read else "[Sent]")
+
+        suffix = f" {' '.join(extras)}" if extras else ""
+        prefix = "[Selected] " if int(msg.get("id", 0)) in self._selected_ids else ""
+        reply_tag = "[Reply] " if msg.get("reply_to") else ""
+        return f"{prefix}{sender_name}: {reply_tag}{body}{suffix}"
+
+    @staticmethod
+    def _format_duration(seconds: int) -> str:
+        mins, secs = divmod(max(0, seconds), 60)
+        hours, mins = divmod(mins, 60)
+        if hours:
+            return f"{hours}h {mins}m {secs}s"
+        if mins:
+            return f"{mins}m {secs}s"
+        return f"{secs}s"
+
+    def _format_call(self, content: dict[str, Any], *, is_outgoing: bool) -> str:
+        kind = "Video Call" if content.get("is_video") else "Voice Call"
+        direction = "Outgoing" if is_outgoing else "Incoming"
+        discard = content.get("discard_reason", {}).get("@type", "")
+        duration = int(content.get("duration", 0))
+        if discard == "callDiscardReasonMissed":
+            return f"[Missed {kind}]"
+        if discard == "callDiscardReasonDeclined":
+            return f"[Declined {kind}]"
+        if duration > 0:
+            return f"[{direction} {kind} — {self._format_duration(duration)}]"
+        return f"[{direction} {kind}]"
+
+    # --- Media Extraction & Spacebar Play/Pause/Resume ---
+
+    @staticmethod
+    def _extract_playable_file(msg: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+        content = msg.get("content", {})
+        match content.get("@type"):
+            case "messageVoiceNote":
+                return content.get("voice_note", {}).get("voice"), "voice.ogg"
+            case "messageAudio":
+                a = content.get("audio", {})
+                return a.get("audio"), a.get("file_name") or "audio.mp3"
+            case "messageVideo":
+                v = content.get("video", {})
+                return v.get("video"), v.get("file_name") or "video.mp4"
+            case _:
+                return None, ""
+
+    @staticmethod
+    def _extract_downloadable_file(msg: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+        f_obj, name = ConversationPanel._extract_playable_file(msg)
+        if f_obj is not None:
+            return f_obj, name
+        content = msg.get("content", {})
+        match content.get("@type"):
+            case "messageDocument":
+                d = content.get("document", {})
+                return d.get("document"), d.get("file_name") or "document"
+            case "messagePhoto":
+                sizes = content.get("photo", {}).get("sizes", [])
+                if sizes:
+                    return sizes[-1].get("photo"), "photo.jpg"
+            case "messageAnimation":
+                anim = content.get("animation", {})
+                return anim.get("animation"), anim.get("file_name") or "animation.mp4"
+        return None, ""
+
+    def _toggle_play_selected(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None:
+            return
+        file_obj, _ = self._extract_playable_file(msg)
+        if file_obj is None:
+            return
+        mid = int(msg["id"])
+        if self._chat_id is not None and mid > 0:
+            self._run_async(self._chat_svc.mark_all_as_read(self._chat_id, [mid]))
+        self._run_async(self._download_and_toggle_play(mid, file_obj))
+
+    async def _download_and_toggle_play(self, message_id: int, file_obj: dict[str, Any]) -> None:
+        local = file_obj.get("local", {})
+        path = local.get("path", "")
+        if not local.get("is_downloading_completed") or not path or not Path(path).is_file():
+            downloaded = await self._msg_svc.download_file(int(file_obj["id"]))
+            path = downloaded.get("local", {}).get("path", "")
+        if not path or not Path(path).is_file():
+            await self._bus.publish(SpeechAnnounceRequested("Could not download media", True))
+            return
+        try:
+            await self._audio_svc.toggle_playback(message_id, path)
+        except Exception as err:
+            await self._bus.publish(SpeechAnnounceRequested(f"Playback error: {err}", True))
+
+    # --- Keyboard Shortcuts & Application Context Menu ---
+
+    def _on_file_progress(self, event: FileDownloadProgress) -> None:
+        self._msg_list._model.file_progress[event.file_id] = event
+        for idx, m in enumerate(self._msg_list._model.messages):
+            f_obj, _ = self._extract_downloadable_file(m)
+            if f_obj is not None and int(f_obj.get("id", 0)) == event.file_id:
+                if event.is_downloading_completed:
+                    f_obj.setdefault("local", {})["path"] = event.local_path
+                    f_obj["local"]["is_downloading_completed"] = True
+                self._msg_list._model._text_cache.pop(int(m["id"]), None)
+                self._msg_list._model.RowChanged(idx)
+                break
+
+    def _on_msg_list_key(self, event: wx.KeyEvent) -> None:
+        code = event.GetKeyCode()
+        if code == wx.WXK_TAB and not event.ShiftDown() and not event.ControlDown():
+            self._on_message_selected(self._msg_list.get_selected_message())
+            children = self._msg_actions_panel.GetChildren()
+            if children:
+                children[0].SetFocus()
+                return
+            event.Skip()
+            return
+        if code == wx.WXK_SPACE and event.ControlDown():
+            self._toggle_select_message()
+        elif code == wx.WXK_SPACE:
+            self._toggle_play_selected()
+        elif code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+            msg = self._msg_list.get_selected_message()
+            if msg and msg.get("content", {}).get("@type") == "messagePoll":
+                self._open_poll_selected()
+            elif msg and msg.get("reply_markup", {}).get("@type") == "replyMarkupInlineKeyboard":
+                self._open_bot_buttons()
+            else:
+                self._download_selected()
+        elif event.AltDown() and code == wx.WXK_UP:
+            self._jump_to_replied_message()
+        elif event.AltDown() and code == wx.WXK_LEFT:
+            if self._audio_svc.seek_relative(-5.0):
+                self._run_async(self._bus.publish(SpeechAnnounceRequested("Back 5 seconds", True)))
+        elif event.AltDown() and code == wx.WXK_RIGHT:
+            if self._audio_svc.seek_relative(5.0):
+                self._run_async(self._bus.publish(SpeechAnnounceRequested("Forward 5 seconds", True)))
+        elif code == ord("]"):
+            spd = self._audio_svc.cycle_playback_speed()
+            self._run_async(self._bus.publish(SpeechAnnounceRequested(f"Speed {spd}x", True)))
+        elif code == wx.WXK_DELETE:
+            self._delete_selected()
+        elif code == wx.WXK_F2 or (event.ControlDown() and code == ord("E")):
+            self._edit_selected()
+        elif event.ControlDown() and code == ord("R"):
+            self._reply_selected()
+        elif event.ControlDown() and code == ord("C"):
+            self._copy_selected()
+        elif event.ControlDown() and code == ord("S"):
+            self._save_as_selected()
+        elif event.ControlDown() and code == ord("P"):
+            self._pin_selected()
+        elif event.ControlDown() and event.ShiftDown() and code == ord("N"):
+            self._on_open_pinned(event)
+        elif code == ord("B"):
+            self._open_bot_buttons()
+        else:
+            event.Skip()
+
+    def _on_msg_context_menu(self, _event: wx.ContextMenuEvent) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None:
+            return
+        playable, _ = self._extract_playable_file(msg)
+        downloadable, _ = self._extract_downloadable_file(msg)
+
+        menu = wx.Menu()
+        m_play = None
+        if playable is not None:
+            is_playing = self._audio_svc.playing_message_id == int(msg["id"])
+            m_play = menu.Append(wx.ID_ANY, "&Pause\tSpace" if is_playing else "&Play\tSpace")
+
+        has_inline_kb = msg.get("reply_markup", {}).get("@type") == "replyMarkupInlineKeyboard"
+        is_poll = msg.get("content", {}).get("@type") == "messagePoll"
+        has_reply = bool(msg.get("reply_to"))
+        can_comments = bool(msg.get("can_get_message_thread", False)) or int(
+            msg.get("interaction_info", {}).get("reply_info", {}).get("reply_count", 0)
+        ) > 0
+        mid_int = int(msg.get("id", 0))
+        m_bot_btns = menu.Append(wx.ID_ANY, "Bot &Buttons...\tB") if has_inline_kb else None
+        m_poll = menu.Append(wx.ID_ANY, "View / Vote &Poll...\tEnter") if is_poll else None
+        m_comments = menu.Append(wx.ID_ANY, "Open C&omments...") if can_comments else None
+        m_jump_reply = (
+            menu.Append(wx.ID_ANY, "&Jump to Replied Message\tAlt+Up") if has_reply else None
+        )
+        m_select = menu.Append(
+            wx.ID_ANY,
+            "Un&select Message\tCtrl+Space"
+            if mid_int in self._selected_ids
+            else "&Select Message\tCtrl+Space",
+        )
+
+        m_reply = menu.Append(wx.ID_ANY, "&Reply\tCtrl+R")
+        m_edit = menu.Append(wx.ID_ANY, "&Edit\tCtrl+E") if msg.get("can_be_edited", True) else None
+        m_copy = menu.Append(wx.ID_ANY, "&Copy Text\tCtrl+C")
+        m_fwd = menu.Append(wx.ID_ANY, "&Forward...")
+        m_pin = menu.Append(wx.ID_ANY, "&Pin Message\tCtrl+P")
+        m_viewers = menu.Append(wx.ID_ANY, "&Who Read This...")
+
+        react_menu = wx.Menu()
+        for emoji in ("👍", "❤️", "😂", "🔥", "👏"):
+            item = react_menu.Append(wx.ID_ANY, emoji)
+            self.Bind(
+                wx.EVT_MENU,
+                lambda _e, em=emoji: self._react_selected(em),
+                item,
+            )
+        m_more_react = react_menu.Append(wx.ID_ANY, "&More Reactions...")
+        menu.AppendSubMenu(react_menu, "Re&act")
+
+        m_download = None
+        m_open_ext = None
+        m_save_as = None
+        m_del_local = None
+        if downloadable is not None:
+            menu.AppendSeparator()
+            m_download = menu.Append(wx.ID_ANY, "Do&wnload\tEnter")
+            m_open_ext = menu.Append(wx.ID_ANY, "&Open in System Viewer")
+            m_save_as = menu.Append(wx.ID_ANY, "&Save As...\tCtrl+S")
+            m_del_local = menu.Append(wx.ID_ANY, "De&lete Local File")
+
+        menu.AppendSeparator()
+        m_delete = menu.Append(wx.ID_ANY, "&Delete\tDel")
+
+        if m_play is not None:
+            self.Bind(wx.EVT_MENU, lambda _e: self._toggle_play_selected(), m_play)
+        if m_bot_btns is not None:
+            self.Bind(wx.EVT_MENU, lambda _e: self._open_bot_buttons(), m_bot_btns)
+        if m_poll is not None:
+            self.Bind(wx.EVT_MENU, lambda _e: self._open_poll_selected(), m_poll)
+        if m_comments is not None:
+            self.Bind(wx.EVT_MENU, lambda _e: self._open_comments_selected(), m_comments)
+        if m_jump_reply is not None:
+            self.Bind(wx.EVT_MENU, lambda _e: self._jump_to_replied_message(), m_jump_reply)
+        self.Bind(wx.EVT_MENU, lambda _e: self._toggle_select_message(), m_select)
+        self.Bind(wx.EVT_MENU, lambda _e: self._reply_selected(), m_reply)
+        if m_edit is not None:
+            self.Bind(wx.EVT_MENU, lambda _e: self._edit_selected(), m_edit)
+        self.Bind(wx.EVT_MENU, lambda _e: self._copy_selected(), m_copy)
+        self.Bind(wx.EVT_MENU, lambda _e: self._forward_selected(), m_fwd)
+        self.Bind(wx.EVT_MENU, lambda _e: self._pin_selected(), m_pin)
+        self.Bind(wx.EVT_MENU, lambda _e: self._show_who_read(), m_viewers)
+        self.Bind(wx.EVT_MENU, lambda _e: self._more_reactions(), m_more_react)
+        if m_download is not None:
+            self.Bind(wx.EVT_MENU, lambda _e: self._download_selected(), m_download)
+        if m_open_ext is not None:
+            self.Bind(wx.EVT_MENU, lambda _e: self._open_in_system_viewer(), m_open_ext)
+        if m_save_as is not None:
+            self.Bind(wx.EVT_MENU, lambda _e: self._save_as_selected(), m_save_as)
+        if m_del_local is not None:
+            self.Bind(wx.EVT_MENU, lambda _e: self._delete_local_selected(), m_del_local)
+        self.Bind(wx.EVT_MENU, lambda _e: self._delete_selected(), m_delete)
+
+        self._msg_list.PopupMenu(menu)
+        menu.Destroy()
+
+    def _reply_selected(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None:
+            return
+        self._reply_to_id = int(msg["id"])
+        snippet = self._format_message(msg)[:80]
+        self._reply_banner.SetLabel(f"Replying to: {snippet} (Esc to cancel)")
+        self._reply_banner.Show()
+        self._msg_label.SetLabel("&Reply:")
+        self.Layout()
+        self._input_ctrl.SetFocus()
+
+    def _cancel_reply(self) -> None:
+        self._reply_to_id = 0
+        self._reply_banner.Hide()
+        self._msg_label.SetLabel("&Message:")
+        self.Layout()
+
+    def _toggle_select_message(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None:
+            return
+        mid = int(msg["id"])
+        if mid in self._selected_ids:
+            self._selected_ids.remove(mid)
+            spoken = "Unselected"
+        else:
+            self._selected_ids.add(mid)
+            spoken = f"Selected ({len(self._selected_ids)} total)"
+        self._msg_list._model.refresh_message_id(mid)
+        self._run_async(self._bus.publish(SpeechAnnounceRequested(spoken, True)))
+
+    def _jump_to_replied_message(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None or self._chat_id is None:
+            return
+        reply_to = msg.get("reply_to", {})
+        target_id = int(reply_to.get("message_id", 0))
+        if not target_id:
+            return
+        for idx, m in enumerate(self._msg_list._model.messages):
+            if int(m.get("id", -1)) == target_id:
+                self._msg_list.select_row(idx)
+                return
+        self._run_async(self._fetch_and_announce_reply(self._chat_id, target_id))
+
+    async def _fetch_and_announce_reply(self, chat_id: int, message_id: int) -> None:
+        try:
+            m = await self._msg_svc.get_message(chat_id, message_id)
+            wx.CallAfter(self._announce_message, m)
+        except Exception:
+            await self._bus.publish(SpeechAnnounceRequested("Original message not found", True))
+
+    def _announce_message(self, m: dict[str, Any]) -> None:
+        text = self._format_message(m)
+        self._run_async(self._bus.publish(SpeechAnnounceRequested(f"Replied message: {text}", True)))
+
+    def _open_poll_selected(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None or self._chat_id is None:
+            return
+        if msg.get("content", {}).get("@type") != "messagePoll":
+            return
+        dlg = ViewPollDialog(self, self._chat_id, msg, self._msg_svc, self._run_async)
+        dlg.ShowModal()
+        dlg.Destroy()
+
+    def _show_who_read(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None or self._chat_id is None:
+            return
+        self._run_async(self._fetch_who_read(self._chat_id, int(msg["id"])))
+
+    async def _fetch_who_read(self, chat_id: int, message_id: int) -> None:
+        try:
+            viewers = await self._msg_svc.get_message_viewers(chat_id, message_id)
+            names = [
+                self._client.users.get(int(v.get("user_id", 0)), {}).get("first_name", f"User {v.get('user_id')}")
+                for v in viewers
+            ]
+            msg = "Read by: " + (", ".join(names) if names else "Nobody yet")
+            wx.CallAfter(wx.MessageBox, msg, "Message Viewers", wx.OK | wx.ICON_INFORMATION, self)
+        except Exception as err:
+            await self._bus.publish(SpeechAnnounceRequested(f"Viewers unavailable: {err}", True))
+
+    def _more_reactions(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None or self._chat_id is None:
+            return
+        self._run_async(self._pick_reaction(self._chat_id, int(msg["id"])))
+
+    async def _pick_reaction(self, chat_id: int, message_id: int) -> None:
+        try:
+            emojis = await self._msg_svc.get_available_reactions(chat_id, message_id)
+            if emojis:
+                wx.CallAfter(self._show_reaction_picker, chat_id, message_id, emojis)
+        except Exception:
+            pass
+
+    def _show_reaction_picker(self, chat_id: int, message_id: int, emojis: list[str]) -> None:
+        dlg = wx.SingleChoiceDialog(self, "Choose reaction:", "Reactions", emojis)
+        if dlg.ShowModal() == wx.ID_OK:
+            em = emojis[dlg.GetSelection()]
+            self._run_async(self._msg_svc.add_reaction(chat_id, message_id, em))
+        dlg.Destroy()
+
+    def _open_in_system_viewer(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None:
+            return
+        f_obj, _ = self._extract_downloadable_file(msg)
+        if f_obj is None:
+            return
+        path = f_obj.get("local", {}).get("path", "")
+        if path and Path(path).is_file():
+            wx.LaunchDefaultApplication(path)
+        else:
+            self._download_selected()
+
+    def _edit_selected(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None or self._chat_id is None:
+            return
+        current = msg.get("content", {}).get("text", {}).get("text", "")
+        new_text = wx.GetTextFromUser("Edit message:", "Edit Message", current, self)
+        if new_text and new_text != current:
+            self._run_async(self._msg_svc.edit_message_text(self._chat_id, int(msg["id"]), new_text))
+
+    def _copy_selected(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None:
+            return
+        text = msg.get("content", {}).get("text", {}).get("text", "") or self._format_message(msg)
+        if wx.TheClipboard.Open():
+            wx.TheClipboard.SetData(wx.TextDataObject(text))
+            wx.TheClipboard.Close()
+            self._run_async(self._bus.publish(SpeechAnnounceRequested("Copied to clipboard", False)))
+
+    def _forward_selected(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None or self._chat_id is None:
+            return
+        ids = sorted(self._selected_ids) if self._selected_ids else [int(msg["id"])]
+        chats = self._client.get_sorted_chats("chatListMain")
+        choices = [c.get("title", f"Chat {c['id']}") for c in chats]
+        if not choices:
+            return
+        dlg = wx.SingleChoiceDialog(self, f"Forward {len(ids)} message(s) to:", "Forward", choices)
+        if dlg.ShowModal() == wx.ID_OK:
+            target_id = int(chats[dlg.GetSelection()]["id"])
+            self._selected_ids.clear()
+            self._run_async(
+                self._msg_svc.forward_messages(target_id, self._chat_id, ids)
+            )
+        dlg.Destroy()
+
+    def _pin_selected(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is not None and self._chat_id is not None:
+            self._run_async(self._msg_svc.pin_message(self._chat_id, int(msg["id"])))
+
+    def _react_selected(self, emoji: str) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is not None and self._chat_id is not None:
+            self._run_async(self._msg_svc.add_reaction(self._chat_id, int(msg["id"]), emoji))
+
+    def _download_selected(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None:
+            return
+        f_obj, _ = self._extract_downloadable_file(msg)
+        if f_obj is not None:
+            self._run_async(self._msg_svc.start_download_file(int(f_obj["id"])))
+
+    def _delete_local_selected(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None:
+            return
+        f_obj, _ = self._extract_downloadable_file(msg)
+        if f_obj is not None:
+            fid = int(f_obj["id"])
+            self._msg_list._model.file_progress.pop(fid, None)
+            self._run_async(self._msg_svc.delete_file(fid))
+            self._msg_list._model.refresh_message_id(int(msg["id"]))
+
+    def _save_as_selected(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None:
+            return
+        f_obj, default_name = self._extract_downloadable_file(msg)
+        if f_obj is None:
+            return
+        dlg = wx.FileDialog(
+            self,
+            "Save File As",
+            defaultFile=default_name,
+            style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT,
+        )
+        if dlg.ShowModal() == wx.ID_OK:
+            dest = dlg.GetPath()
+            self._run_async(self._download_and_save(int(f_obj["id"]), dest))
+        dlg.Destroy()
+
+    async def _download_and_save(self, file_id: int, dest_path: str) -> None:
+        downloaded = await self._msg_svc.download_file(file_id)
+        src = downloaded.get("local", {}).get("path", "")
+        if src and Path(src).is_file():
+            shutil.copy2(src, dest_path)
+            await self._bus.publish(SpeechAnnounceRequested("File saved", False))
+
+    def _delete_selected(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None or self._chat_id is None:
+            return
+        ids = sorted(self._selected_ids) if self._selected_ids else [int(msg["id"])]
+        if (
+            wx.MessageBox(
+                f"Delete {len(ids)} message(s)?",
+                "Confirm Delete",
+                wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING,
+                self,
+            )
+            == wx.YES
+        ):
+            self._selected_ids.clear()
+            self._run_async(self._msg_svc.delete_messages(self._chat_id, ids, revoke=True))
+
+    # --- Composer & Header Actions ---
+
+    def _on_attach_file(self, _event: wx.Event) -> None:
+        if self._chat_id is None:
+            return
+        dlg = wx.FileDialog(self, "Attach File to Send", style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST)
+        if dlg.ShowModal() != wx.ID_OK:
+            dlg.Destroy()
+            return
+        path = dlg.GetPath()
+        dlg.Destroy()
+
+        ext = Path(path).suffix.lower()
+        caption = wx.GetTextFromUser("Optional caption (leave blank for none):", "Attachment Caption", "", self)
+        reply_id = self._reply_to_id
+        self._cancel_reply()
+
+        if ext in (".jpg", ".jpeg", ".png", ".webp"):
+            coro = self._msg_svc.send_photo(
+                self._chat_id, path, caption, reply_to_message_id=reply_id, message_thread_id=self._message_thread_id
+            )
+        elif ext in (".mp4", ".mov", ".mkv", ".avi", ".webm"):
+            coro = self._msg_svc.send_video(
+                self._chat_id, path, caption, reply_to_message_id=reply_id, message_thread_id=self._message_thread_id
+            )
+        elif ext in (".mp3", ".ogg", ".flac", ".wav", ".m4a", ".opus"):
+            coro = self._msg_svc.send_audio(
+                self._chat_id, path, caption, reply_to_message_id=reply_id, message_thread_id=self._message_thread_id
+            )
+        else:
+            coro = self._msg_svc.send_document(
+                self._chat_id, path, caption, reply_to_message_id=reply_id, message_thread_id=self._message_thread_id
+            )
+        self._run_async(coro)
+
+    def _on_composer_more(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is None:
+            return
+        menu = wx.Menu()
+        m_poll = menu.Append(wx.ID_ANY, "Create &Poll / Quiz...")
+        m_sticker = menu.Append(wx.ID_ANY, "Send &Sticker...")
+        m_sched = menu.Append(wx.ID_ANY, "S&chedule / Send Silently...")
+        m_queue = menu.Append(wx.ID_ANY, "View Scheduled &Queue...")
+
+        self.Bind(wx.EVT_MENU, self._on_create_poll, m_poll)
+        self.Bind(wx.EVT_MENU, self._on_open_stickers, m_sticker)
+        self.Bind(wx.EVT_MENU, self._on_schedule_send, m_sched)
+        self.Bind(wx.EVT_MENU, self._on_view_scheduled_queue, m_queue)
+        self._more_btn.PopupMenu(menu)
+        menu.Destroy()
+
+    def _on_create_poll(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is None:
+            return
+        dlg = CreatePollDialog(self, self._chat_id, self._msg_svc, self._run_async)
+        dlg.ShowModal()
+        dlg.Destroy()
+
+    def _on_open_stickers(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is None:
+            return
+        dlg = StickerDialog(self, self._chat_id, self._msg_svc, self._run_async, self._reply_to_id)
+        dlg.ShowModal()
+        dlg.Destroy()
+
+    def _on_schedule_send(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is None:
+            return
+        text = self._input_ctrl.GetValue().strip()
+        if not text:
+            wx.MessageBox("Type a message first to schedule or send silently.", "Schedule", wx.OK, self)
+            return
+        dlg = ScheduleSendDialog(self)
+        if dlg.ShowModal() == wx.ID_OK:
+            reply_id = self._reply_to_id
+            self._cancel_reply()
+            self._input_ctrl.Clear()
+            self._run_async(
+                self._msg_svc.send_text(
+                    self._chat_id,
+                    text,
+                    reply_to_message_id=reply_id,
+                    message_thread_id=self._message_thread_id,
+                    schedule_date=dlg.schedule_timestamp,
+                    disable_notification=dlg.silent,
+                )
+            )
+        dlg.Destroy()
+
+    def _on_view_scheduled_queue(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is None:
+            return
+        dlg = ScheduledQueueDialog(self, self._chat_id, self._msg_svc, self._run_async)
+        dlg.ShowModal()
+        dlg.Destroy()
+
+    def _on_toggle_voice_record(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is None:
+            return
+        if not self._audio_svc.is_recording:
+            try:
+                self._audio_svc.start_recording()
+                self._voice_msg_btn.SetLabel("Recording... Press to &Stop")
+                self._run_async(
+                    self._bus.publish(SpeechAnnounceRequested("Recording voice message", True))
+                )
+            except Exception as err:
+                self._run_async(
+                    self._bus.publish(SpeechAnnounceRequested(f"Microphone error: {err}", True))
+                )
+        else:
+            self._voice_msg_btn.SetLabel("Sending...")
+            self._voice_msg_btn.Enable(False)
+            self._run_async(self._finish_voice_recording(self._chat_id))
+
+    async def _finish_voice_recording(self, chat_id: int) -> None:
+        try:
+            path, duration = await self._audio_svc.stop_recording()
+            await self._msg_svc.send_voice_note(chat_id, path, duration)
+            await self._bus.publish(SpeechAnnounceRequested("Voice message sent", False))
+        except Exception as err:
+            await self._bus.publish(
+                SpeechAnnounceRequested(f"Failed to send voice message: {err}", True)
+            )
+        finally:
+            wx.CallAfter(self._reset_voice_button)
+
+    def _reset_voice_button(self) -> None:
+        self._voice_msg_btn.SetLabel("Voice &Message")
+        self._voice_msg_btn.Enable(True)
+
+    def _open_bot_buttons(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None or self._chat_id is None:
+            return
+        if msg.get("reply_markup", {}).get("@type") != "replyMarkupInlineKeyboard":
+            return
+
+        def on_switch_inline(query: str) -> None:
+            self._input_ctrl.SetValue(query)
+            self._input_ctrl.SetInsertionPointEnd()
+            self._input_ctrl.SetFocus()
+
+        dlg = BotKeyboardDialog(
+            self,
+            self._chat_id,
+            msg,
+            self._bus,
+            self._msg_svc,
+            self._run_async,
+            on_switch_inline=on_switch_inline,
+        )
+        dlg.ShowModal()
+        dlg.Destroy()
+
+    def _on_send(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is None:
+            return
+        text = self._input_ctrl.GetValue().strip()
+        if text.startswith("/") and " — " in text:
+            text = text.split(" — ", 1)[0].strip()
+        if not text:
+            return
+        reply_id = self._reply_to_id
+        self._cancel_reply()
+        self._input_ctrl.Clear()
+        self._run_async(
+            self._msg_svc.send_text(
+                self._chat_id,
+                text,
+                reply_to_message_id=reply_id,
+                message_thread_id=self._message_thread_id,
+            )
+        )
+
+    def _on_open_profile(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is None:
+            return
+        dlg = ProfileDialog(
+            self,
+            self._chat_id,
+            self._bus,
+            self._client,
+            self._chat_svc,
+            self._msg_svc,
+            self._secret_svc,
+            self._run_async,
+            on_open_chat=self._on_open_chat,
+        )
+        dlg.ShowModal()
+        dlg.Destroy()
+
+    def _on_search_chat(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is None:
+            return
+        query = wx.GetTextFromUser("Search messages in this chat:", "Search Chat", "", self)
+        if query:
+            self._run_async(self._perform_search(self._chat_id, query))
+
+    async def _perform_search(self, chat_id: int, query: str) -> None:
+        results = await self._msg_svc.search_chat_messages(chat_id, query)
+        wx.CallAfter(self._msg_list.set_messages, list(reversed(results)), select_last=True)
+
+    def _start_call(self) -> None:
+        if self._chat_id is None or not self._chat_svc.can_start_or_join_call(self._chat_id):
+            return
+        chat = self._client.chats.get(self._chat_id, {})
+        ctype = chat.get("type", {})
+        if ctype.get("@type") == "chatTypePrivate":
+            self._run_async(self._call_svc.start_call(int(ctype["user_id"]), is_video=False))
+            from nvgram.ui.call_dialog import CallDialog
+
+            dlg = CallDialog(self, self._bus, self._call_svc, self._client, self._run_async)
+            dlg.Show()
+        else:
+            existing_gc_id = int(chat.get("video_chat", {}).get("group_call_id", 0))
+            self._run_async(self._join_or_create_group_call(self._chat_id, existing_gc_id))
+
+    async def _join_or_create_group_call(self, chat_id: int, existing_gc_id: int) -> None:
+        gc_id = existing_gc_id
+        if gc_id == 0:
+            gc_id = await self._call_svc.create_group_call(chat_id)
+        await self._call_svc.join_group_call(chat_id, gc_id)
+        wx.CallAfter(self._show_group_call_dialog, chat_id, gc_id)
+
+    def _show_group_call_dialog(self, chat_id: int, gc_id: int) -> None:
+        dlg = GroupCallDialog(
+            self, chat_id, gc_id, self._bus, self._call_svc, self._client, self._run_async
+        )
+        dlg.Show()

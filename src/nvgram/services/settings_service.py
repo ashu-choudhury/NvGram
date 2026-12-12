@@ -1,0 +1,246 @@
+"""Full Telegram settings (privacy, sessions, notifications, storage, proxy) & app prefs."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import msgspec
+
+from nvgram.core.tdlib_gateway import TDLibGateway
+
+
+class AppPreferences(msgspec.Struct):
+    """Local accessibility and UI preferences persisted as JSON."""
+
+    speech_enabled: bool = True
+    earcons_enabled: bool = True
+    announce_incoming_messages: bool = True
+    announce_typing: bool = False
+    language_code: str = "en"
+
+
+class SettingsService:
+    """Manages both Telegram account settings (TDLib) and local app preferences."""
+
+    def __init__(self, gateway: TDLibGateway, data_dir: Path) -> None:
+        self._gateway = gateway
+        self._prefs_path = data_dir / "preferences.json"
+        self.prefs = self._load_prefs()
+
+    def _load_prefs(self) -> AppPreferences:
+        if not self._prefs_path.exists():
+            return AppPreferences()
+        try:
+            return msgspec.json.decode(self._prefs_path.read_bytes(), type=AppPreferences)
+        except Exception:
+            return AppPreferences()
+
+    def save_prefs(self) -> None:
+        self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
+        self._prefs_path.write_bytes(msgspec.json.encode(self.prefs))
+
+    # --- Privacy & Security ---
+
+    async def get_privacy_rules(self, setting_type: str) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "getUserPrivacySettingRules",
+                "setting": {"@type": setting_type},
+            }
+        )
+
+    async def set_privacy_rules(self, setting_type: str, rules: list[dict[str, Any]]) -> None:
+        await self._gateway.request(
+            {
+                "@type": "setUserPrivacySettingRules",
+                "setting": {"@type": setting_type},
+                "rules": {"@type": "userPrivacySettingRules", "rules": rules},
+            }
+        )
+
+    async def get_active_sessions(self) -> list[dict[str, Any]]:
+        res = await self._gateway.request({"@type": "getActiveSessions"})
+        return list(res.get("sessions", []))
+
+    async def terminate_session(self, session_id: int) -> None:
+        await self._gateway.request({"@type": "terminateSession", "session_id": session_id})
+
+    async def terminate_other_sessions(self) -> None:
+        await self._gateway.request({"@type": "terminateAllOtherSessions"})
+
+    # --- Notifications ---
+
+    async def get_scope_notifications(self, scope_type: str) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "getScopeNotificationSettings",
+                "scope": {"@type": scope_type},
+            }
+        )
+
+    async def set_scope_notifications(
+        self,
+        scope_type: str,
+        mute_for: int,
+        show_preview: bool = True,
+    ) -> None:
+        await self._gateway.request(
+            {
+                "@type": "setScopeNotificationSettings",
+                "scope": {"@type": scope_type},
+                "notification_settings": {
+                    "@type": "scopeNotificationSettings",
+                    "mute_for": mute_for,
+                    "show_preview": show_preview,
+                },
+            }
+        )
+
+    # --- Storage & Proxies ---
+
+    async def get_storage_statistics(self) -> dict[str, Any]:
+        return await self._gateway.request({"@type": "getStorageStatistics", "chat_limit": 20})
+
+    async def optimize_storage(self, ttl_seconds: int = 604800) -> dict[str, Any]:
+        return await self._gateway.request(
+            {"@type": "optimizeStorage", "ttl": ttl_seconds}
+        )
+
+    async def get_proxies(self) -> list[dict[str, Any]]:
+        res = await self._gateway.request({"@type": "getProxies"})
+        return list(res.get("proxies", []))
+
+    async def add_socks5_proxy(
+        self,
+        server: str,
+        port: int,
+        username: str = "",
+        password: str = "",
+        enable: bool = True,
+    ) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "addProxy",
+                "server": server,
+                "port": port,
+                "enable": enable,
+                "type": {
+                    "@type": "proxyTypeSocks5",
+                    "username": username,
+                    "password": password,
+                },
+            }
+        )
+
+    async def add_http_proxy(
+        self,
+        server: str,
+        port: int,
+        username: str = "",
+        password: str = "",
+        enable: bool = True,
+    ) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "addProxy",
+                "server": server,
+                "port": port,
+                "enable": enable,
+                "type": {
+                    "@type": "proxyTypeHttp",
+                    "username": username,
+                    "password": password,
+                    "http_only": False,
+                },
+            }
+        )
+
+    async def add_mtproto_proxy(
+        self,
+        server: str,
+        port: int,
+        secret: str,
+        enable: bool = True,
+    ) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "addProxy",
+                "server": server,
+                "port": port,
+                "enable": enable,
+                "type": {"@type": "proxyTypeMtproto", "secret": secret},
+            }
+        )
+
+    async def toggle_proxy(self, proxy_id: int, enable: bool) -> None:
+        if enable:
+            await self._gateway.request({"@type": "enableProxy", "proxy_id": proxy_id})
+        else:
+            await self._gateway.request({"@type": "disableProxy"})
+
+    async def remove_proxy(self, proxy_id: int) -> None:
+        await self._gateway.request({"@type": "removeProxy", "proxy_id": proxy_id})
+
+    async def ping_proxy(self, proxy_id: int) -> dict[str, Any]:
+        return await self._gateway.request({"@type": "pingProxy", "proxy_id": proxy_id})
+
+    # --- Own Profile, Blocked Users & 2FA ---
+
+    async def get_me(self) -> dict[str, Any]:
+        return await self._gateway.request({"@type": "getMe"})
+
+    async def update_profile(
+        self, first_name: str, last_name: str = "", bio: str | None = None
+    ) -> None:
+        await self._gateway.request(
+            {
+                "@type": "setName",
+                "first_name": first_name.strip(),
+                "last_name": last_name.strip(),
+            }
+        )
+        if bio is not None:
+            await self._gateway.request({"@type": "setBio", "bio": bio.strip()})
+
+    async def set_username(self, username: str) -> None:
+        await self._gateway.request(
+            {"@type": "setUsername", "username": username.strip().lstrip("@")}
+        )
+
+    async def set_profile_photo(self, file_path: str) -> None:
+        await self._gateway.request(
+            {
+                "@type": "setProfilePhoto",
+                "photo": {
+                    "@type": "inputChatPhotoStatic",
+                    "photo": {"@type": "inputFileLocal", "path": file_path},
+                },
+                "is_public": True,
+            }
+        )
+
+    async def get_blocked_users(self, offset: int = 0, limit: int = 50) -> list[dict[str, Any]]:
+        res = await self._gateway.request(
+            {
+                "@type": "getBlockedMessageSenders",
+                "block_list": {"@type": "blockListMain"},
+                "offset": offset,
+                "limit": limit,
+            }
+        )
+        return list(res.get("senders", []))
+
+    async def set_2fa_password(
+        self, old_password: str, new_password: str, hint: str = ""
+    ) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "setPassword",
+                "old_password": old_password,
+                "new_password": new_password,
+                "new_hint": hint,
+                "set_recovery_email_address": False,
+                "new_recovery_email_address": "",
+            }
+        )

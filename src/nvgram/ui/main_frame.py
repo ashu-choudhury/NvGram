@@ -1,0 +1,802 @@
+"""Main NVGram window: native GTK3 virtual DataViewCtrl Chat List, Archive, and Conversation."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+import wx
+import wx.adv
+import wx.dataview as dv
+
+from nvgram.core.event_bus import EventBus
+from nvgram.core.events import CallStateChanged, ChatFoldersUpdated, ChatUpdated, NewMessageReceived
+from nvgram.media.audio_service import AudioService
+from nvgram.media.call_service import CallService
+from nvgram.services.auth_service import AuthService
+from nvgram.services.chat_service import ChatService
+from nvgram.services.client_service import ClientService
+from nvgram.services.message_service import MessageService
+from nvgram.services.secret_chat_service import SecretChatService
+from nvgram.services.settings_service import SettingsService
+from nvgram.ui.call_dialog import CallDialog
+from nvgram.ui.chat_panel import ConversationPanel
+from nvgram.ui.contacts_dialog import ContactsDialog
+from nvgram.ui.folder_dialog import FolderManagerDialog, extract_folder_title
+from nvgram.ui.settings_dialog import SettingsDialog
+from nvgram.ui.topics_panel import TopicsDialog
+
+
+@dataclass(slots=True, frozen=True)
+class _ChatRow:
+    kind: str  # "archive_folder" | "chat" | "contact_user" | "search_message"
+    chat_id: int
+    label: str
+    user_id: int = 0
+    message_id: int = 0
+
+
+class _ChatListModel(dv.DataViewVirtualListModel):
+    """Virtual model for native GtkTreeView / DataViewCtrl (zero AT-SPI panel lag)."""
+
+    def __init__(self) -> None:
+        super().__init__(0)
+        self.rows: list[_ChatRow] = []
+
+    def GetColumnCount(self) -> int:  # noqa: N802
+        return 1
+
+    def GetColumnType(self, col: int) -> str:  # noqa: N802
+        return "string"
+
+    def GetValueByRow(self, row: int, col: int) -> str:  # noqa: N802
+        if 0 <= row < len(self.rows):
+            return self.rows[row].label
+        return ""
+
+    def set_rows(self, rows: list[_ChatRow]) -> None:
+        old_keys = [(r.kind, r.chat_id) for r in self.rows]
+        new_keys = [(r.kind, r.chat_id) for r in rows]
+        if old_keys == new_keys:
+            # Update only changed labels in-place (avoids GtkTreeModel Reset / AT-SPI freeze)
+            for idx, (old_r, new_r) in enumerate(zip(self.rows, rows)):
+                if old_r.label != new_r.label:
+                    self.rows[idx] = new_r
+                    self.RowChanged(idx)
+            return
+        self.rows = rows
+        self.Reset(len(rows))
+
+
+class _VirtualChatList(dv.DataViewCtrl):
+    """Native virtual list control (GtkTreeView on Linux) for full screen-reader support."""
+
+    def __init__(self, parent: wx.Window) -> None:
+        super().__init__(parent, style=dv.DV_SINGLE | dv.DV_NO_HEADER)
+        self.SetName("Chats")
+        self._model = _ChatListModel()
+        self.AssociateModel(self._model)
+        self._col = self.AppendTextColumn("Chat", 0, width=780)
+        self.Bind(wx.EVT_SIZE, self._on_resize)
+
+    def _on_resize(self, event: wx.SizeEvent) -> None:
+        w = max(200, self.GetClientSize().width - 24)
+        self._col.SetWidth(w)
+        event.Skip()
+
+    def get_selected_index(self) -> int:
+        item = self.GetSelection()
+        return self._model.GetRow(item) if item.IsOk() else -1
+
+    def select_row(self, row: int) -> None:
+        if 0 <= row < len(self._model.rows):
+            item = self._model.GetItem(row)
+            self.Select(item)
+            self.EnsureVisible(item)
+
+    def set_rows(self, rows: list[_ChatRow]) -> None:
+        selected_row = self.get_selected_index()
+        selected_id = (
+            (self._model.rows[selected_row].kind, self._model.rows[selected_row].chat_id)
+            if 0 <= selected_row < len(self._model.rows)
+            else None
+        )
+        self._model.set_rows(rows)
+        if rows:
+            target = 0
+            if selected_id is not None:
+                for idx, r in enumerate(rows):
+                    if (r.kind, r.chat_id) == selected_id:
+                        target = idx
+                        break
+            self.select_row(target)
+
+    def get_row(self, index: int) -> _ChatRow | None:
+        if 0 <= index < len(self._model.rows):
+            return self._model.rows[index]
+        return None
+
+
+class MainFrame(wx.Frame):
+    """Accessible main window switching cleanly between Chat List, Archive, and Conversation."""
+
+    def __init__(
+        self,
+        bus: EventBus,
+        client: ClientService,
+        auth_svc: AuthService,
+        chat_svc: ChatService,
+        msg_svc: MessageService,
+        secret_svc: SecretChatService,
+        settings_svc: SettingsService,
+        call_svc: CallService,
+        audio_svc: AudioService,
+        run_async: Callable[[Any], None],
+    ) -> None:
+        super().__init__(None, title="NVGram", size=(860, 620))
+        self._bus = bus
+        self._client = client
+        self._auth_svc = auth_svc
+        self._chat_svc = chat_svc
+        self._msg_svc = msg_svc
+        self._secret_svc = secret_svc
+        self._settings_svc = settings_svc
+        self._call_svc = call_svc
+        self._run_async = run_async
+        self._current_list = "chatListMain"
+        self._current_folder_id = 0
+        self._unread_only = False
+        self._folder_choices: list[tuple[str, int, bool]] = []  # (list_type, folder_id, unread_only)
+        self._refresh_timer: wx.CallLater | None = None
+        self._search_timer: wx.CallLater | None = None
+        self._search_seq = 0
+        self._search_rows: list[_ChatRow] = []
+        self._started_at: float = time.time()
+        self._last_notif_at: float = 0.0
+
+        self._build_menu()
+
+        self._container = wx.Panel(self)
+        self._root_sizer = wx.BoxSizer(wx.VERTICAL)
+
+        # Chat List Screen
+        self._chats_panel = wx.Panel(self._container)
+        chats_sizer = wx.BoxSizer(wx.VERTICAL)
+
+        # Top Bar: Folder Switcher + Inline Live Search + Contacts + Settings
+        top_bar = wx.BoxSizer(wx.HORIZONTAL)
+        self._back_main_btn = wx.Button(self._chats_panel, label="&Back to Main")
+        self._back_main_btn.Hide()
+        self._folder_choice = wx.Choice(self._chats_panel, choices=["All Chats", "Unread", "Archive"])
+        self._folder_choice.SetName("Chat Folder")
+        self._folder_choice.SetSelection(0)
+
+        search_lbl = wx.StaticText(self._chats_panel, label="S&earch:")
+        self._search_ctrl = wx.TextCtrl(self._chats_panel, style=wx.TE_PROCESS_ENTER)
+        self._search_ctrl.SetName("Search chats, bots, contacts, and messages")
+        self._search_ctrl.SetHint("Search chats, @bots, contacts, messages (Ctrl+K)...")
+
+        self._contacts_btn = wx.Button(self._chats_panel, label="&Contacts")
+        self._settings_btn = wx.Button(self._chats_panel, label="&Settings")
+        top_bar.Add(self._back_main_btn, 0, wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 6)
+        top_bar.Add(self._folder_choice, 0, wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 8)
+        top_bar.Add(search_lbl, 0, wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
+        top_bar.Add(self._search_ctrl, 1, wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 8)
+        top_bar.Add(self._contacts_btn, 0, wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 6)
+        top_bar.Add(self._settings_btn, 0, wx.ALIGN_CENTER_VERTICAL)
+        chats_sizer.Add(top_bar, 0, wx.ALL | wx.EXPAND, 8)
+
+        self._chat_list = _VirtualChatList(self._chats_panel)
+        chats_sizer.Add(self._chat_list, 1, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+        self._chats_panel.SetSizer(chats_sizer)
+
+        # Conversation Screen
+        self._conv_panel = ConversationPanel(
+            self._container,
+            bus=bus,
+            client=client,
+            chat_svc=chat_svc,
+            msg_svc=msg_svc,
+            secret_svc=secret_svc,
+            call_svc=call_svc,
+            audio_svc=audio_svc,
+            run_async=run_async,
+            on_back=self._show_chat_list,
+            on_open_chat=self.open_chat_by_id,
+        )
+        self._conv_panel.Hide()
+
+        self._root_sizer.Add(self._chats_panel, 1, wx.EXPAND)
+        self._root_sizer.Add(self._conv_panel, 1, wx.EXPAND)
+        self._container.SetSizer(self._root_sizer)
+        self.Centre()
+
+        self._back_main_btn.Bind(wx.EVT_BUTTON, lambda _e: self._switch_chat_list("chatListMain"))
+        self._folder_choice.Bind(wx.EVT_CHOICE, self._on_folder_selected)
+        self._search_ctrl.Bind(wx.EVT_TEXT, self._on_search_text)
+        self._search_ctrl.Bind(wx.EVT_TEXT_ENTER, self._on_search_enter)
+        self._search_ctrl.Bind(wx.EVT_KEY_DOWN, self._on_search_key)
+        self._chat_list.Bind(dv.EVT_DATAVIEW_ITEM_ACTIVATED, self._on_open_selected_chat)
+        self._chat_list.Bind(wx.EVT_KEY_DOWN, self._on_chat_list_key)
+        self._chat_list.Bind(wx.EVT_CONTEXT_MENU, self._on_chat_context_menu)
+        self._contacts_btn.Bind(wx.EVT_BUTTON, self._on_open_contacts)
+        self._settings_btn.Bind(wx.EVT_BUTTON, self._on_open_settings)
+
+        self._unsubs = [
+            self._bus.subscribe_ui(ChatUpdated, self._on_chat_updated),
+            self._bus.subscribe_ui(ChatFoldersUpdated, self._on_folders_updated),
+            self._bus.subscribe_ui(CallStateChanged, self._on_call_state),
+            self._bus.subscribe_ui(NewMessageReceived, self._on_new_message_notify),
+        ]
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
+        self.Bind(wx.EVT_ACTIVATE, self._on_activate)
+        self.Bind(wx.EVT_CLOSE, self._on_close)
+
+        self._rebuild_folder_choices()
+        self._refresh_chats()
+        self._run_async(self._load_initial_lists())
+        self._chat_list.SetFocus()
+
+    async def _load_initial_lists(self) -> None:
+        await self._chat_svc.load_chats("chatListMain", limit=50)
+        try:
+            await self._chat_svc.load_chats("chatListArchive", limit=50)
+        except Exception:
+            pass
+
+    def _build_menu(self) -> None:
+        menubar = wx.MenuBar()
+        file_menu = wx.Menu()
+        contacts_item = file_menu.Append(wx.ID_ANY, "&Contacts...\tCtrl+N")
+        saved_item = file_menu.Append(wx.ID_ANY, "&Saved Messages\tCtrl+Shift+S")
+        new_group_item = file_menu.Append(wx.ID_ANY, "New &Group...")
+        new_channel_item = file_menu.Append(wx.ID_ANY, "New &Channel...")
+        join_link_item = file_menu.Append(wx.ID_ANY, "&Join via Invite Link...")
+        folders_item = file_menu.Append(wx.ID_ANY, "Manage &Folders...")
+        file_menu.AppendSeparator()
+        settings_item = file_menu.Append(wx.ID_PREFERENCES, "&Settings...\tCtrl+,")
+        logout_item = file_menu.Append(wx.ID_ANY, "&Log Out")
+        exit_item = file_menu.Append(wx.ID_EXIT, "E&xit\tCtrl+Q")
+        menubar.Append(file_menu, "&File")
+        self.SetMenuBar(menubar)
+
+        self.Bind(wx.EVT_MENU, self._on_open_contacts, contacts_item)
+        self.Bind(wx.EVT_MENU, self._on_open_saved_messages, saved_item)
+        self.Bind(wx.EVT_MENU, self._on_new_group, new_group_item)
+        self.Bind(wx.EVT_MENU, self._on_new_channel, new_channel_item)
+        self.Bind(wx.EVT_MENU, self._on_join_invite_link, join_link_item)
+        self.Bind(wx.EVT_MENU, self._on_manage_folders, folders_item)
+        self.Bind(wx.EVT_MENU, self._on_open_settings, settings_item)
+        self.Bind(wx.EVT_MENU, lambda _e: self._run_async(self._auth_svc.logout()), logout_item)
+        self.Bind(wx.EVT_MENU, lambda _e: self.Close(), exit_item)
+
+    def _on_activate(self, event: wx.ActivateEvent) -> None:
+        self._run_async(self._chat_svc.set_online(event.GetActive()))
+        event.Skip()
+
+    def _on_char_hook(self, event: wx.KeyEvent) -> None:
+        code = event.GetKeyCode()
+        if code == wx.WXK_ESCAPE and self._conv_panel.IsShown():
+            self._show_chat_list()
+            return
+        if self._chats_panel.IsShown() and event.ControlDown():
+            if code in (ord("K"), ord("F")):
+                self._search_ctrl.SetFocus()
+                self._search_ctrl.SelectAll()
+                return
+            if ord("1") <= code <= ord("9"):
+                idx = code - ord("1")
+                if idx < len(self._folder_choices):
+                    self._folder_choice.SetSelection(idx)
+                    self._apply_folder_selection(idx)
+                    return
+        event.Skip()
+
+    def _on_close(self, event: wx.CloseEvent) -> None:
+        if self._refresh_timer is not None and self._refresh_timer.IsRunning():
+            self._refresh_timer.Stop()
+        if self._search_timer is not None and self._search_timer.IsRunning():
+            self._search_timer.Stop()
+        for unsub in self._unsubs:
+            unsub()
+        self._unsubs.clear()
+        event.Skip()
+
+    def _on_chat_updated(self, _event: ChatUpdated) -> None:
+        if self._search_ctrl.GetValue().strip():
+            return
+        if self._refresh_timer is not None and self._refresh_timer.IsRunning():
+            return
+        self._refresh_timer = wx.CallLater(250, self._refresh_chats)
+
+    def _on_folders_updated(self, _event: ChatFoldersUpdated) -> None:
+        self._rebuild_folder_choices()
+
+    def _rebuild_folder_choices(self) -> None:
+        labels = ["All Chats", "Unread", "Archive"]
+        choices: list[tuple[str, int, bool]] = [
+            ("chatListMain", 0, False),
+            ("chatListMain", 0, True),
+            ("chatListArchive", 0, False),
+        ]
+        for folder in self._client.chat_folders:
+            fid = int(folder.get("id", 0))
+            if fid:
+                labels.append(extract_folder_title(folder))
+                choices.append(("chatListFolder", fid, False))
+        self._folder_choices = choices
+        self._folder_choice.SetItems(labels)
+        sel = 0
+        for idx, (lt, fid, uo) in enumerate(choices):
+            if (lt, fid, uo) == (self._current_list, self._current_folder_id, self._unread_only):
+                sel = idx
+                break
+        self._folder_choice.SetSelection(sel)
+
+    def _on_folder_selected(self, _event: wx.CommandEvent) -> None:
+        idx = self._folder_choice.GetSelection()
+        if 0 <= idx < len(self._folder_choices):
+            self._apply_folder_selection(idx)
+
+    def _apply_folder_selection(self, idx: int) -> None:
+        list_type, folder_id, unread_only = self._folder_choices[idx]
+        self._unread_only = unread_only
+        self._switch_chat_list(list_type, folder_id)
+
+    def _on_call_state(self, event: CallStateChanged) -> None:
+        if event.state == "callStatePending":
+            dlg = CallDialog(self, self._bus, self._call_svc, self._client, self._run_async)
+            dlg.Show()
+
+    def _on_new_message_notify(self, event: NewMessageReceived) -> None:
+        msg = event.message
+        if msg.get("is_outgoing", False):
+            return
+        msg_date = int(msg.get("date", 0))
+        if msg_date > 0 and msg_date < self._started_at - 10:
+            return
+        chat = self._client.chats.get(event.chat_id, {})
+        if int(chat.get("notification_settings", {}).get("mute_for", 0)) > 0:
+            return
+        if self.IsActive() and self._conv_panel.IsShown() and self._conv_panel._chat_id == event.chat_id:
+            return
+        now = time.monotonic()
+        if now - self._last_notif_at < 1.5:
+            return
+        self._last_notif_at = now
+        title = chat.get("title", "New Message")
+        body = self._format_last_message(msg) or "New message"
+        try:
+            notif = wx.adv.NotificationMessage(title=title, message=body, parent=self)
+            notif.Show(timeout=wx.adv.NotificationMessage.Timeout_Auto)
+        except Exception:
+            pass
+
+    def _refresh_chats(self) -> None:
+        if self._search_ctrl.GetValue().strip():
+            return
+        rows: list[_ChatRow] = []
+        if self._current_list == "chatListMain" and not self._unread_only:
+            archive_count = self._client.get_archive_count()
+            if archive_count > 0:
+                rows.append(
+                    _ChatRow(
+                        kind="archive_folder",
+                        chat_id=0,
+                        label=f"Archived Chats ({archive_count})",
+                    )
+                )
+
+        if self._unread_only:
+            chats = self._client.get_unread_chats()
+        else:
+            chats = self._client.get_sorted_chats(self._current_list, self._current_folder_id)
+
+        for chat in chats:
+            cid = int(chat["id"])
+            title = chat.get("title", f"Chat {cid}")
+            unread = int(chat.get("unread_count", 0))
+            marked_unread = bool(chat.get("is_marked_as_unread", False))
+            preview = self._format_last_message(chat.get("last_message"))
+            parts = [title]
+            if unread > 0:
+                parts.append(f"{unread} unread")
+            elif marked_unread:
+                parts.append("unread")
+            if preview:
+                parts.append(preview)
+            rows.append(_ChatRow(kind="chat", chat_id=cid, label=" — ".join(parts)))
+
+        self._chat_list.set_rows(rows)
+
+    @staticmethod
+    def _format_last_message(msg: dict[str, Any] | None) -> str:
+        if not msg:
+            return ""
+        content = msg.get("content", {})
+        match content.get("@type"):
+            case "messageText":
+                text = content.get("text", {}).get("text", "").replace("\n", " ")
+                return text[:80] + ("..." if len(text) > 80 else "")
+            case "messageVoiceNote":
+                return "[Voice Note]"
+            case "messagePhoto":
+                return "[Photo]"
+            case "messageVideo":
+                return "[Video]"
+            case "messageDocument":
+                return "[File]"
+            case _:
+                return ""
+
+    def _switch_chat_list(self, list_type: str, folder_id: int = 0) -> None:
+        self._current_list = list_type
+        self._current_folder_id = folder_id
+        self._back_main_btn.Show(list_type == "chatListArchive")
+        title = "NVGram — Archived Chats" if list_type == "chatListArchive" else "NVGram"
+        self.SetTitle(title)
+        self._chats_panel.Layout()
+        if list_type == "chatListFolder" and folder_id:
+            self._run_async(self._chat_svc.load_chats("chatListFolder", limit=50, folder_id=folder_id))
+        self._refresh_chats()
+        if self._chat_list._model.GetCount() > 0:
+            self._chat_list.select_row(0)
+        self._chat_list.SetFocus()
+
+    # --- Inline Live Search ---
+
+    def _on_search_text(self, _event: wx.CommandEvent) -> None:
+        if self._search_timer is not None and self._search_timer.IsRunning():
+            self._search_timer.Stop()
+        query = self._search_ctrl.GetValue().strip()
+        if not query:
+            self._search_seq += 1
+            self._search_rows = []
+            self._refresh_chats()
+            return
+        self._search_timer = wx.CallLater(250, self._trigger_live_search, query)
+
+    def _on_search_enter(self, _event: wx.CommandEvent) -> None:
+        if self._chat_list._model.GetCount() > 0:
+            self._chat_list.select_row(0)
+            self._on_open_selected_chat(_event)
+
+    def _on_search_key(self, event: wx.KeyEvent) -> None:
+        code = event.GetKeyCode()
+        if code == wx.WXK_DOWN and self._chat_list._model.GetCount() > 0:
+            self._chat_list.select_row(0)
+            self._chat_list.SetFocus()
+            return
+        if code == wx.WXK_ESCAPE:
+            self._clear_search()
+            return
+        event.Skip()
+
+    def _clear_search(self) -> None:
+        self._search_seq += 1
+        self._search_ctrl.SetValue("")
+        self._search_rows = []
+        self._refresh_chats()
+        self._chat_list.SetFocus()
+
+    def _trigger_live_search(self, query: str) -> None:
+        self._search_seq += 1
+        seq = self._search_seq
+        self._run_async(self._perform_live_search(query, seq))
+
+    async def _perform_live_search(self, query: str, seq: int) -> None:
+        rows: list[_ChatRow] = []
+        seen_cids: set[int] = set()
+        try:
+            local_chats = await self._chat_svc.search_chats_local(query, limit=15)
+            for c in local_chats:
+                cid = int(c["id"])
+                seen_cids.add(cid)
+                rows.append(_ChatRow(kind="chat", chat_id=cid, label=f"[Chat] {c.get('title', cid)}"))
+        except Exception:
+            pass
+
+        try:
+            contacts = await self._chat_svc.search_contacts(query, limit=10)
+            for u in contacts:
+                uid = int(u["id"])
+                name = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip() or f"User {uid}"
+                uname = u.get("usernames", {}).get("editable_username", "")
+                tag = "[Bot]" if u.get("type", {}).get("@type") == "userTypeBot" else "[Contact]"
+                lbl = f"{tag} {name}" + (f" (@{uname})" if uname else "")
+                rows.append(_ChatRow(kind="contact_user", chat_id=0, label=lbl, user_id=uid))
+        except Exception:
+            pass
+
+        try:
+            public_chats = await self._chat_svc.search_public_chats(query)
+            for c in public_chats:
+                cid = int(c["id"])
+                if cid in seen_cids:
+                    continue
+                seen_cids.add(cid)
+                ctype = c.get("type", {})
+                tag = "[Public]"
+                if ctype.get("@type") == "chatTypePrivate":
+                    u = self._client.users.get(int(ctype.get("user_id", 0)), {})
+                    if u.get("type", {}).get("@type") == "userTypeBot":
+                        tag = "[Bot]"
+                elif ctype.get("@type") == "chatTypeSupergroup":
+                    sg = self._client.supergroups.get(int(ctype.get("supergroup_id", 0)), {})
+                    tag = "[Channel]" if sg.get("is_channel") else "[Group]"
+                rows.append(_ChatRow(kind="chat", chat_id=cid, label=f"{tag} {c.get('title', cid)}"))
+        except Exception:
+            pass
+
+        try:
+            msgs = await self._msg_svc.search_messages_global(query, limit=15)
+            for m in msgs:
+                cid = int(m.get("chat_id", 0))
+                mid = int(m.get("id", 0))
+                ctitle = self._client.chats.get(cid, {}).get("title", f"Chat {cid}")
+                text = (
+                    m.get("content", {}).get("text", {}).get("text", "").replace("\n", " ")[:70]
+                    or "[Media]"
+                )
+                rows.append(
+                    _ChatRow(
+                        kind="search_message",
+                        chat_id=cid,
+                        label=f"[Message] {ctitle}: {text}",
+                        message_id=mid,
+                    )
+                )
+        except Exception:
+            pass
+
+        wx.CallAfter(self._apply_search_rows, seq, query, rows)
+
+    def _apply_search_rows(self, seq: int, query: str, rows: list[_ChatRow]) -> None:
+        if seq != self._search_seq or self._search_ctrl.GetValue().strip() != query:
+            return
+        self._search_rows = rows
+        self._chat_list.set_rows(rows)
+
+    def _on_chat_list_key(self, event: wx.KeyEvent) -> None:
+        code = event.GetKeyCode()
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+            self._on_open_selected_chat(event)
+        elif code == wx.WXK_ESCAPE and self._search_ctrl.GetValue().strip():
+            self._clear_search()
+        elif code == wx.WXK_ESCAPE and self._current_list == "chatListArchive":
+            self._switch_chat_list("chatListMain")
+        elif event.ControlDown() and event.ShiftDown() and code == ord("A"):
+            self._toggle_selected_archive()
+        elif event.ControlDown() and event.ShiftDown() and code == ord("P"):
+            self._toggle_selected_pin()
+        else:
+            event.Skip()
+
+    def _selected_chat_id(self) -> int | None:
+        row = self._chat_list.get_row(self._chat_list.get_selected_index())
+        if row is None or row.kind != "chat":
+            return None
+        return row.chat_id
+
+    def _toggle_selected_archive(self) -> None:
+        cid = self._selected_chat_id()
+        if cid is not None:
+            archive = self._current_list != "chatListArchive"
+            self._run_async(self._chat_svc.move_chat_to_archive(cid, archive=archive))
+
+    def _toggle_selected_pin(self) -> None:
+        cid = self._selected_chat_id()
+        if cid is not None:
+            chat = self._client.chats.get(cid, {})
+            is_pinned = any(
+                p.get("list", {}).get("@type") == self._current_list and p.get("is_pinned")
+                for p in chat.get("positions", ())
+            )
+            self._run_async(
+                self._chat_svc.toggle_chat_pinned(cid, not is_pinned, self._current_list)
+            )
+
+    def _on_chat_context_menu(self, _event: wx.ContextMenuEvent) -> None:
+        cid = self._selected_chat_id()
+        if cid is None:
+            return
+        chat = self._client.chats.get(cid, {})
+        ctype = chat.get("type", {})
+        is_private = ctype.get("@type") == "chatTypePrivate"
+
+        menu = wx.Menu()
+        m_open = menu.Append(wx.ID_ANY, "&Open Chat\tEnter")
+        menu.AppendSeparator()
+        arch_label = (
+            "Un&archive Chat\tCtrl+Shift+A"
+            if self._current_list == "chatListArchive"
+            else "&Archive Chat\tCtrl+Shift+A"
+        )
+        m_archive = menu.Append(wx.ID_ANY, arch_label)
+        m_pin = menu.Append(wx.ID_ANY, "&Pin / Unpin Chat\tCtrl+Shift+P")
+        is_unread = int(chat.get("unread_count", 0)) > 0 or bool(chat.get("is_marked_as_unread", False))
+        m_read = menu.Append(
+            wx.ID_ANY,
+            "Mark as &Read" if is_unread else "Mark as &Unread",
+        )
+
+        mute_menu = wx.Menu()
+        mute_options = [
+            ("&Unmute", 0),
+            ("Mute for &1 hour", 3600),
+            ("Mute for &8 hours", 28800),
+            ("Mute for &2 days", 172800),
+            ("Mute &Forever", 2147483647),
+        ]
+        for label, secs in mute_options:
+            item = mute_menu.Append(wx.ID_ANY, label)
+            self.Bind(
+                wx.EVT_MENU,
+                lambda _e, s=secs: self._run_async(
+                    self._chat_svc.set_chat_notification_settings(cid, s)
+                ),
+                item,
+            )
+        menu.AppendSubMenu(mute_menu, "&Mute Notifications")
+
+        menu.AppendSeparator()
+        m_profile = menu.Append(wx.ID_ANY, "View P&rofile / Info")
+        can_call = self._chat_svc.can_start_or_join_call(cid)
+        m_vcall = menu.Append(wx.ID_ANY, "Audio &Call") if can_call else None
+        m_secret = menu.Append(wx.ID_ANY, "Start &Secret Chat") if is_private else None
+
+        self.Bind(wx.EVT_MENU, self._on_open_selected_chat, m_open)
+        self.Bind(wx.EVT_MENU, lambda _e: self._toggle_selected_archive(), m_archive)
+        self.Bind(wx.EVT_MENU, lambda _e: self._toggle_selected_pin(), m_pin)
+
+        def mark_read(_e: wx.CommandEvent) -> None:
+            if is_unread:
+                last_id = int((chat.get("last_message") or {}).get("id", 0))
+                if last_id:
+                    self._run_async(self._chat_svc.mark_all_as_read(cid, [last_id]))
+                if bool(chat.get("is_marked_as_unread", False)):
+                    self._run_async(self._chat_svc.toggle_chat_marked_as_unread(cid, False))
+            else:
+                self._run_async(self._chat_svc.toggle_chat_marked_as_unread(cid, True))
+
+        self.Bind(wx.EVT_MENU, mark_read, m_read)
+
+        def open_prof(_e: wx.CommandEvent) -> None:
+            from nvgram.ui.profile_dialog import ProfileDialog
+
+            dlg = ProfileDialog(
+                self,
+                cid,
+                self._bus,
+                self._client,
+                self._chat_svc,
+                self._msg_svc,
+                self._secret_svc,
+                self._run_async,
+                on_open_chat=self.open_chat_by_id,
+            )
+            dlg.ShowModal()
+            dlg.Destroy()
+
+        self.Bind(wx.EVT_MENU, open_prof, m_profile)
+        if m_vcall is not None:
+            self.Bind(
+                wx.EVT_MENU,
+                lambda _e: self._run_async(
+                    self._call_svc.start_call(int(ctype["user_id"]), is_video=False)
+                    if is_private
+                    else self._call_svc.create_group_call(cid)
+                ),
+                m_vcall,
+            )
+        if m_secret is not None:
+            self.Bind(
+                wx.EVT_MENU,
+                lambda _e: self._run_async(self._secret_svc.create_secret_chat(int(ctype["user_id"]))),
+                m_secret,
+            )
+
+        self._chat_list.PopupMenu(menu)
+        menu.Destroy()
+
+    def open_chat_by_id(self, chat_id: int, message_thread_id: int = 0) -> None:
+        chat = self._client.chats.get(chat_id, {})
+        ctype = chat.get("type", {})
+        if message_thread_id == 0 and ctype.get("@type") == "chatTypeSupergroup":
+            sg = self._client.supergroups.get(int(ctype.get("supergroup_id", 0)), {})
+            if sg.get("is_forum"):
+                dlg = TopicsDialog(
+                    self,
+                    chat_id,
+                    chat.get("title", "Forum"),
+                    self._chat_svc,
+                    self._run_async,
+                    lambda cid, tid: self.open_chat_by_id(cid, message_thread_id=tid),
+                )
+                dlg.ShowModal()
+                dlg.Destroy()
+                return
+        self._chats_panel.Hide()
+        self._conv_panel.Show()
+        self._container.Layout()
+        self._conv_panel.open_chat(chat_id, message_thread_id=message_thread_id)
+
+    def _on_open_selected_chat(self, _event: wx.Event) -> None:
+        idx = self._chat_list.get_selected_index()
+        row = self._chat_list.get_row(idx)
+        if row is None:
+            return
+        if row.kind == "archive_folder":
+            self._switch_chat_list("chatListArchive")
+            return
+        if row.kind == "contact_user" and row.user_id:
+            self._run_async(self._open_private_user_chat(row.user_id))
+            return
+        self.open_chat_by_id(row.chat_id)
+
+    async def _open_private_user_chat(self, user_id: int) -> None:
+        chat = await self._chat_svc.open_or_create_private_chat(user_id)
+        cid = int(chat.get("id", 0))
+        if cid:
+            wx.CallAfter(self.open_chat_by_id, cid)
+
+    def _show_chat_list(self) -> None:
+        self._conv_panel.close_current_chat()
+        self._conv_panel.Hide()
+        self._chats_panel.Show()
+        self._container.Layout()
+        self._chat_list.SetFocus()
+
+    def _on_open_contacts(self, _event: wx.CommandEvent) -> None:
+        dlg = ContactsDialog(self, self._chat_svc, self._run_async, self.open_chat_by_id)
+        dlg.ShowModal()
+        dlg.Destroy()
+
+    def _on_open_saved_messages(self, _event: wx.CommandEvent) -> None:
+        self._run_async(self._open_saved_messages_async())
+
+    async def _open_saved_messages_async(self) -> None:
+        chat = await self._chat_svc.get_saved_messages_chat()
+        cid = int(chat.get("id", 0))
+        if cid:
+            wx.CallAfter(self.open_chat_by_id, cid)
+
+    def _on_manage_folders(self, _event: wx.CommandEvent) -> None:
+        dlg = FolderManagerDialog(self, self._client, self._chat_svc, self._run_async)
+        dlg.ShowModal()
+        dlg.Destroy()
+        self._rebuild_folder_choices()
+
+    def _on_new_group(self, _event: wx.CommandEvent) -> None:
+        title = wx.GetTextFromUser("Group title:", "New Group", "", self)
+        if title.strip():
+            self._run_async(self._create_and_open_supergroup(title.strip(), is_channel=False))
+
+    def _on_new_channel(self, _event: wx.CommandEvent) -> None:
+        title = wx.GetTextFromUser("Channel title:", "New Channel", "", self)
+        if title.strip():
+            self._run_async(self._create_and_open_supergroup(title.strip(), is_channel=True))
+
+    async def _create_and_open_supergroup(self, title: str, *, is_channel: bool) -> None:
+        chat = await self._chat_svc.create_supergroup(title, is_channel=is_channel)
+        cid = int(chat.get("id", 0))
+        if cid:
+            wx.CallAfter(self.open_chat_by_id, cid)
+
+    def _on_join_invite_link(self, _event: wx.CommandEvent) -> None:
+        link = wx.GetTextFromUser("Paste Telegram invite link (t.me/+...):", "Join via Invite Link", "", self)
+        if link.strip():
+            self._run_async(self._join_link_async(link.strip()))
+
+    async def _join_link_async(self, link: str) -> None:
+        chat = await self._chat_svc.join_by_invite_link(link)
+        cid = int(chat.get("id", 0))
+        if cid:
+            wx.CallAfter(self.open_chat_by_id, cid)
+
+    def _on_open_settings(self, _event: wx.Event) -> None:
+        dlg = SettingsDialog(self, self._settings_svc, self._chat_svc, self._run_async)
+        dlg.ShowModal()
+        dlg.Destroy()

@@ -1,0 +1,137 @@
+"""Accessible audio-only P2P Call dialog with E2EE verification emojis and device selection."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import wx
+
+from nvgram.core.event_bus import EventBus
+from nvgram.core.events import CallStateChanged, SpeechAnnounceRequested
+from nvgram.media.call_service import CallService
+from nvgram.services.client_service import ClientService
+
+
+class CallDialog(wx.Dialog):
+    """Accessible E2EE Audio Call window with verification emojis & mic/speaker selection."""
+
+    def __init__(
+        self,
+        parent: wx.Window,
+        bus: EventBus,
+        calls: CallService,
+        client: ClientService,
+        run_async: Callable[[Any], None],
+    ) -> None:
+        super().__init__(parent, title="NVGram — End-to-End Encrypted Audio Call", size=(480, 310))
+        self._bus = bus
+        self._calls = calls
+        self._client = client
+        self._run_async = run_async
+
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        self._status = wx.StaticText(self, label="Connecting...")
+        sizer.Add(self._status, 0, wx.ALL | wx.EXPAND, 10)
+
+        self._e2ee_label = wx.StaticText(
+            self,
+            label="🔒 End-to-End Encrypted (waiting for verification emojis...)",
+        )
+        sizer.Add(self._e2ee_label, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
+
+        # Microphone & Speaker selection
+        self._mics, self._speakers = self._calls.list_audio_devices()
+        dev_grid = wx.FlexGridSizer(2, 2, 6, 8)
+        dev_grid.AddGrowableCol(1, 1)
+        dev_grid.Add(wx.StaticText(self, label="&Microphone:"), 0, wx.ALIGN_CENTER_VERTICAL)
+        self._mic_choice = wx.Choice(self, choices=[m[0] for m in self._mics] or ["Default"])
+        self._mic_choice.SetSelection(0)
+        dev_grid.Add(self._mic_choice, 1, wx.EXPAND)
+
+        dev_grid.Add(wx.StaticText(self, label="S&peaker:"), 0, wx.ALIGN_CENTER_VERTICAL)
+        self._spk_choice = wx.Choice(self, choices=[s[0] for s in self._speakers] or ["Default"])
+        self._spk_choice.SetSelection(0)
+        dev_grid.Add(self._spk_choice, 1, wx.EXPAND)
+        sizer.Add(dev_grid, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
+
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        self._accept_btn = wx.Button(self, label="&Accept")
+        self._mute_btn = wx.Button(self, label="M&ute")
+        self._hold_btn = wx.Button(self, label="H&old")
+        self._hangup_btn = wx.Button(self, label="&Hang Up")
+        for b in (self._accept_btn, self._mute_btn, self._hold_btn, self._hangup_btn):
+            row.Add(b, 1, wx.RIGHT, 6)
+        sizer.Add(row, 0, wx.ALL | wx.EXPAND, 10)
+        self.SetSizer(sizer)
+
+        self._mic_choice.Bind(wx.EVT_CHOICE, self._on_device_changed)
+        self._spk_choice.Bind(wx.EVT_CHOICE, self._on_device_changed)
+        self._accept_btn.Bind(wx.EVT_BUTTON, self._on_accept)
+        self._mute_btn.Bind(wx.EVT_BUTTON, self._on_mute)
+        self._hold_btn.Bind(wx.EVT_BUTTON, self._on_hold)
+        self._hangup_btn.Bind(wx.EVT_BUTTON, self._on_hangup)
+        self._unsub = self._bus.subscribe_ui(CallStateChanged, self._on_call_state)
+        self.Bind(wx.EVT_CLOSE, self._on_close)
+        self._refresh()
+
+    def _on_close(self, event: wx.CloseEvent) -> None:
+        self._unsub()
+        event.Skip()
+
+    def _on_device_changed(self, _event: wx.CommandEvent) -> None:
+        mic_idx = self._mic_choice.GetSelection()
+        spk_idx = self._spk_choice.GetSelection()
+        mic_meta = self._mics[mic_idx][1] if 0 <= mic_idx < len(self._mics) else ""
+        spk_meta = self._speakers[spk_idx][1] if 0 <= spk_idx < len(self._speakers) else ""
+        self._calls.set_audio_devices(mic_meta, spk_meta)
+
+    def _on_call_state(self, event: CallStateChanged) -> None:
+        self._refresh()
+        if event.emojis:
+            self._run_async(
+                self._bus.publish(
+                    SpeechAnnounceRequested(
+                        f"Call encrypted. Verification emojis: {' '.join(event.emojis)}",
+                        False,
+                    )
+                )
+            )
+
+    def _refresh(self) -> None:
+        cid = self._calls.active_call_id or next(iter(self._calls.calls), None)
+        if cid is None or cid not in self._calls.calls:
+            self._status.SetLabel("Call ended.")
+            return
+        sess = self._calls.calls[cid]
+        name = self._client.users.get(sess.user_id, {}).get("first_name", f"User {sess.user_id}")
+        held = " [ON HOLD]" if sess.is_held else ""
+        self._status.SetLabel(f"Audio Call with {name} — {sess.state}{held}")
+        if sess.emojis:
+            self._e2ee_label.SetLabel(
+                f"🔒 100% End-to-End Encrypted — Emojis: {' '.join(sess.emojis)}"
+            )
+        self._accept_btn.Enable(not sess.is_outgoing and sess.state == "callStatePending")
+        self._mute_btn.SetLabel("&Unmute" if sess.is_muted else "M&ute")
+
+    def _on_accept(self, _e: wx.CommandEvent) -> None:
+        cid = next(iter(self._calls.calls), None)
+        if cid is not None:
+            self._run_async(self._calls.accept_call(cid))
+
+    def _on_mute(self, _e: wx.CommandEvent) -> None:
+        cid = self._calls.active_call_id
+        if cid is not None and cid in self._calls.calls:
+            self._calls.set_muted(cid, not self._calls.calls[cid].is_muted)
+            self._refresh()
+
+    def _on_hold(self, _e: wx.CommandEvent) -> None:
+        cid = self._calls.active_call_id
+        if cid is not None:
+            self._run_async(self._calls.hold_call(cid))
+
+    def _on_hangup(self, _e: wx.CommandEvent) -> None:
+        cid = self._calls.active_call_id or next(iter(self._calls.calls), None)
+        if cid is not None:
+            self._run_async(self._calls.hang_up(cid))
+        self.Close()
