@@ -40,6 +40,11 @@ class EventBus:
         """Register the asyncio loop so background C/audio threads can safely publish_soon."""
         self._loop = loop
 
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop | None:
+        """The asyncio loop services run on, once the application registered it."""
+        return self._loop
+
     def set_ui_dispatcher(self, ui_dispatcher: UIDispatcher | None) -> None:
         """Register the UI thread marshaler (e.g., wx.CallAfter) without importing wx."""
         self._ui_dispatcher = ui_dispatcher

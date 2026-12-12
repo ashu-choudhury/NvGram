@@ -57,11 +57,16 @@ class NVGramApp:
 
         self.bus.subscribe_ui(AuthStateChanged, self._on_auth_state)
 
-    def run_async(self, coro: Any) -> None:
-        """Schedule a coroutine on the background asyncio loop from the wxPython thread."""
+    def run_async(self, coro: Any) -> Any:
+        """Schedule a coroutine on the background asyncio loop from the wxPython thread.
+
+        Returns the ``concurrent.futures.Future`` for the coroutine so callers that
+        need the result (for example joining a voice chat before opening its
+        window) can attach a done-callback.
+        """
         self._loop_ready.wait()
         assert self._loop is not None
-        asyncio.run_coroutine_threadsafe(coro, self._loop)
+        return asyncio.run_coroutine_threadsafe(coro, self._loop)
 
     def _on_auth_state(self, event: AuthStateChanged) -> None:
         if event.stage == AuthStage.READY:

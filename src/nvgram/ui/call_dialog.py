@@ -23,12 +23,18 @@ class CallDialog(wx.Dialog):
         calls: CallService,
         client: ClientService,
         run_async: Callable[[Any], None],
+        call_id: int | None = None,
+        on_closed: Callable[[int], Any] | None = None,
     ) -> None:
         super().__init__(parent, title="NVGram — End-to-End Encrypted Audio Call", size=(480, 310))
         self._bus = bus
         self._calls = calls
         self._client = client
         self._run_async = run_async
+        # Pin the window to one call: with two calls ringing, "Accept" must act
+        # on the call this window belongs to, not on whatever call is first.
+        self._call_id = call_id
+        self._on_closed = on_closed
 
         sizer = wx.BoxSizer(wx.VERTICAL)
         self._status = wx.StaticText(self, label="Connecting...")
@@ -77,6 +83,8 @@ class CallDialog(wx.Dialog):
 
     def _on_close(self, event: wx.CloseEvent) -> None:
         self._unsub()
+        if self._on_closed is not None and self._call_id is not None:
+            self._on_closed(self._call_id)
         event.Skip()
 
     def _on_device_changed(self, _event: wx.CommandEvent) -> None:
@@ -87,6 +95,8 @@ class CallDialog(wx.Dialog):
         self._calls.set_audio_devices(mic_meta, spk_meta)
 
     def _on_call_state(self, event: CallStateChanged) -> None:
+        if self._call_id is not None and event.call_id != self._call_id:
+            return
         self._refresh()
         if event.emojis:
             self._run_async(
@@ -98,8 +108,13 @@ class CallDialog(wx.Dialog):
                 )
             )
 
+    def _current_call_id(self) -> int | None:
+        if self._call_id is not None and self._call_id in self._calls.calls:
+            return self._call_id
+        return self._calls.active_call_id or next(iter(self._calls.calls), None)
+
     def _refresh(self) -> None:
-        cid = self._calls.active_call_id or next(iter(self._calls.calls), None)
+        cid = self._current_call_id()
         if cid is None or cid not in self._calls.calls:
             self._status.SetLabel("Call ended.")
             return
@@ -115,23 +130,24 @@ class CallDialog(wx.Dialog):
         self._mute_btn.SetLabel("&Unmute" if sess.is_muted else "M&ute")
 
     def _on_accept(self, _e: wx.CommandEvent) -> None:
-        cid = next(iter(self._calls.calls), None)
+        cid = self._current_call_id()
         if cid is not None:
             self._run_async(self._calls.accept_call(cid))
 
     def _on_mute(self, _e: wx.CommandEvent) -> None:
-        cid = self._calls.active_call_id
+        cid = self._current_call_id()
         if cid is not None and cid in self._calls.calls:
             self._calls.set_muted(cid, not self._calls.calls[cid].is_muted)
             self._refresh()
 
     def _on_hold(self, _e: wx.CommandEvent) -> None:
-        cid = self._calls.active_call_id
+        cid = self._current_call_id()
         if cid is not None:
             self._run_async(self._calls.hold_call(cid))
+            self._refresh()
 
     def _on_hangup(self, _e: wx.CommandEvent) -> None:
-        cid = self._calls.active_call_id or next(iter(self._calls.calls), None)
+        cid = self._current_call_id()
         if cid is not None:
             self._run_async(self._calls.hang_up(cid))
         self.Close()

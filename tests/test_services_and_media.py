@@ -51,7 +51,13 @@ class _ServiceFakeTransport:
                 self._next_call_id += 1
                 resp = {"@type": "call", "id": self._next_call_id, "@extra": extra}
             case "createVideoChat":
-                resp = {"@type": "groupCallId", "group_call_id": 555, "@extra": extra}
+                # td_api: createVideoChat ... = GroupCallId; groupCallId{id:int32}
+                resp = {"@type": "groupCallId", "id": 555, "@extra": extra}
+            case "getMe":
+                resp = {"@type": "user", "id": 999, "first_name": "Me", "@extra": extra}
+            case "joinVideoChat":
+                # td_api: joinVideoChat ... = Text; text{text:string}
+                resp = {"@type": "text", "text": "{}", "@extra": extra}
             case "getChatFilters":
                 resp = {"@type": "chatFilters", "chat_filters": [{"id": 2, "title": "Work"}], "@extra": extra}
             case "getForumTopics":
@@ -348,7 +354,7 @@ async def test_core_telegram_services_and_audio_controls(tmp_path: Path) -> None
             "setUsername",
             "getBlockedMessageSenders",
             "enableProxy",
-            "joinGroupCall",
+            "joinVideoChat",
             "toggleGroupCallParticipantIsHandRaised",
             "endGroupCall",
         ):

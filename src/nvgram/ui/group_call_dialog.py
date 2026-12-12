@@ -25,6 +25,7 @@ class GroupCallDialog(wx.Dialog):
         calls: CallService,
         client: ClientService,
         run_async: Callable[[Any], None],
+        on_closed: Callable[[int], Any] | None = None,
     ) -> None:
         title = client.chats.get(chat_id, {}).get("title", f"Chat {chat_id}")
         super().__init__(parent, title=f"Voice Chat — {title}", size=(480, 380))
@@ -34,6 +35,7 @@ class GroupCallDialog(wx.Dialog):
         self._calls = calls
         self._client = client
         self._run_async = run_async
+        self._on_closed = on_closed
 
         root = wx.BoxSizer(wx.VERTICAL)
         self._status = wx.StaticText(self, label="Connected to Group Voice Chat")
@@ -65,6 +67,8 @@ class GroupCallDialog(wx.Dialog):
 
     def _on_close(self, event: wx.CloseEvent) -> None:
         self._unsub()
+        if self._on_closed is not None:
+            self._on_closed(self._gc_id)
         event.Skip()
 
     def _on_participants_updated(self, event: GroupCallParticipantsUpdated) -> None:

@@ -25,6 +25,7 @@ from nvgram.ui.call_dialog import CallDialog
 from nvgram.ui.chat_panel import ConversationPanel
 from nvgram.ui.contacts_dialog import ContactsDialog
 from nvgram.ui.folder_dialog import FolderManagerDialog, extract_folder_title
+from nvgram.ui.group_call_dialog import GroupCallDialog
 from nvgram.ui.settings_dialog import SettingsDialog
 from nvgram.ui.topics_panel import TopicsDialog
 
@@ -155,6 +156,8 @@ class MainFrame(wx.Frame):
         self._search_rows: list[_ChatRow] = []
         self._started_at: float = time.time()
         self._last_notif_at: float = 0.0
+        self._call_dialogs: dict[int, CallDialog] = {}
+        self._group_call_dialogs: dict[int, GroupCallDialog] = {}
 
         self._build_menu()
 
@@ -345,10 +348,75 @@ class MainFrame(wx.Frame):
         self._unread_only = unread_only
         self._switch_chat_list(list_type, folder_id)
 
+    def _start_voice_call(self, chat_id: int, is_private: bool, ctype: dict[str, Any]) -> None:
+        """Start a 1-on-1 audio call, or create/join this chat's voice chat."""
+        if is_private:
+            self._run_async(
+                self._call_svc.start_call(int(ctype.get("user_id", 0)), is_video=False)
+            )
+            return
+        video_chat = self._client.chats.get(chat_id, {}).get("video_chat") or {}
+        gc_id = int(video_chat.get("group_call_id", 0) or 0)
+        if gc_id and video_chat.get("has_participants"):
+            coro = self._call_svc.join_group_call(chat_id, gc_id)
+            known_id = gc_id
+        else:
+            coro = self._call_svc.start_group_call(chat_id)
+            known_id = 0
+        fut = self._run_async(coro)
+        if fut is not None:
+            fut.add_done_callback(
+                lambda f, cid=chat_id, g=known_id: wx.CallAfter(
+                    self._on_voice_chat_ready, cid, g, f
+                )
+            )
+
+    def _on_voice_chat_ready(self, chat_id: int, group_call_id: int, fut: Any) -> None:
+        try:
+            result = fut.result()
+        except Exception:
+            return
+        gc_id = group_call_id or int(result or 0)
+        if gc_id:
+            self._show_group_call_dialog(chat_id, gc_id)
+
+    def _show_group_call_dialog(self, chat_id: int, group_call_id: int) -> None:
+        existing = self._group_call_dialogs.get(group_call_id)
+        if existing is not None and existing:
+            existing.Raise()
+            return
+        dlg = GroupCallDialog(
+            self,
+            chat_id,
+            group_call_id,
+            self._bus,
+            self._call_svc,
+            self._client,
+            self._run_async,
+            on_closed=self._group_call_dialogs.pop,
+        )
+        self._group_call_dialogs[group_call_id] = dlg
+        dlg.Show()
+
     def _on_call_state(self, event: CallStateChanged) -> None:
         if event.state == "callStatePending":
-            dlg = CallDialog(self, self._bus, self._call_svc, self._client, self._run_async)
+            # TDLib re-sends callStatePending as is_created/is_received flip, so
+            # key the window by call id to avoid stacking duplicate dialogs.
+            if event.call_id in self._call_dialogs:
+                return
+            dlg = CallDialog(
+                self,
+                self._bus,
+                self._call_svc,
+                self._client,
+                self._run_async,
+                call_id=event.call_id,
+                on_closed=self._call_dialogs.pop,
+            )
+            self._call_dialogs[event.call_id] = dlg
             dlg.Show()
+        elif event.state in ("callStateDiscarded", "callStateError"):
+            self._call_dialogs.pop(event.call_id, None)
 
     def _on_new_message_notify(self, event: NewMessageReceived) -> None:
         msg = event.message
@@ -684,11 +752,7 @@ class MainFrame(wx.Frame):
         if m_vcall is not None:
             self.Bind(
                 wx.EVT_MENU,
-                lambda _e: self._run_async(
-                    self._call_svc.start_call(int(ctype["user_id"]), is_video=False)
-                    if is_private
-                    else self._call_svc.create_group_call(cid)
-                ),
+                lambda _e: self._start_voice_call(cid, is_private, ctype),
                 m_vcall,
             )
         if m_secret is not None:
