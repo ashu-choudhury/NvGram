@@ -10,6 +10,7 @@ from typing import Any
 import wx
 
 from nvgram.services.message_service import MessageService
+from nvgram.ui.message_formatting import format_message_preview
 
 
 class ScheduleSendDialog(wx.Dialog):
@@ -116,10 +117,10 @@ class ScheduledQueueDialog(wx.Dialog):
         self._messages = msgs
         self._list.Clear()
         for m in msgs:
-            txt = m.get("content", {}).get("text", {}).get("text", "") or "[Media]"
+            txt = format_message_preview(m, max_len=80) or "Message"
             ts = int(m.get("scheduling_state", {}).get("send_date", 0))
             when = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "Soon"
-            self._list.Append(f"[{when}] {txt[:80]}")
+            self._list.Append(f"{when}: {txt}")
 
     def _on_send_now(self, _event: wx.CommandEvent) -> None:
         idx = self._list.GetSelection()

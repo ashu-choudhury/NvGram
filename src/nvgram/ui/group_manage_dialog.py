@@ -8,6 +8,7 @@ from typing import Any
 import wx
 
 from nvgram.services.chat_service import ChatService
+from nvgram.ui.message_formatting import format_message_preview
 from nvgram.services.client_service import ClientService
 
 
@@ -63,8 +64,7 @@ class PinnedMessagesDialog(wx.Dialog):
         self._messages = msgs
         self._list.Clear()
         for m in msgs:
-            txt = m.get("content", {}).get("text", {}).get("text", "").replace("\n", " ")[:90]
-            self._list.Append(txt or "[Media]")
+            self._list.Append(format_message_preview(m, max_len=90) or "Message")
         if msgs:
             self._list.SetSelection(0)
 

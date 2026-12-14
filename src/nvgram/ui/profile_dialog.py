@@ -14,6 +14,7 @@ from nvgram.core.event_bus import EventBus
 from nvgram.core.events import FileDownloadProgress, SpeechAnnounceRequested
 from nvgram.services.chat_service import ChatService
 from nvgram.services.client_service import ClientService, format_user_status
+from nvgram.ui.message_formatting import format_message_preview
 from nvgram.services.message_service import MessageService
 from nvgram.services.secret_chat_service import SecretChatService
 
@@ -192,9 +193,9 @@ class _MediaTabPanel(wx.Panel):
         ctype = content.get("@type", "")
         f_obj, name = self._extract_file(msg)
         if ctype == "messageText":
-            base = content.get("text", {}).get("text", "").replace("\n", " ")[:120]
+            base = format_message_preview(msg, max_len=120)
         else:
-            base = name or f"[{ctype}]"
+            base = name or format_message_preview(msg, max_len=120)
 
         if f_obj is not None:
             fid = int(f_obj.get("id", 0))

@@ -17,6 +17,7 @@ from nvgram.core.events import (
     ChatFoldersUpdated,
     ChatUpdated,
     NewMessageReceived,
+    OpenUrlRequested,
     SpeechAnnounceRequested,
 )
 from nvgram.media.audio_service import AudioService
@@ -24,6 +25,7 @@ from nvgram.media.call_service import CallService
 from nvgram.services.auth_service import AuthService
 from nvgram.services.chat_service import ChatService
 from nvgram.services.client_service import ClientService
+from nvgram.services.link_service import LinkResolution, LinkService
 from nvgram.services.message_service import MessageService
 from nvgram.services.secret_chat_service import SecretChatService
 from nvgram.services.settings_service import SettingsService
@@ -32,6 +34,7 @@ from nvgram.ui.chat_panel import ConversationPanel
 from nvgram.ui.contacts_dialog import ContactsDialog
 from nvgram.ui.folder_dialog import FolderManagerDialog, extract_folder_title
 from nvgram.ui.group_call_dialog import GroupCallDialog
+from nvgram.ui.message_formatting import format_chat_last_message, format_message_preview
 from nvgram.ui.settings_dialog import SettingsDialog
 from nvgram.ui.topics_panel import TopicsDialog
 
@@ -141,6 +144,7 @@ class MainFrame(wx.Frame):
         call_svc: CallService,
         audio_svc: AudioService,
         run_async: Callable[[Any], None],
+        link_svc: LinkService | None = None,
     ) -> None:
         super().__init__(None, title="NVGram", size=(860, 620))
         self._bus = bus
@@ -151,6 +155,7 @@ class MainFrame(wx.Frame):
         self._secret_svc = secret_svc
         self._settings_svc = settings_svc
         self._call_svc = call_svc
+        self._link_svc = link_svc
         self._run_async = run_async
         self._current_list = "chatListMain"
         self._current_folder_id = 0
@@ -238,6 +243,7 @@ class MainFrame(wx.Frame):
             self._bus.subscribe_ui(ChatFoldersUpdated, self._on_folders_updated),
             self._bus.subscribe_ui(CallStateChanged, self._on_call_state),
             self._bus.subscribe_ui(NewMessageReceived, self._on_new_message_notify),
+            self._bus.subscribe_ui(OpenUrlRequested, self._on_open_url_requested),
         ]
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
         self.Bind(wx.EVT_ACTIVATE, self._on_activate)
@@ -263,6 +269,7 @@ class MainFrame(wx.Frame):
         new_group_item = file_menu.Append(wx.ID_ANY, "New &Group...")
         new_channel_item = file_menu.Append(wx.ID_ANY, "New &Channel...")
         join_link_item = file_menu.Append(wx.ID_ANY, "&Join via Invite Link...")
+        open_link_item = file_menu.Append(wx.ID_ANY, "Open &Telegram Link...\tCtrl+L")
         folders_item = file_menu.Append(wx.ID_ANY, "Manage &Folders...")
         file_menu.AppendSeparator()
         settings_item = file_menu.Append(wx.ID_PREFERENCES, "&Settings...\tCtrl+,")
@@ -276,6 +283,7 @@ class MainFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, self._on_new_group, new_group_item)
         self.Bind(wx.EVT_MENU, self._on_new_channel, new_channel_item)
         self.Bind(wx.EVT_MENU, self._on_join_invite_link, join_link_item)
+        self.Bind(wx.EVT_MENU, self._on_open_telegram_link, open_link_item)
         self.Bind(wx.EVT_MENU, self._on_manage_folders, folders_item)
         self.Bind(wx.EVT_MENU, self._on_open_settings, settings_item)
         self.Bind(wx.EVT_MENU, lambda _e: self._run_async(self._auth_svc.logout()), logout_item)
@@ -497,7 +505,7 @@ class MainFrame(wx.Frame):
             title = chat.get("title", f"Chat {cid}")
             unread = int(chat.get("unread_count", 0))
             marked_unread = bool(chat.get("is_marked_as_unread", False))
-            preview = self._format_last_message(chat.get("last_message"))
+            preview = self._format_last_message(chat.get("last_message"), chat=chat)
             parts = [title]
             if unread > 0:
                 parts.append(f"{unread} unread")
@@ -509,25 +517,10 @@ class MainFrame(wx.Frame):
 
         self._chat_list.set_rows(rows)
 
-    @staticmethod
-    def _format_last_message(msg: dict[str, Any] | None) -> str:
-        if not msg:
-            return ""
-        content = msg.get("content", {})
-        match content.get("@type"):
-            case "messageText":
-                text = content.get("text", {}).get("text", "").replace("\n", " ")
-                return text[:80] + ("..." if len(text) > 80 else "")
-            case "messageVoiceNote":
-                return "[Voice Note]"
-            case "messagePhoto":
-                return "[Photo]"
-            case "messageVideo":
-                return "[Video]"
-            case "messageDocument":
-                return "[File]"
-            case _:
-                return ""
+    def _format_last_message(
+        self, msg: dict[str, Any] | None, *, chat: dict[str, Any] | None = None
+    ) -> str:
+        return format_chat_last_message(msg, self._client, chat=chat, max_len=80)
 
     def _switch_chat_list(self, list_type: str, folder_id: int = 0) -> None:
         self._current_list = list_type
@@ -592,7 +585,7 @@ class MainFrame(wx.Frame):
             for c in local_chats:
                 cid = int(c["id"])
                 seen_cids.add(cid)
-                rows.append(_ChatRow(kind="chat", chat_id=cid, label=f"[Chat] {c.get('title', cid)}"))
+                rows.append(_ChatRow(kind="chat", chat_id=cid, label=f"Chat: {c.get('title', cid)}"))
         except Exception:
             pass
 
@@ -602,8 +595,8 @@ class MainFrame(wx.Frame):
                 uid = int(u["id"])
                 name = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip() or f"User {uid}"
                 uname = u.get("usernames", {}).get("editable_username", "")
-                tag = "[Bot]" if u.get("type", {}).get("@type") == "userTypeBot" else "[Contact]"
-                lbl = f"{tag} {name}" + (f" (@{uname})" if uname else "")
+                tag = "Bot" if u.get("type", {}).get("@type") == "userTypeBot" else "Contact"
+                lbl = f"{tag}: {name}" + (f" (@{uname})" if uname else "")
                 rows.append(_ChatRow(kind="contact_user", chat_id=0, label=lbl, user_id=uid))
         except Exception:
             pass
@@ -616,15 +609,15 @@ class MainFrame(wx.Frame):
                     continue
                 seen_cids.add(cid)
                 ctype = c.get("type", {})
-                tag = "[Public]"
+                tag = "Public"
                 if ctype.get("@type") == "chatTypePrivate":
                     u = self._client.users.get(int(ctype.get("user_id", 0)), {})
                     if u.get("type", {}).get("@type") == "userTypeBot":
-                        tag = "[Bot]"
+                        tag = "Bot"
                 elif ctype.get("@type") == "chatTypeSupergroup":
                     sg = self._client.supergroups.get(int(ctype.get("supergroup_id", 0)), {})
-                    tag = "[Channel]" if sg.get("is_channel") else "[Group]"
-                rows.append(_ChatRow(kind="chat", chat_id=cid, label=f"{tag} {c.get('title', cid)}"))
+                    tag = "Channel" if sg.get("is_channel") else "Group"
+                rows.append(_ChatRow(kind="chat", chat_id=cid, label=f"{tag}: {c.get('title', cid)}"))
         except Exception:
             pass
 
@@ -634,15 +627,12 @@ class MainFrame(wx.Frame):
                 cid = int(m.get("chat_id", 0))
                 mid = int(m.get("id", 0))
                 ctitle = self._client.chats.get(cid, {}).get("title", f"Chat {cid}")
-                text = (
-                    m.get("content", {}).get("text", {}).get("text", "").replace("\n", " ")[:70]
-                    or "[Media]"
-                )
+                text = format_chat_last_message(m, self._client, chat=self._client.chats.get(cid), max_len=70) or "Message"
                 rows.append(
                     _ChatRow(
                         kind="search_message",
                         chat_id=cid,
-                        label=f"[Message] {ctitle}: {text}",
+                        label=f"Message in {ctitle}: {text}",
                         message_id=mid,
                     )
                 )
@@ -795,10 +785,12 @@ class MainFrame(wx.Frame):
         self._chat_list.PopupMenu(menu)
         menu.Destroy()
 
-    def open_chat_by_id(self, chat_id: int, message_thread_id: int = 0) -> None:
+    def open_chat_by_id(
+        self, chat_id: int, message_thread_id: int = 0, message_id: int = 0
+    ) -> None:
         chat = self._client.chats.get(chat_id, {})
         ctype = chat.get("type", {})
-        if message_thread_id == 0 and ctype.get("@type") == "chatTypeSupergroup":
+        if message_thread_id == 0 and message_id == 0 and ctype.get("@type") == "chatTypeSupergroup":
             sg = self._client.supergroups.get(int(ctype.get("supergroup_id", 0)), {})
             if sg.get("is_forum"):
                 dlg = TopicsDialog(
@@ -815,7 +807,9 @@ class MainFrame(wx.Frame):
         self._chats_panel.Hide()
         self._conv_panel.Show()
         self._container.Layout()
-        self._conv_panel.open_chat(chat_id, message_thread_id=message_thread_id)
+        self._conv_panel.open_chat(
+            chat_id, message_thread_id=message_thread_id, message_id=message_id
+        )
 
     def _on_open_selected_chat(self, _event: wx.Event) -> None:
         idx = self._chat_list.get_selected_index()
@@ -889,6 +883,60 @@ class MainFrame(wx.Frame):
         cid = int(chat.get("id", 0))
         if cid:
             wx.CallAfter(self.open_chat_by_id, cid)
+
+    def _on_open_telegram_link(self, _event: wx.CommandEvent) -> None:
+        link = wx.GetTextFromUser(
+            "Paste Telegram link (t.me/... or tg://...):",
+            "Open Telegram Link",
+            "",
+            self,
+        )
+        if link.strip():
+            self.open_telegram_url(link.strip())
+
+    def _on_open_url_requested(self, event: OpenUrlRequested) -> None:
+        self.open_telegram_url(event.url)
+
+    def open_telegram_url(self, url: str) -> None:
+        """Resolve a Telegram URL (t.me / tg://) and navigate inside the app."""
+        if self._link_svc is None:
+            return
+        self._run_async(self._resolve_and_navigate_async(url))
+
+    async def _resolve_and_navigate_async(self, url: str) -> None:
+        assert self._link_svc is not None
+        res = await self._link_svc.resolve(url)
+        wx.CallAfter(self._apply_link_resolution, res)
+
+    def _apply_link_resolution(self, res: LinkResolution) -> None:
+        if not self:
+            return
+        if res.action == "open_chat" and res.chat_id:
+            self.open_chat_by_id(
+                res.chat_id,
+                message_thread_id=res.message_thread_id,
+                message_id=res.message_id,
+            )
+            self.Raise()
+        elif res.action == "invite_preview":
+            kind_label = "Channel" if res.is_channel else "Group"
+            count_text = f" ({res.member_count} members)" if res.member_count else ""
+            dlg = wx.MessageDialog(
+                self,
+                f"You are not a member of {res.chat_title}{count_text}.\nDo you want to join this {kind_label.lower()}?",
+                f"Join {kind_label}",
+                wx.YES_NO | wx.ICON_QUESTION,
+            )
+            dlg.SetYesNoLabels(f"&Join {kind_label}", "&Cancel")
+            if dlg.ShowModal() == wx.ID_YES:
+                self._run_async(self._join_link_async(res.message))
+            dlg.Destroy()
+        elif res.action == "open_settings":
+            self._on_open_settings(wx.CommandEvent())
+        elif res.action == "open_contacts":
+            self._on_open_contacts(wx.CommandEvent())
+        elif res.message and self._link_svc is not None:
+            self._run_async(self._link_svc.announce_result(res))
 
     def _on_open_settings(self, _event: wx.Event) -> None:
         dlg = SettingsDialog(self, self._settings_svc, self._chat_svc, self._run_async)

@@ -14,12 +14,19 @@ from nvgram.a11y.speech import SpeechService
 from nvgram.core.credentials import CredentialStore
 from nvgram.core.event_bus import EventBus
 from nvgram.core.events import AuthStage, AuthStateChanged
+from nvgram.core.protocol import (
+    SingleInstanceBridge,
+    extract_urls_from_argv,
+    is_tg_protocol_registered,
+    register_tg_protocol,
+)
 from nvgram.core.tdlib_gateway import TDLibGateway
 from nvgram.media.audio_service import AudioService
 from nvgram.media.call_service import CallService
 from nvgram.services.auth_service import AuthService
 from nvgram.services.chat_service import ChatService
 from nvgram.services.client_service import ClientService
+from nvgram.services.link_service import LinkService
 from nvgram.services.message_service import MessageService
 from nvgram.services.secret_chat_service import SecretChatService
 from nvgram.services.settings_service import SettingsService
@@ -30,19 +37,27 @@ from nvgram.ui.main_frame import MainFrame
 class NVGramApp:
     """Orchestrates the background asyncio engine and the wxPython GUI."""
 
-    def __init__(self) -> None:
+    def __init__(self, argv: list[str] | None = None) -> None:
         logging.basicConfig(
             level=logging.INFO,
             format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         )
         logging.getLogger("nvgram.media").setLevel(logging.DEBUG)
+        self._register_protocol_only, self._pending_urls = extract_urls_from_argv(argv)
         self.wx_app = wx.App(False)
         self.bus = EventBus(ui_dispatcher=wx.CallAfter)
         self.creds = CredentialStore()
+        self._bridge = SingleInstanceBridge(data_dir=self.creds.data_dir)
         self.gateway = TDLibGateway(bus=self.bus)
         self.client_svc = ClientService(bus=self.bus)
         self.auth_svc = AuthService(gateway=self.gateway, bus=self.bus, credentials=self.creds)
         self.chat_svc = ChatService(gateway=self.gateway, bus=self.bus, client=self.client_svc)
+        self.link_svc = LinkService(
+            gateway=self.gateway,
+            bus=self.bus,
+            client=self.client_svc,
+            chat_svc=self.chat_svc,
+        )
         self.msg_svc = MessageService(gateway=self.gateway)
         self.secret_svc = SecretChatService(gateway=self.gateway)
         self.settings_svc = SettingsService(gateway=self.gateway, data_dir=self.creds.data_dir)
@@ -91,8 +106,14 @@ class NVGramApp:
                     call_svc=self.call_svc,
                     audio_svc=self.audio_svc,
                     run_async=self.run_async,
+                    link_svc=self.link_svc,
                 )
                 self._main_frame.Show()
+                if self._pending_urls:
+                    pending = list(self._pending_urls)
+                    self._pending_urls.clear()
+                    for url in pending:
+                        self._main_frame.open_telegram_url(url)
         elif event.stage in (
             AuthStage.NEED_CREDENTIALS,
             AuthStage.WAIT_PHONE_NUMBER,
@@ -124,13 +145,42 @@ class NVGramApp:
             self.bus.set_event_loop(loop)
             self._loop_ready.set()
             loop.create_task(self.gateway.start())
+            loop.create_task(self._bridge.start_server(self._on_ipc_urls))
             loop.run_forever()
 
         t = threading.Thread(target=runner, name="nvgram-asyncio", daemon=True)
         t.start()
         return t
 
+    def _on_ipc_urls(self, urls: list[str], focus: bool) -> None:
+        wx.CallAfter(self._handle_incoming_urls, urls, focus)
+
+    def _handle_incoming_urls(self, urls: list[str], focus: bool) -> None:
+        if self._main_frame is not None:
+            if focus:
+                self._main_frame.Raise()
+            for url in urls:
+                self._main_frame.open_telegram_url(url)
+        else:
+            self._pending_urls.extend(urls)
+            if focus and self._login_frame is not None:
+                self._login_frame.Raise()
+
     def run(self) -> int:
+        if self._register_protocol_only:
+            ok, msg = register_tg_protocol()
+            print(msg)
+            return 0 if ok else 1
+
+        if self._bridge.try_send(self._pending_urls):
+            return 0
+
+        try:
+            if not is_tg_protocol_registered():
+                register_tg_protocol()
+        except Exception:
+            pass
+
         # Start asyncio/uvloop thread first so run_async never blocks the GUI thread.
         self._start_asyncio_thread()
         self._loop_ready.wait(timeout=2.0)
@@ -145,10 +195,14 @@ class NVGramApp:
         self._login_frame.Show()
         self.wx_app.MainLoop()
         if self._loop is not None:
-            fut = asyncio.run_coroutine_threadsafe(self.gateway.stop(), self._loop)
+            fut = asyncio.run_coroutine_threadsafe(self._shutdown_async(), self._loop)
             try:
                 fut.result(timeout=2.0)
             except Exception:
                 pass
             self._loop.call_soon_threadsafe(self._loop.stop)
         return 0
+
+    async def _shutdown_async(self) -> None:
+        await self._bridge.stop()
+        await self.gateway.stop()

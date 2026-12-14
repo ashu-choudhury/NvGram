@@ -304,6 +304,26 @@ class MessageService:
             }
         )
 
+    async def get_message_link(
+        self,
+        chat_id: int,
+        message_id: int,
+        *,
+        in_message_thread: bool = False,
+    ) -> str:
+        """Fetch a shareable t.me link for a message in a channel or group."""
+        res = await self._gateway.request(
+            {
+                "@type": "getMessageLink",
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "media_timestamp": 0,
+                "for_album": False,
+                "in_message_thread": in_message_thread,
+            }
+        )
+        return str(res.get("link", ""))
+
     async def add_reaction(self, chat_id: int, message_id: int, emoji: str) -> None:
         await self._gateway.request(
             {

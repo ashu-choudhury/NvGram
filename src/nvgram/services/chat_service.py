@@ -40,6 +40,14 @@ class ChatService:
     async def open_chat(self, chat_id: int) -> None:
         await self._gateway.request({"@type": "openChat", "chat_id": chat_id})
 
+    async def get_chat(self, chat_id: int) -> dict[str, Any]:
+        return await self._gateway.request({"@type": "getChat", "chat_id": chat_id})
+
+    async def get_supergroup(self, supergroup_id: int) -> dict[str, Any]:
+        return await self._gateway.request(
+            {"@type": "getSupergroup", "supergroup_id": supergroup_id}
+        )
+
     async def close_chat(self, chat_id: int) -> None:
         await self._gateway.request({"@type": "closeChat", "chat_id": chat_id})
 

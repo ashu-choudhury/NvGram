@@ -130,7 +130,7 @@ class CallDialog(wx.Frame):
             return
         sess = self._calls.calls[cid]
         name = self._client.users.get(sess.user_id, {}).get("first_name", f"User {sess.user_id}")
-        held = " [ON HOLD]" if sess.is_held else ""
+        held = " (On Hold)" if sess.is_held else ""
         status_text = self._format_status(sess)
         self._status.SetLabel(f"Audio Call with {name} — {status_text}{held}")
         if sess.emojis:

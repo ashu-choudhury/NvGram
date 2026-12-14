@@ -8,7 +8,8 @@ from typing import Any
 import wx
 
 from nvgram.core.event_bus import EventBus
-from nvgram.core.events import SpeechAnnounceRequested
+from nvgram.core.events import OpenUrlRequested, SpeechAnnounceRequested
+from nvgram.services.link_service import is_telegram_url
 from nvgram.services.message_service import MessageService
 
 
@@ -86,7 +87,10 @@ class BotKeyboardDialog(wx.Dialog):
         elif tname == "inlineKeyboardButtonTypeUrl":
             url = str(btype.get("url", ""))
             if url:
-                wx.LaunchDefaultBrowser(url)
+                if is_telegram_url(url):
+                    self._bus.publish_soon(OpenUrlRequested(url))
+                else:
+                    wx.LaunchDefaultBrowser(url)
             self.Close()
         elif tname == "inlineKeyboardButtonTypeSwitchInline":
             query = str(btype.get("query", ""))

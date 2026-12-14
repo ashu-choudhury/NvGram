@@ -245,3 +245,10 @@ class ChatUnreadMarked(DomainEvent):
 
     chat_id: int
     is_marked_as_unread: bool
+
+
+@dataclass(slots=True, frozen=True)
+class OpenUrlRequested(DomainEvent):
+    """Emitted when a Telegram URL (t.me / tg://) should be handled inside the app."""
+
+    url: str

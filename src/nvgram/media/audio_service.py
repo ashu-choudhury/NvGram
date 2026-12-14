@@ -17,7 +17,12 @@ from typing import Any
 import sounddevice as sd
 
 from nvgram.core.event_bus import EventBus
-from nvgram.core.events import CallStateChanged, NewMessageReceived, PlaybackStateChanged
+from nvgram.core.events import (
+    CallStateChanged,
+    FileDownloadProgress,
+    NewMessageReceived,
+    PlaybackStateChanged,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,13 +47,17 @@ class AudioService:
         self._record_start: float = 0.0
         self._sample_rate = 48000
 
-        # Playback state (supports pause & exact-frame resume)
+        # Playback state (supports pause, exact-frame resume, and progressive streaming)
         self._play_lock = threading.Lock()
         self._play_stream: sd.RawOutputStream | None = None
-        self._play_pcm: bytes = b""
+        self._play_pcm: bytearray = bytearray()
         self._play_offset: int = 0
         self._play_msg_id: int | None = None
         self._play_state: str = "stopped"  # "playing" | "paused" | "stopped"
+        self._decode_finished: bool = True
+        self._stream_stop_event = threading.Event()
+        self._decode_proc: subprocess.Popen[bytes] | None = None
+        self._file_progress: dict[int, FileDownloadProgress] = {}
         self.playback_speed: float = 1.0
 
         # Ringing loop state
@@ -61,7 +70,11 @@ class AudioService:
         self._unsubs = [
             self._bus.subscribe(NewMessageReceived, self._on_new_message, weak=False),
             self._bus.subscribe(CallStateChanged, self._on_call_state, weak=False),
+            self._bus.subscribe(FileDownloadProgress, self._on_file_progress, weak=False),
         ]
+
+    def _on_file_progress(self, event: FileDownloadProgress) -> None:
+        self._file_progress[event.file_id] = event
 
     @property
     def is_recording(self) -> bool:
@@ -88,7 +101,23 @@ class AudioService:
     # --- Resumable Playback (Voice / Audio / Video audio track) ---
 
     async def toggle_playback(self, message_id: int, file_path: str) -> str:
-        """Play, pause, or resume a media file. Returns new state ('playing'|'paused')."""
+        """Play, pause, or resume a local media file. Returns new state ('playing'|'paused')."""
+        return await self.toggle_streaming_playback(
+            message_id,
+            file_id=0,
+            initial_path=file_path,
+            is_completed=True,
+        )
+
+    async def toggle_streaming_playback(
+        self,
+        message_id: int,
+        file_id: int,
+        *,
+        initial_path: str = "",
+        is_completed: bool = False,
+    ) -> str:
+        """Play media progressively while TDLib downloads it in the background."""
         if self._play_msg_id == message_id:
             if self._play_state == "playing":
                 self._pause_playback()
@@ -97,17 +126,176 @@ class AudioService:
                 self._resume_playback()
                 return "playing"
 
-        # Different message or stopped: decode and start fresh
         self.stop_playback()
-        pcm = await asyncio.to_thread(self._decode_to_pcm_sync, file_path, 48000)
-        if not pcm:
-            raise RuntimeError("Could not decode audio stream")
+
+        # Wait briefly for TDLib to create the file and buffer an initial chunk.
+        path = initial_path
+        completed = is_completed
+        if not completed:
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                prog = self._file_progress.get(file_id)
+                if prog is not None:
+                    if prog.local_path:
+                        path = prog.local_path
+                    if prog.is_downloading_completed:
+                        completed = True
+                        break
+                    if path and Path(path).is_file() and Path(path).stat().st_size >= 8192:
+                        break
+                elif path and Path(path).is_file() and Path(path).stat().st_size >= 8192:
+                    break
+                await asyncio.sleep(0.03)
+
+        if not path or not Path(path).is_file():
+            raise RuntimeError("Media file is not yet available on disk")
+
+        self._stream_stop_event = threading.Event()
         with self._play_lock:
-            self._play_pcm = pcm
+            self._play_pcm = bytearray()
             self._play_offset = 0
             self._play_msg_id = message_id
+            self._decode_finished = False
+
+        self._start_progressive_decode(path, file_id=file_id, is_completed=completed)
+
+        # Wait just long enough for the first audio frames to decode (~0.1-1.5s)
+        decode_deadline = time.monotonic() + 2.0
+        while time.monotonic() < decode_deadline:
+            with self._play_lock:
+                ready = len(self._play_pcm) >= 4096 or self._decode_finished
+            if ready:
+                break
+            await asyncio.sleep(0.02)
+
+        with self._play_lock:
+            has_audio = len(self._play_pcm) > 0
+        if not has_audio:
+            self.stop_playback()
+            raise RuntimeError("Could not decode audio stream")
+
         self._resume_playback()
         return "playing"
+
+    def _start_progressive_decode(
+        self, file_path: str, *, file_id: int, is_completed: bool
+    ) -> None:
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            def _wav_worker() -> None:
+                try:
+                    if file_path.lower().endswith(".wav"):
+                        with wave.open(file_path, "rb") as wf:
+                            data = wf.readframes(wf.getnframes())
+                        with self._play_lock:
+                            self._play_pcm.extend(data)
+                finally:
+                    with self._play_lock:
+                        self._decode_finished = True
+
+            threading.Thread(target=_wav_worker, name="nvgram-wav-dec", daemon=True).start()
+            return
+
+        stop_ev = self._stream_stop_event
+        if is_completed:
+            proc = subprocess.Popen(
+                [
+                    ffmpeg,
+                    "-v",
+                    "error",
+                    "-i",
+                    file_path,
+                    "-f",
+                    "s16le",
+                    "-acodec",
+                    "pcm_s16le",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "1",
+                    "pipe:1",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            proc = subprocess.Popen(
+                [
+                    ffmpeg,
+                    "-v",
+                    "error",
+                    "-i",
+                    "pipe:0",
+                    "-f",
+                    "s16le",
+                    "-acodec",
+                    "pcm_s16le",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "1",
+                    "pipe:1",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+
+            def _feeder() -> None:
+                assert proc.stdin is not None
+                pos = 0
+                try:
+                    with open(file_path, "rb") as fp:
+                        while not stop_ev.is_set():
+                            fp.seek(pos)
+                            chunk = fp.read(16384)
+                            if chunk:
+                                pos += len(chunk)
+                                proc.stdin.write(chunk)
+                                proc.stdin.flush()
+                                continue
+                            prog = self._file_progress.get(file_id)
+                            done = bool(prog and prog.is_downloading_completed)
+                            if done:
+                                fp.seek(pos)
+                                tail = fp.read()
+                                if tail:
+                                    proc.stdin.write(tail)
+                                    proc.stdin.flush()
+                                break
+                            time.sleep(0.025)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_feeder, name="nvgram-media-feed", daemon=True).start()
+
+        self._decode_proc = proc
+
+        def _reader() -> None:
+            assert proc.stdout is not None
+            try:
+                while not stop_ev.is_set():
+                    chunk = proc.stdout.read(8192)
+                    if not chunk:
+                        break
+                    with self._play_lock:
+                        self._play_pcm.extend(chunk)
+            except Exception:
+                pass
+            finally:
+                with self._play_lock:
+                    self._decode_finished = True
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_reader, name="nvgram-media-read", daemon=True).start()
 
     def _pause_playback(self) -> None:
         stream = self._play_stream
@@ -130,9 +318,9 @@ class AudioService:
         def callback(outdata: bytearray, frames: int, _t: Any, _status: Any) -> None:
             needed = frames * 2  # mono int16 = 2 bytes/frame
             with self._play_lock:
-                chunk = self._play_pcm[self._play_offset : self._play_offset + needed]
+                chunk = bytes(self._play_pcm[self._play_offset : self._play_offset + needed])
                 self._play_offset += len(chunk)
-                finished = self._play_offset >= len(self._play_pcm)
+                finished = self._decode_finished and (self._play_offset >= len(self._play_pcm))
             if len(chunk) < needed:
                 outdata[: len(chunk)] = chunk
                 outdata[len(chunk) :] = b"\x00" * (needed - len(chunk))
@@ -178,12 +366,22 @@ class AudioService:
 
     def stop_playback(self) -> None:
         prev_id = self._play_msg_id
+        self._stream_stop_event.set()
+        proc = self._decode_proc
+        self._decode_proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
         stream = self._play_stream
         self._play_stream = None
         self._play_state = "stopped"
         self._play_msg_id = None
-        self._play_offset = 0
-        self._play_pcm = b""
+        with self._play_lock:
+            self._play_offset = 0
+            self._play_pcm = bytearray()
+            self._decode_finished = True
         if stream is not None:
             try:
                 stream.stop()
