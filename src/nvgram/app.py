@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 import threading
 from typing import Any
@@ -30,6 +31,11 @@ class NVGramApp:
     """Orchestrates the background asyncio engine and the wxPython GUI."""
 
     def __init__(self) -> None:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        )
+        logging.getLogger("nvgram.media").setLevel(logging.DEBUG)
         self.wx_app = wx.App(False)
         self.bus = EventBus(ui_dispatcher=wx.CallAfter)
         self.creds = CredentialStore()

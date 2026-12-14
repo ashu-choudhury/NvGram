@@ -23,7 +23,7 @@ import pytest_asyncio
 
 import nvgram.media.call_service as call_service_mod
 from nvgram.core.event_bus import EventBus
-from nvgram.core.events import SpeechAnnounceRequested, TDLibUpdateEvent
+from nvgram.core.events import CallStateChanged, SpeechAnnounceRequested, TDLibUpdateEvent
 from nvgram.core.tdlib_gateway import TDLibGateway
 from nvgram.media.call_service import CallService
 
@@ -349,6 +349,8 @@ async def test_call_ready_starts_p2p_media_in_order(harness: _Harness) -> None:
 
     ops = harness.webrtc.names()
     assert ops.index("create_p2p_call") < ops.index("skip_exchange") < ops.index("connect_p2p")
+    assert ops.index("set_stream_sources") < ops.index("connect_p2p")
+    assert ops.index("connect_p2p") < len(ops) - 1 - ops[::-1].index("set_stream_sources")
     assert harness.webrtc.args_of("create_p2p_call") == [(PEER_USER_ID,)]
     assert harness.webrtc.args_of("skip_exchange") == [(PEER_USER_ID, ENCRYPTION_KEY, True)]
 
@@ -602,3 +604,52 @@ async def test_leave_group_call_tears_down_media(harness: _Harness) -> None:
     assert harness.transport.only("leaveGroupCall")["group_call_id"] == GROUP_CALL_ID
     assert ("stop", (GROUP_CHAT_ID,)) in harness.webrtc.ops
     assert GROUP_CALL_ID not in harness.svc.group_calls
+
+
+@pytest.mark.asyncio
+async def test_webrtc_connected_updates_session_and_announces(harness: _Harness) -> None:
+    await harness.svc.start_call(PEER_USER_ID)
+
+    state_events: list[CallStateChanged] = []
+    speech_events: list[SpeechAnnounceRequested] = []
+    harness.bus.subscribe(CallStateChanged, state_events.append, weak=False)
+    harness.bus.subscribe(SpeechAnnounceRequested, speech_events.append, weak=False)
+
+    info = SimpleNamespace(
+        state=SimpleNamespace(name="CONNECTED"),
+        kind=SimpleNamespace(name="NORMAL"),
+    )
+    harness.svc._on_connection_change(PEER_USER_ID, info)
+    await asyncio.sleep(0)
+
+    assert harness.svc.calls[CALL_ID].webrtc_state == "CONNECTED"
+    assert any(e.call_id == CALL_ID for e in state_events)
+    assert any("Call connected" in e.text for e in speech_events)
+
+
+@pytest.mark.asyncio
+async def test_start_call_does_not_clobber_early_update_session(harness: _Harness) -> None:
+    await harness.publish(
+        "updateCall",
+        call={
+            "@type": "call",
+            "id": CALL_ID,
+            "user_id": PEER_USER_ID,
+            "is_outgoing": True,
+            "is_video": False,
+            "state": {"@type": "callStateExchangingKeys"},
+        },
+    )
+
+    await harness.svc.start_call(PEER_USER_ID)
+    assert harness.svc.calls[CALL_ID].state == "callStateExchangingKeys"
+
+
+@pytest.mark.asyncio
+async def test_duplicate_call_ready_does_not_double_start_media(harness: _Harness) -> None:
+    await harness.svc.start_call(PEER_USER_ID)
+    await asyncio.gather(
+        harness.call_ready(),
+        harness.call_ready(),
+    )
+    assert harness.webrtc.names().count("connect_p2p") == 1

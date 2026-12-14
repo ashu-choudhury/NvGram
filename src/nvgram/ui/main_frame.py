@@ -360,6 +360,15 @@ class MainFrame(wx.Frame):
 
     def _start_voice_call(self, chat_id: int, is_private: bool, ctype: dict[str, Any]) -> None:
         """Start a 1-on-1 audio call, or create/join this chat's voice chat."""
+        if self._call_svc.calls or self._call_svc.group_calls:
+            self._bus.publish_soon(
+                SpeechAnnounceRequested("A call is already in progress. End it first.", True)
+            )
+            for existing in list(self._call_dialogs.values()) + list(self._group_call_dialogs.values()):
+                if existing:
+                    existing.Raise()
+                    break
+            return
         if is_private:
             self._run_async(
                 self._call_svc.start_call(int(ctype.get("user_id", 0)), is_video=False)
@@ -403,7 +412,7 @@ class MainFrame(wx.Frame):
             self._call_svc,
             self._client,
             self._run_async,
-            on_closed=self._group_call_dialogs.pop,
+            on_closed=lambda gid: self._group_call_dialogs.pop(gid, None),
         )
         self._group_call_dialogs[group_call_id] = dlg
         dlg.Show()
@@ -421,7 +430,7 @@ class MainFrame(wx.Frame):
                 self._client,
                 self._run_async,
                 call_id=event.call_id,
-                on_closed=self._call_dialogs.pop,
+                on_closed=lambda cid: self._call_dialogs.pop(cid, None),
             )
             self._call_dialogs[event.call_id] = dlg
             dlg.Show()

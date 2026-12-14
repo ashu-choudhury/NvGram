@@ -119,10 +119,10 @@ class TDLibGateway:
         self._pending.clear()
 
     def send(self, payload: dict[str, Any]) -> None:
-        """Fire-and-forget a JSON command to TDLib."""
+        """Fire-and-forget a JSON command to TDLib (safe from any thread)."""
         if self._client_id is None:
             raise RuntimeError("TDLibGateway has not been started")
-        self._transport.send(self._client_id, self._encoder.encode(payload))
+        self._transport.send(self._client_id, msgspec.json.encode(payload))
 
     async def request(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Send a TDLib command and await its correlated response via @extra."""

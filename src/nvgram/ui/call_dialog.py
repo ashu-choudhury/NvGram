@@ -13,12 +13,12 @@ from nvgram.media.call_service import CallService
 from nvgram.services.client_service import ClientService
 
 
-class CallDialog(wx.Dialog):
-    """Accessible E2EE Audio Call window with verification emojis & mic/speaker selection."""
+class CallDialog(wx.Frame):
+    """Dedicated OS window for E2EE Audio Calls with verification emojis & device selection."""
 
     def __init__(
         self,
-        parent: wx.Window,
+        parent: wx.Window | None,
         bus: EventBus,
         calls: CallService,
         client: ClientService,
@@ -26,7 +26,7 @@ class CallDialog(wx.Dialog):
         call_id: int | None = None,
         on_closed: Callable[[int], Any] | None = None,
     ) -> None:
-        super().__init__(parent, title="NVGram — End-to-End Encrypted Audio Call", size=(480, 310))
+        super().__init__(None, title="NVGram — End-to-End Encrypted Audio Call", size=(500, 320))
         self._bus = bus
         self._calls = calls
         self._client = client
@@ -35,13 +35,15 @@ class CallDialog(wx.Dialog):
         # on the call this window belongs to, not on whatever call is first.
         self._call_id = call_id
         self._on_closed = on_closed
+        self._announced_emojis = False
 
+        panel = wx.Panel(self)
         sizer = wx.BoxSizer(wx.VERTICAL)
-        self._status = wx.StaticText(self, label="Connecting...")
+        self._status = wx.StaticText(panel, label="Connecting...")
         sizer.Add(self._status, 0, wx.ALL | wx.EXPAND, 10)
 
         self._e2ee_label = wx.StaticText(
-            self,
+            panel,
             label="🔒 End-to-End Encrypted (waiting for verification emojis...)",
         )
         sizer.Add(self._e2ee_label, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
@@ -50,26 +52,27 @@ class CallDialog(wx.Dialog):
         self._mics, self._speakers = self._calls.list_audio_devices()
         dev_grid = wx.FlexGridSizer(2, 2, 6, 8)
         dev_grid.AddGrowableCol(1, 1)
-        dev_grid.Add(wx.StaticText(self, label="&Microphone:"), 0, wx.ALIGN_CENTER_VERTICAL)
-        self._mic_choice = wx.Choice(self, choices=[m[0] for m in self._mics] or ["Default"])
+        dev_grid.Add(wx.StaticText(panel, label="&Microphone:"), 0, wx.ALIGN_CENTER_VERTICAL)
+        self._mic_choice = wx.Choice(panel, choices=[m[0] for m in self._mics] or ["Default"])
         self._mic_choice.SetSelection(0)
         dev_grid.Add(self._mic_choice, 1, wx.EXPAND)
 
-        dev_grid.Add(wx.StaticText(self, label="S&peaker:"), 0, wx.ALIGN_CENTER_VERTICAL)
-        self._spk_choice = wx.Choice(self, choices=[s[0] for s in self._speakers] or ["Default"])
+        dev_grid.Add(wx.StaticText(panel, label="S&peaker:"), 0, wx.ALIGN_CENTER_VERTICAL)
+        self._spk_choice = wx.Choice(panel, choices=[s[0] for s in self._speakers] or ["Default"])
         self._spk_choice.SetSelection(0)
         dev_grid.Add(self._spk_choice, 1, wx.EXPAND)
         sizer.Add(dev_grid, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 10)
 
         row = wx.BoxSizer(wx.HORIZONTAL)
-        self._accept_btn = wx.Button(self, label="&Accept")
-        self._mute_btn = wx.Button(self, label="M&ute")
-        self._hold_btn = wx.Button(self, label="H&old")
-        self._hangup_btn = wx.Button(self, label="&Hang Up")
+        self._accept_btn = wx.Button(panel, label="&Accept")
+        self._mute_btn = wx.Button(panel, label="M&ute")
+        self._hold_btn = wx.Button(panel, label="H&old")
+        self._hangup_btn = wx.Button(panel, label="&Hang Up")
         for b in (self._accept_btn, self._mute_btn, self._hold_btn, self._hangup_btn):
             row.Add(b, 1, wx.RIGHT, 6)
         sizer.Add(row, 0, wx.ALL | wx.EXPAND, 10)
-        self.SetSizer(sizer)
+        panel.SetSizer(sizer)
+        self.Centre()
 
         self._mic_choice.Bind(wx.EVT_CHOICE, self._on_device_changed)
         self._spk_choice.Bind(wx.EVT_CHOICE, self._on_device_changed)
@@ -83,8 +86,10 @@ class CallDialog(wx.Dialog):
 
     def _on_close(self, event: wx.CloseEvent) -> None:
         self._unsub()
-        if self._on_closed is not None and self._call_id is not None:
-            self._on_closed(self._call_id)
+        cb = self._on_closed
+        self._on_closed = None
+        if cb is not None and self._call_id is not None:
+            cb(self._call_id)
         event.Skip()
 
     def _on_device_changed(self, _event: wx.CommandEvent) -> None:
@@ -97,8 +102,13 @@ class CallDialog(wx.Dialog):
     def _on_call_state(self, event: CallStateChanged) -> None:
         if self._call_id is not None and event.call_id != self._call_id:
             return
+        if event.state in ("callStateDiscarded", "callStateError"):
+            self._refresh()
+            self.Close()
+            return
         self._refresh()
-        if event.emojis:
+        if event.emojis and not self._announced_emojis:
+            self._announced_emojis = True
             self._run_async(
                 self._bus.publish(
                     SpeechAnnounceRequested(
@@ -121,13 +131,36 @@ class CallDialog(wx.Dialog):
         sess = self._calls.calls[cid]
         name = self._client.users.get(sess.user_id, {}).get("first_name", f"User {sess.user_id}")
         held = " [ON HOLD]" if sess.is_held else ""
-        self._status.SetLabel(f"Audio Call with {name} — {sess.state}{held}")
+        status_text = self._format_status(sess)
+        self._status.SetLabel(f"Audio Call with {name} — {status_text}{held}")
         if sess.emojis:
             self._e2ee_label.SetLabel(
                 f"🔒 100% End-to-End Encrypted — Emojis: {' '.join(sess.emojis)}"
             )
         self._accept_btn.Enable(not sess.is_outgoing and sess.state == "callStatePending")
         self._mute_btn.SetLabel("&Unmute" if sess.is_muted else "M&ute")
+
+    @staticmethod
+    def _format_status(sess: Any) -> str:
+        if sess.webrtc_state == "CONNECTED" and sess.state == "callStateReady":
+            return "Connected"
+        if sess.webrtc_state in ("FAILED", "TIMEOUT"):
+            return "Connection failed"
+        match sess.state:
+            case "callStatePending":
+                return "Ringing..." if sess.is_outgoing else "Incoming call..."
+            case "callStateExchangingKeys":
+                return "Exchanging encryption keys..."
+            case "callStateReady":
+                return "Connecting audio..."
+            case "callStateHangingUp":
+                return "Hanging up..."
+            case "callStateDiscarded":
+                return "Call ended"
+            case "callStateError":
+                return "Call error"
+            case _:
+                return str(sess.state)
 
     def _on_accept(self, _e: wx.CommandEvent) -> None:
         cid = self._current_call_id()

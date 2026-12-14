@@ -19,11 +19,13 @@ import asyncio
 import base64
 import json
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
 import ntgcalls
+import sounddevice as sd
 
 from nvgram.core.event_bus import EventBus
 from nvgram.core.events import (
@@ -40,6 +42,8 @@ logger = logging.getLogger(__name__)
 # ntgcalls opens every audio stream at Telegram's native call rate (Opus, mono).
 _AUDIO_SAMPLE_RATE = 48000
 _AUDIO_CHANNELS = 1
+_AUDIO_FRAME_SAMPLES = 960  # 20ms at 48kHz
+_MAX_PLAYBACK_BUF_BYTES = _AUDIO_SAMPLE_RATE * 2 // 2  # 500ms cap to avoid drift
 
 # Call states in which TDLib has torn the call down on its side.
 _TERMINAL_STATES = ("callStateDiscarded", "callStateError")
@@ -60,6 +64,8 @@ class CallSession:
     started_at: float = field(default_factory=time.monotonic)
     connected_at: float | None = None
     media_started: bool = False
+    media_starting: bool = False
+    webrtc_state: str = ""
 
     @property
     def duration_seconds(self) -> int:
@@ -79,6 +85,20 @@ class GroupCallSession:
     participants: dict[int, dict[str, Any]] = field(default_factory=dict)
 
 
+@dataclass(slots=True)
+class _AudioIO:
+    """Live sounddevice capture/playback streams bridged to ntgcalls EXTERNAL."""
+
+    mic_queue: asyncio.Queue[bytes]
+    play_buf: bytearray = field(default_factory=bytearray)
+    play_lock: threading.Lock = field(default_factory=threading.Lock)
+    mic_stream: Any = None
+    spk_stream: Any = None
+    mic_task: asyncio.Task[None] | None = None
+    logged_tx: bool = False
+    logged_rx: bool = False
+
+
 class CallService:
     """Manages 1-on-1 P2P audio calls, group voice chats, and multi-call hold/switch."""
 
@@ -92,6 +112,7 @@ class CallService:
         self._selected_mic: str = ""
         self._selected_speaker: str = ""
         self._own_user_id: int | None = None
+        self._audio_io: dict[int, _AudioIO] = {}
         # Signaling that arrived from Telegram before ntgcalls had a call object
         # for that user; flushed into ntgcalls as soon as the P2P session exists.
         self._pending_inbound: dict[int, list[bytes]] = {}
@@ -105,6 +126,8 @@ class CallService:
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
+        for key in list(self._audio_io):
+            self._stop_audio_io(key)
         self._webrtc = None
         self.calls.clear()
         self.group_calls.clear()
@@ -142,29 +165,118 @@ class CallService:
         self._selected_speaker = speaker_metadata
         self._submit(self.set_audio_devices_async(mic_metadata, speaker_metadata))
 
-    async def _apply_audio_devices(self, webrtc: ntgcalls.NTgCalls, key: int) -> None:
-        """Attach microphone and speaker streams to an existing call.
+    @staticmethod
+    def _resolve_sd_device(metadata: str, known: list[tuple[str, str]], *, is_input: bool) -> int | None:
+        """Map an ntgcalls device metadata string to a sounddevice index, or None for system default."""
+        if not metadata:
+            return None
+        display = next((name for name, meta in known if meta == metadata), "")
+        if not display:
+            return None
+        try:
+            for idx, dev in enumerate(sd.query_devices()):
+                ch_key = "max_input_channels" if is_input else "max_output_channels"
+                if int(dev.get(ch_key, 0)) > 0 and display.lower() in str(dev.get("name", "")).lower():
+                    return idx
+        except Exception:
+            logger.debug("sounddevice device lookup failed", exc_info=True)
+        return None
 
-        Each stream is attached independently: a stale device id or a sound
-        server that went away must never abort the call setup, which is what
-        left calls connecting with no audio at all.
-        """
+    def _stop_audio_io(self, key: int) -> None:
+        io = self._audio_io.pop(key, None)
+        if io is None:
+            return
+        if io.mic_task is not None and not io.mic_task.done():
+            io.mic_task.cancel()
+        for stream in (io.mic_stream, io.spk_stream):
+            if stream is not None:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
+
+    async def _mic_pump(self, webrtc: ntgcalls.NTgCalls, key: int, io: _AudioIO) -> None:
+        """Forward 20ms microphone PCM frames from sounddevice to ntgcalls."""
+        try:
+            while key in self._audio_io and self._audio_io[key] is io:
+                pcm = await io.mic_queue.get()
+                try:
+                    await webrtc.send_external_frame(
+                        key,
+                        ntgcalls.StreamDevice.MICROPHONE,
+                        pcm,
+                        ntgcalls.FrameData(),
+                    )
+                    if not io.logged_tx:
+                        io.logged_tx = True
+                        logger.info("Audio TX active for call key=%s (%d bytes/frame)", key, len(pcm))
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.debug("send_external_frame failed for key=%s", key, exc_info=True)
+                    await asyncio.sleep(0.05)
+        except asyncio.CancelledError:
+            return
+
+    def _on_webrtc_frames(self, key: int, mode: Any, device: Any, frames: list[Any]) -> None:
+        """ntgcalls -> sounddevice speaker buffer. Runs on an ntgcalls thread."""
+        if mode != ntgcalls.StreamMode.PLAYBACK:
+            return
+        io = self._audio_io.get(key)
+        if io is None or not frames:
+            return
+        with io.play_lock:
+            for frame in frames:
+                data = getattr(frame, "data", b"")
+                if data:
+                    io.play_buf.extend(data)
+            if len(io.play_buf) > _MAX_PLAYBACK_BUF_BYTES:
+                del io.play_buf[: len(io.play_buf) - _MAX_PLAYBACK_BUF_BYTES]
+            if not io.logged_rx and io.play_buf:
+                io.logged_rx = True
+                logger.info("Audio RX active for call key=%s (%d bytes queued)", key, len(io.play_buf))
+
+    async def _apply_audio_devices(
+        self,
+        webrtc: ntgcalls.NTgCalls,
+        key: int,
+        *,
+        capture: bool = True,
+        playback: bool = True,
+    ) -> None:
+        """Attach microphone and speaker streams via MediaSource.EXTERNAL + sounddevice."""
+        if capture and playback:
+            self._stop_audio_io(key)
         mics, spks = self.list_audio_devices()
         mic_id = self._selected_mic or (mics[0][1] if mics else "")
         spk_id = self._selected_speaker or (spks[0][1] if spks else "")
+        logger.info(
+            "Audio devices for call key=%s (capture=%s, playback=%s): mic=%r (available=%d), spk=%r (available=%d)",
+            key,
+            capture,
+            playback,
+            mic_id,
+            len(mics),
+            spk_id,
+            len(spks),
+        )
 
-        if mic_id:
+        source_type = getattr(ntgcalls.MediaSource, "EXTERNAL", ntgcalls.MediaSource.DEVICE)
+        use_external = source_type != ntgcalls.MediaSource.DEVICE
+
+        if capture:
             try:
                 await webrtc.set_stream_sources(
                     key,
                     ntgcalls.StreamMode.CAPTURE,
                     ntgcalls.MediaDescription(
                         microphone=ntgcalls.AudioDescription(
-                            ntgcalls.MediaSource.DEVICE,
+                            source_type,
                             _AUDIO_SAMPLE_RATE,
                             _AUDIO_CHANNELS,
-                            mic_id,
-                            True,
+                            "" if use_external else mic_id,
+                            not use_external,
                         ),
                         speaker=None,
                         camera=None,
@@ -172,30 +284,108 @@ class CallService:
                     ),
                 )
             except Exception:
-                logger.warning("Could not open microphone %r", mic_id, exc_info=True)
-        else:
-            logger.warning("No microphone available: outgoing audio will be silent")
+                logger.warning("Could not configure capture stream for key=%s", key, exc_info=True)
 
-        if spk_id:
+        if playback:
             try:
+                # For MediaSource.EXTERNAL, ntgcalls routes remote audio to on_frames
+                # when the playback sink is attached to `microphone`, not `speaker`.
+                pb_desc = ntgcalls.AudioDescription(
+                    source_type,
+                    _AUDIO_SAMPLE_RATE,
+                    _AUDIO_CHANNELS,
+                    "" if use_external else spk_id,
+                    not use_external,
+                )
                 await webrtc.set_stream_sources(
                     key,
                     ntgcalls.StreamMode.PLAYBACK,
                     ntgcalls.MediaDescription(
-                        microphone=None,
-                        speaker=ntgcalls.AudioDescription(
-                            ntgcalls.MediaSource.DEVICE,
-                            _AUDIO_SAMPLE_RATE,
-                            _AUDIO_CHANNELS,
-                            spk_id,
-                            True,
-                        ),
+                        microphone=pb_desc if use_external else None,
+                        speaker=None if use_external else pb_desc,
                         camera=None,
                         screen=None,
                     ),
                 )
             except Exception:
-                logger.warning("Could not open speaker %r", spk_id, exc_info=True)
+                logger.warning("Could not configure playback stream for key=%s", key, exc_info=True)
+
+        if not use_external:
+            return
+
+        loop = asyncio.get_running_loop()
+        io = self._audio_io.get(key)
+        if io is None:
+            io = _AudioIO(mic_queue=asyncio.Queue(maxsize=32))
+            self._audio_io[key] = io
+
+        if playback and io.spk_stream is None:
+            spk_dev = self._resolve_sd_device(self._selected_speaker, spks, is_input=False)
+
+            def spk_cb(outdata: bytearray, frames: int, _t: Any, _status: Any) -> None:
+                needed = frames * 2
+                with io.play_lock:
+                    avail = len(io.play_buf)
+                    if avail >= needed:
+                        outdata[:] = io.play_buf[:needed]
+                        del io.play_buf[:needed]
+                    elif avail > 0:
+                        outdata[:avail] = io.play_buf
+                        outdata[avail:] = b"\x00" * (needed - avail)
+                        io.play_buf.clear()
+                    else:
+                        outdata[:] = b"\x00" * needed
+
+            try:
+                io.spk_stream = sd.RawOutputStream(
+                    samplerate=_AUDIO_SAMPLE_RATE,
+                    channels=_AUDIO_CHANNELS,
+                    dtype="int16",
+                    blocksize=_AUDIO_FRAME_SAMPLES,
+                    device=spk_dev,
+                    callback=spk_cb,
+                )
+                io.spk_stream.start()
+            except Exception:
+                logger.warning("Could not open sounddevice speaker stream", exc_info=True)
+                io.spk_stream = None
+
+        if capture and io.mic_stream is None:
+            mic_dev = self._resolve_sd_device(self._selected_mic, mics, is_input=True)
+
+            def mic_cb(indata: Any, _frames: int, _t: Any, _status: Any) -> None:
+                chunk = bytes(indata)
+
+                def _enqueue() -> None:
+                    if io.mic_queue.full():
+                        try:
+                            io.mic_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            pass
+                    try:
+                        io.mic_queue.put_nowait(chunk)
+                    except asyncio.QueueFull:
+                        pass
+
+                try:
+                    loop.call_soon_threadsafe(_enqueue)
+                except RuntimeError:
+                    pass
+
+            try:
+                io.mic_stream = sd.RawInputStream(
+                    samplerate=_AUDIO_SAMPLE_RATE,
+                    channels=_AUDIO_CHANNELS,
+                    dtype="int16",
+                    blocksize=_AUDIO_FRAME_SAMPLES,
+                    device=mic_dev,
+                    callback=mic_cb,
+                )
+                io.mic_stream.start()
+                io.mic_task = loop.create_task(self._mic_pump(webrtc, key, io))
+            except Exception:
+                logger.warning("Could not open sounddevice microphone stream", exc_info=True)
+                io.mic_stream = None
 
     # --- Infrastructure ---
 
@@ -220,6 +410,8 @@ class CallService:
             self._webrtc = ntgcalls.NTgCalls()
             self._webrtc.on_signaling_data(self._on_webrtc_signaling)
             self._webrtc.on_connection_change(self._on_connection_change)
+            if hasattr(self._webrtc, "on_frames"):
+                self._webrtc.on_frames(self._on_webrtc_frames)
         return self._webrtc
 
     def _on_webrtc_signaling(self, user_id: int, data: bytes) -> None:
@@ -234,6 +426,7 @@ class CallService:
         # ntgcalls only emits signaling once its call object exists, which is
         # also the point where TDLib accepts signaling for this call.
         try:
+            logger.debug("Sending %d bytes of WebRTC signaling for call_id=%s", len(data), call_id)
             self._gateway.send(
                 {
                     "@type": "sendCallSignalingData",
@@ -247,9 +440,26 @@ class CallService:
     def _on_connection_change(self, key: int, info: Any) -> None:
         """ntgcalls -> bus. Runs on an ntgcalls thread."""
         state = getattr(info, "state", None)
+        kind = getattr(info, "kind", None)
         name = getattr(state, "name", str(state))
-        logger.debug("WebRTC connection for %s: %s", key, name)
-        if name in ("FAILED", "TIMEOUT"):
+        kind_name = getattr(kind, "name", str(kind))
+        logger.info("WebRTC connection state for key=%s: %s (kind=%s)", key, name, kind_name)
+        for sess in self.calls.values():
+            if sess.user_id == key:
+                sess.webrtc_state = name
+                self._bus.publish_soon(
+                    CallStateChanged(
+                        call_id=sess.call_id,
+                        user_id=sess.user_id,
+                        state=sess.state,
+                        is_video=sess.is_video,
+                        is_outgoing=sess.is_outgoing,
+                        emojis=sess.emojis,
+                    )
+                )
+        if name == "CONNECTED":
+            self._bus.publish_soon(SpeechAnnounceRequested("Call connected.", False))
+        elif name in ("FAILED", "TIMEOUT"):
             self._bus.publish_soon(
                 SpeechAnnounceRequested("Call connection failed.", True)
             )
@@ -300,12 +510,13 @@ class CallService:
             }
         )
         call_id = int(res["id"])
-        self.calls[call_id] = CallSession(
-            call_id=call_id,
-            user_id=user_id,
-            is_video=False,
-            is_outgoing=True,
-        )
+        if call_id not in self.calls:
+            self.calls[call_id] = CallSession(
+                call_id=call_id,
+                user_id=user_id,
+                is_video=False,
+                is_outgoing=True,
+            )
         self.active_call_id = call_id
         return call_id
 
@@ -390,6 +601,8 @@ class CallService:
         """End a 1-on-1 call and tear down its WebRTC session."""
         sess = self.calls.pop(call_id, None)
         self._pending_inbound.pop(call_id, None)
+        if sess is not None:
+            self._stop_audio_io(sess.user_id)
         if sess is not None and self._webrtc is not None:
             try:
                 await self._webrtc.stop(sess.user_id)
@@ -548,6 +761,8 @@ class CallService:
 
     async def _teardown_group_call(self, group_call_id: int) -> None:
         sess = self.group_calls.pop(group_call_id, None)
+        if sess is not None and sess.chat_id:
+            self._stop_audio_io(sess.chat_id)
         if sess is not None and self._webrtc is not None and sess.chat_id:
             try:
                 await self._webrtc.stop(sess.chat_id)
@@ -591,6 +806,8 @@ class CallService:
     async def _teardown_call(self, call_id: int, session: CallSession | None = None) -> None:
         session = session or self.calls.pop(call_id, None)
         self._pending_inbound.pop(call_id, None)
+        if session is not None:
+            self._stop_audio_io(session.user_id)
         if session is not None and self._webrtc is not None:
             try:
                 await self._webrtc.stop(session.user_id)
@@ -616,6 +833,23 @@ class CallService:
         user_id = int(call.get("user_id", 0))
         state_obj = call.get("state", {})
         state = str(state_obj.get("@type", ""))
+        detail = ""
+        if state == "callStateDiscarded":
+            reason = (state_obj.get("reason") or {}).get("@type", "")
+            if reason:
+                detail = f" reason={reason}"
+        elif state == "callStateError":
+            err = state_obj.get("error") or {}
+            if err:
+                detail = f" error={err.get('code')}:{err.get('message')}"
+        logger.info(
+            "TDLib updateCall: call_id=%s user_id=%s state=%s is_outgoing=%s%s",
+            call_id,
+            user_id,
+            state,
+            call.get("is_outgoing", False),
+            detail,
+        )
 
         session = self.calls.get(call_id)
         if session is None:
@@ -646,9 +880,11 @@ class CallService:
         if self._webrtc is None or not session.media_started:
             # The peer negotiated faster than we did; keep it until ntgcalls has
             # a call object, otherwise the SDP offer is lost and the call hangs.
+            logger.debug("Buffering %d signaling bytes for call_id=%s (media not started yet)", len(raw), call_id)
             self._pending_inbound.setdefault(call_id, []).append(raw)
             return
         try:
+            logger.debug("Forwarding %d inbound signaling bytes to ntgcalls for user_id=%s", len(raw), session.user_id)
             await self._webrtc.send_signaling_data(session.user_id, raw)
         except Exception:
             logger.warning("Failed to hand signaling to ntgcalls", exc_info=True)
@@ -712,12 +948,15 @@ class CallService:
         user_id = int(call["user_id"])
         is_outgoing = bool(call.get("is_outgoing", False))
         session = self.calls.get(call_id)
-        if session is not None and session.media_started:
+        if session is not None and (session.media_started or session.media_starting):
             return
+        if session is not None:
+            session.media_starting = True
         try:
             webrtc = self._ensure_webrtc()
+            logger.info("Starting P2P WebRTC media: call_id=%s user_id=%s is_outgoing=%s", call_id, user_id, is_outgoing)
             await webrtc.create_p2p_call(user_id)
-            await self._apply_audio_devices(webrtc, user_id)
+            await self._apply_audio_devices(webrtc, user_id, capture=True, playback=False)
             encryption_key = base64.b64decode(state_obj.get("encryption_key", "") or "")
             if encryption_key:
                 await webrtc.skip_exchange(user_id, encryption_key, is_outgoing)
@@ -727,20 +966,34 @@ class CallService:
             versions = [
                 str(v) for v in (protocol.get("library_versions") or ["11.0.0"])
             ]
+            servers = self._rtc_servers(state_obj)
+            allow_p2p = bool(state_obj.get("allow_p2p", True))
+            logger.info(
+                "Connecting ntgcalls P2P: user_id=%s servers=%d allow_p2p=%s versions=%s",
+                user_id,
+                len(servers),
+                allow_p2p,
+                versions,
+            )
             await webrtc.connect_p2p(
                 user_id,
-                self._rtc_servers(state_obj),
+                servers,
                 versions,
-                bool(state_obj.get("allow_p2p", True)),
+                allow_p2p,
                 state_obj.get("custom_parameters") or None,
             )
+            logger.info("ntgcalls connect_p2p succeeded for call_id=%s user_id=%s", call_id, user_id)
+            await self._apply_audio_devices(webrtc, user_id, capture=False, playback=True)
             if session is not None:
+                session.media_starting = False
                 session.media_started = True
                 session.connected_at = time.monotonic()
                 if session.is_muted:
                     await self._set_stream_mute(webrtc, user_id, True)
             await self._flush_pending_signaling(call_id)
         except Exception:
+            if session is not None:
+                session.media_starting = False
             logger.exception("Failed to start P2P WebRTC audio media for user %s", user_id)
             await self._announce("Call failed: could not start audio.", True)
             try:

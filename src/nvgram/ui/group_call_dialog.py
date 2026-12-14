@@ -13,12 +13,12 @@ from nvgram.media.call_service import CallService
 from nvgram.services.client_service import ClientService
 
 
-class GroupCallDialog(wx.Dialog):
-    """Accessible Group Voice Chat window with participants, Mute, Raise Hand, Leave/End."""
+class GroupCallDialog(wx.Frame):
+    """Dedicated OS window for Group Voice Chats with participants, Mute, Raise Hand, Leave/End."""
 
     def __init__(
         self,
-        parent: wx.Window,
+        parent: wx.Window | None,
         chat_id: int,
         group_call_id: int,
         bus: EventBus,
@@ -28,7 +28,7 @@ class GroupCallDialog(wx.Dialog):
         on_closed: Callable[[int], Any] | None = None,
     ) -> None:
         title = client.chats.get(chat_id, {}).get("title", f"Chat {chat_id}")
-        super().__init__(parent, title=f"Voice Chat — {title}", size=(480, 380))
+        super().__init__(None, title=f"Voice Chat — {title}", size=(500, 390))
         self._chat_id = chat_id
         self._gc_id = group_call_id
         self._bus = bus
@@ -37,23 +37,25 @@ class GroupCallDialog(wx.Dialog):
         self._run_async = run_async
         self._on_closed = on_closed
 
+        panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
-        self._status = wx.StaticText(self, label="Connected to Group Voice Chat")
+        self._status = wx.StaticText(panel, label="Connected to Group Voice Chat")
         root.Add(self._status, 0, wx.ALL | wx.EXPAND, 10)
 
-        self._list = wx.ListBox(self)
+        self._list = wx.ListBox(panel)
         self._list.SetName("Voice Chat Participants")
         root.Add(self._list, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 10)
 
         row = wx.BoxSizer(wx.HORIZONTAL)
-        self._mute_btn = wx.Button(self, label="&Unmute")
-        self._hand_btn = wx.Button(self, label="Raise &Hand")
-        self._leave_btn = wx.Button(self, label="&Leave")
-        self._end_btn = wx.Button(self, label="&End Chat")
+        self._mute_btn = wx.Button(panel, label="&Unmute")
+        self._hand_btn = wx.Button(panel, label="Raise &Hand")
+        self._leave_btn = wx.Button(panel, label="&Leave")
+        self._end_btn = wx.Button(panel, label="&End Chat")
         for b in (self._mute_btn, self._hand_btn, self._leave_btn, self._end_btn):
             row.Add(b, 1, wx.RIGHT, 6)
         root.Add(row, 0, wx.ALL | wx.EXPAND, 10)
-        self.SetSizer(root)
+        panel.SetSizer(root)
+        self.Centre()
 
         self._mute_btn.Bind(wx.EVT_BUTTON, self._on_toggle_mute)
         self._hand_btn.Bind(wx.EVT_BUTTON, self._on_raise_hand)
@@ -67,8 +69,10 @@ class GroupCallDialog(wx.Dialog):
 
     def _on_close(self, event: wx.CloseEvent) -> None:
         self._unsub()
-        if self._on_closed is not None:
-            self._on_closed(self._gc_id)
+        cb = self._on_closed
+        self._on_closed = None
+        if cb is not None:
+            cb(self._gc_id)
         event.Skip()
 
     def _on_participants_updated(self, event: GroupCallParticipantsUpdated) -> None:
