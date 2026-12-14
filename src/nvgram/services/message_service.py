@@ -63,6 +63,7 @@ class MessageService:
         text: str,
         *,
         reply_to_message_id: int = 0,
+        reply_quote_text: str = "",
         message_thread_id: int = 0,
         schedule_date: int = 0,
         disable_notification: bool = False,
@@ -81,10 +82,17 @@ class MessageService:
             },
         }
         if reply_to_message_id:
-            payload["reply_to"] = {
+            reply_to: dict[str, Any] = {
                 "@type": "inputMessageReplyToMessage",
                 "message_id": reply_to_message_id,
             }
+            if reply_quote_text:
+                reply_to["quote"] = {
+                    "@type": "inputTextQuote",
+                    "text": {"@type": "formattedText", "text": reply_quote_text},
+                    "position": 0,
+                }
+            payload["reply_to"] = reply_to
         if opts := self._build_send_options(schedule_date, disable_notification):
             payload["options"] = opts
         return await self._gateway.request(payload)
@@ -159,6 +167,53 @@ class MessageService:
 
     async def send_document(self, chat_id: int, file_path: str, caption: str = "", **kw: Any) -> dict[str, Any]:
         return await self._send_media_file(chat_id, file_path, "document", caption=caption, **kw)
+
+    async def send_media_album(
+        self,
+        chat_id: int,
+        file_paths: list[str],
+        media_kind: str = "photo",
+        *,
+        caption: str = "",
+        reply_to_message_id: int = 0,
+        message_thread_id: int = 0,
+    ) -> dict[str, Any]:
+        """Send up to 10 media files grouped as a single Telegram album."""
+        contents: list[dict[str, Any]] = []
+        for idx, fp in enumerate(file_paths[:10]):
+            path_obj = Path(fp).resolve()
+            if not path_obj.is_file():
+                raise FileNotFoundError(f"File not found: {path_obj}")
+            input_file = {"@type": "inputFileLocal", "path": str(path_obj)}
+            cap_obj = {"@type": "formattedText", "text": caption if idx == 0 else ""}
+            if media_kind == "photo":
+                contents.append(
+                    {"@type": "inputMessagePhoto", "photo": input_file, "caption": cap_obj}
+                )
+            elif media_kind == "video":
+                contents.append(
+                    {"@type": "inputMessageVideo", "video": input_file, "caption": cap_obj}
+                )
+            elif media_kind == "audio":
+                contents.append(
+                    {"@type": "inputMessageAudio", "audio": input_file, "caption": cap_obj}
+                )
+            else:
+                contents.append(
+                    {"@type": "inputMessageDocument", "document": input_file, "caption": cap_obj}
+                )
+        payload: dict[str, Any] = {
+            "@type": "sendMessageAlbum",
+            "chat_id": chat_id,
+            "topic_id": self._topic(message_thread_id),
+            "input_message_contents": contents,
+        }
+        if reply_to_message_id:
+            payload["reply_to"] = {
+                "@type": "inputMessageReplyToMessage",
+                "message_id": reply_to_message_id,
+            }
+        return await self._gateway.request(payload)
 
     async def send_voice_note(
         self,
@@ -596,3 +651,47 @@ class MessageService:
                 "parse_mode": {"@type": "textParseModeMarkdown", "version": 2},
             }
         )
+
+    async def read_all_chat_mentions(self, chat_id: int) -> None:
+        await self._gateway.request({"@type": "readAllChatMentions", "chat_id": chat_id})
+
+    async def read_all_chat_reactions(self, chat_id: int) -> None:
+        await self._gateway.request({"@type": "readAllChatReactions", "chat_id": chat_id})
+
+    async def get_saved_animations(self) -> list[dict[str, Any]]:
+        res = await self._gateway.request({"@type": "getSavedAnimations"})
+        return list(res.get("animations", []))
+
+    async def send_animation(
+        self,
+        chat_id: int,
+        *,
+        file_id: int = 0,
+        file_path: str = "",
+        caption: str = "",
+        reply_to_message_id: int = 0,
+        message_thread_id: int = 0,
+    ) -> dict[str, Any]:
+        if file_id > 0:
+            anim_file: dict[str, Any] = {"@type": "inputFileId", "id": file_id}
+        else:
+            path_obj = Path(file_path).resolve()
+            if not path_obj.is_file():
+                raise FileNotFoundError(f"File not found: {path_obj}")
+            anim_file = {"@type": "inputFileLocal", "path": str(path_obj)}
+        payload: dict[str, Any] = {
+            "@type": "sendMessage",
+            "chat_id": chat_id,
+            "topic_id": self._topic(message_thread_id),
+            "input_message_content": {
+                "@type": "inputMessageAnimation",
+                "animation": anim_file,
+                "caption": {"@type": "formattedText", "text": caption},
+            },
+        }
+        if reply_to_message_id:
+            payload["reply_to"] = {
+                "@type": "inputMessageReplyToMessage",
+                "message_id": reply_to_message_id,
+            }
+        return await self._gateway.request(payload)

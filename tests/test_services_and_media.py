@@ -367,10 +367,10 @@ async def test_core_telegram_services_and_audio_controls(tmp_path: Path) -> None
             },
         }
         items = extract_message_interactive_items(sample_msg)
-        assert [it["kind"] for it in items] == ["populate", "url", "populate", "callback", "url"]
+        assert [it["kind"] for it in items] == ["populate", "url", "open_mention", "callback", "url"]
         assert items[0]["value"] == "/start "
         assert items[1]["value"] == "https://example.com"
-        assert items[2]["value"] == "@mybot "
+        assert items[2]["value"] == "mybot"
         assert items[3]["label"] == "Button: Confirm"
         assert items[4]["value"] == "https://t.me"
 
@@ -383,7 +383,7 @@ async def test_core_telegram_services_and_audio_controls(tmp_path: Path) -> None
             },
         }
         plain_items = extract_message_interactive_items(plain_msg)
-        assert [it["value"] for it in plain_items] == ["https://example.org", "/help ", "@admin "]
+        assert [it["value"] for it in plain_items] == ["https://example.org", "/help ", "admin"]
 
         sent_types = [req["@type"] for req in transport.sent]
         for expected in (

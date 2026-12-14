@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import shutil
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -41,6 +42,7 @@ from nvgram.services.message_service import MessageService
 from nvgram.services.secret_chat_service import SecretChatService
 from nvgram.ui.bot_keyboard_dialog import BotKeyboardDialog
 from nvgram.ui.forward_dialog import ForwardDialog, ForwardTarget
+from nvgram.ui.gif_dialog import GifDialog
 from nvgram.ui.group_call_dialog import GroupCallDialog
 from nvgram.ui.group_manage_dialog import GroupManageDialog, PinnedMessagesDialog
 from nvgram.ui.message_formatting import (
@@ -126,13 +128,12 @@ def extract_message_interactive_items(
                 items.append({"kind": "populate", "label": f"Command: {sub}", "value": val})
                 seen_values.add(val)
             elif tname == "textEntityTypeMention":
-                val = f"{sub} "
-                items.append({"kind": "populate", "label": f"Mention: {sub}", "value": val})
-                seen_values.add(val)
+                val = sub.lstrip("@")
+                items.append({"kind": "open_mention", "label": f"Open {sub}", "value": val})
+                seen_values.add(f"mention:{val}")
             elif tname == "textEntityTypeHashtag":
-                val = f"{sub} "
-                items.append({"kind": "populate", "label": f"Tag: {sub}", "value": val})
-                seen_values.add(val)
+                items.append({"kind": "search_tag", "label": f"Search {sub}", "value": sub})
+                seen_values.add(f"tag:{sub}")
 
         # Fallback regex scan in case TDLib omitted entities for plain URLs, /commands, or @mentions
         for m in re.finditer(
@@ -152,10 +153,11 @@ def extract_message_interactive_items(
                 seen_values.add(val)
         for m in re.finditer(r"(?:^|\s)(@[a-zA-Z0-9_]{3,32})", text):
             mention = m.group(1)
-            val = f"{mention} "
-            if val not in seen_values:
-                items.append({"kind": "populate", "label": f"Mention: {mention}", "value": val})
-                seen_values.add(val)
+            val = mention.lstrip("@")
+            key = f"mention:{val}"
+            if key not in seen_values:
+                items.append({"kind": "open_mention", "label": f"Open {mention}", "value": val})
+                seen_values.add(key)
 
     rm = msg.get("reply_markup", {})
     if rm.get("@type") == "replyMarkupInlineKeyboard":
@@ -385,6 +387,7 @@ class ConversationPanel(wx.Panel):
         self._on_open_chat = on_open_chat
         self._chat_id: int | None = None
         self._reply_to_id: int = 0
+        self._reply_quote: str = ""
         self._loading_older = False
         self._active_action: str = ""
         self._last_typing_sent: float = 0.0
@@ -417,6 +420,10 @@ class ConversationPanel(wx.Panel):
         self._topics_btn = wx.Button(self, label="&Topics")
         self._topics_btn.Hide()
         self._pinned_btn = wx.Button(self, label="Pi&nned")
+        self._mentions_btn = wx.Button(self, label="@ &Mentions")
+        self._mentions_btn.Hide()
+        self._reactions_btn = wx.Button(self, label="♥ &Reactions")
+        self._reactions_btn.Hide()
         self._manage_btn = wx.Button(self, label="Mana&ge")
         self._manage_btn.Hide()
         self._search_btn = wx.Button(self, label="Sea&rch")
@@ -429,6 +436,8 @@ class ConversationPanel(wx.Panel):
         header.Add(self._join_btn, 0, wx.RIGHT, 6)
         header.Add(self._topics_btn, 0, wx.RIGHT, 6)
         header.Add(self._pinned_btn, 0, wx.RIGHT, 6)
+        header.Add(self._mentions_btn, 0, wx.RIGHT, 6)
+        header.Add(self._reactions_btn, 0, wx.RIGHT, 6)
         header.Add(self._manage_btn, 0, wx.RIGHT, 6)
         header.Add(self._search_btn, 0, wx.RIGHT, 6)
         header.Add(self._voice_call_btn, 0)
@@ -506,6 +515,8 @@ class ConversationPanel(wx.Panel):
         self._join_panel_btn.Bind(wx.EVT_BUTTON, self._on_join_chat)
         self._topics_btn.Bind(wx.EVT_BUTTON, self._on_open_topics)
         self._pinned_btn.Bind(wx.EVT_BUTTON, self._on_open_pinned)
+        self._mentions_btn.Bind(wx.EVT_BUTTON, self._on_jump_unread_mention)
+        self._reactions_btn.Bind(wx.EVT_BUTTON, self._on_jump_unread_reaction)
         self._manage_btn.Bind(wx.EVT_BUTTON, self._on_manage_group)
         self._search_btn.Bind(wx.EVT_BUTTON, self._on_search_chat)
         self._voice_call_btn.Bind(wx.EVT_BUTTON, lambda _e: self._start_call())
@@ -618,6 +629,12 @@ class ConversationPanel(wx.Panel):
                     self._bus.publish_soon(OpenUrlRequested(val))
                 else:
                     wx.LaunchDefaultBrowser(val)
+        elif kind == "open_mention":
+            if val:
+                self._bus.publish_soon(OpenUrlRequested(f"https://t.me/{val}"))
+        elif kind == "search_tag":
+            if val and self._chat_id is not None:
+                self._run_async(self._perform_search(self._chat_id, val))
         elif kind == "populate":
             self._updating_draft_from_remote = True
             try:
@@ -669,11 +686,14 @@ class ConversationPanel(wx.Panel):
             and message_id > 0
             and len(self._msg_list._model.messages) > 0
         ):
-            self._jump_to_message_id(message_id)
-            return
+            for idx, m in enumerate(self._msg_list._model.messages):
+                if int(m.get("id", -1)) == message_id:
+                    self._focus_message_row(idx)
+                    return
         self._chat_id = chat_id
         self._message_thread_id = message_thread_id
         self._reply_to_id = 0
+        self._reply_quote = ""
         self._selected_ids.clear()
         self._reply_cache.clear()
         self._pending_reply_fetches.clear()
@@ -767,6 +787,18 @@ class ConversationPanel(wx.Panel):
             batch = await self._msg_svc.get_chat_history(
                 chat_id, from_message_id=target_message_id, offset=-25, limit=50
             )
+            if not any(int(m.get("id", -1)) == target_message_id for m in batch):
+                try:
+                    target_msg = await self._msg_svc.get_message(chat_id, target_message_id)
+                    batch = await self._msg_svc.get_chat_history(
+                        chat_id, from_message_id=target_message_id, offset=-25, limit=50
+                    )
+                    if target_msg and not any(
+                        int(m.get("id", -1)) == target_message_id for m in batch
+                    ):
+                        batch.append(target_msg)
+                except Exception:
+                    pass
             collected.extend(batch)
         if not collected and unread_count > 0 and last_read_id > 0:
             # Fetch messages around the unread boundary so we drop right at the first unread message
@@ -942,8 +974,25 @@ class ConversationPanel(wx.Panel):
             self._send_btn,
         ):
             ctrl.Show(show_composer)
+        restriction = self._composer_restriction_reason() if show_composer else ""
+        can_type = not bool(restriction)
+        for ctrl in (
+            self._input_ctrl,
+            self._attach_btn,
+            self._more_btn,
+            self._voice_msg_btn,
+            self._send_btn,
+        ):
+            ctrl.Enable(can_type)
+        self._input_ctrl.SetHint(restriction if restriction else "Type a message...")
         self._topics_btn.Show(is_forum and not hide_group_body)
         self._pinned_btn.Show(not hide_group_body)
+        unread_mentions = int(chat.get("unread_mention_count", 0) or 0)
+        unread_reactions = int(chat.get("unread_reaction_count", 0) or 0)
+        self._mentions_btn.SetLabel(f"@ &Mentions ({unread_mentions})")
+        self._mentions_btn.Show(unread_mentions > 0 and not hide_group_body)
+        self._reactions_btn.SetLabel(f"♥ &Reactions ({unread_reactions})")
+        self._reactions_btn.Show(unread_reactions > 0 and not hide_group_body)
         self._search_btn.Show(not hide_group_body)
         self._manage_btn.Show(is_group and not hide_group_body)
         self._voice_call_btn.Show(
@@ -963,6 +1012,32 @@ class ConversationPanel(wx.Panel):
             is_channel = bool(sg.get("is_channel", False))
             return status_type == "chatMemberStatusLeft", is_channel, title
         return False, False, title
+
+    def _composer_restriction_reason(self) -> str:
+        if self._chat_id is None:
+            return ""
+        chat = self._client.chats.get(self._chat_id, {})
+        perms = chat.get("permissions", {})
+        ctype = chat.get("type", {})
+        if ctype.get("@type") == "chatTypeSupergroup":
+            sg = self._client.supergroups.get(int(ctype.get("supergroup_id", 0)), {})
+            status = sg.get("status", {})
+            stype = status.get("@type", "")
+            if sg.get("is_channel") and stype not in (
+                "chatMemberStatusCreator",
+                "chatMemberStatusAdministrator",
+            ):
+                return "This channel is read-only."
+            if stype == "chatMemberStatusRestricted" and not status.get("permissions", {}).get(
+                "can_send_basic_messages", True
+            ):
+                return "You are restricted from sending messages here."
+            if stype == "chatMemberStatusMember" and not perms.get("can_send_basic_messages", True):
+                return "Sending messages is disabled in this group."
+        slow_wait = float(chat.get("slow_mode_delay_expires_in", 0) or 0)
+        if slow_wait > 0:
+            return f"Slow mode: wait {int(round(slow_wait))}s before sending."
+        return ""
 
     def _on_show_e2ee_key(self, _event: wx.CommandEvent) -> None:
         if self._chat_id is None:
@@ -1206,7 +1281,88 @@ class ConversationPanel(wx.Panel):
         if event.ControlDown() and code == ord("O"):
             self._on_attach_file(event)
             return
+        if event.ControlDown() and code == ord("V"):
+            if self._handle_clipboard_paste():
+                return
+        if event.ControlDown() and not event.ShiftDown() and code == ord("B"):
+            self._wrap_input_selection("**", "**")
+            return
+        if event.ControlDown() and not event.ShiftDown() and code == ord("I"):
+            self._wrap_input_selection("__", "__")
+            return
+        if event.ControlDown() and event.ShiftDown() and code == ord("M"):
+            self._wrap_input_selection("`", "`")
+            return
+        if event.ControlDown() and event.ShiftDown() and code == ord("S"):
+            self._wrap_input_selection("||", "||")
+            return
+        if event.ControlDown() and not event.ShiftDown() and code == ord("K"):
+            self._insert_markdown_link()
+            return
         event.Skip()
+
+    def _wrap_input_selection(self, prefix: str, suffix: str) -> None:
+        start, end = self._input_ctrl.GetSelection()
+        val = self._input_ctrl.GetValue()
+        selected = val[start:end]
+        new_val = val[:start] + prefix + selected + suffix + val[end:]
+        self._input_ctrl.SetValue(new_val)
+        if selected:
+            self._input_ctrl.SetInsertionPoint(end + len(prefix) + len(suffix))
+        else:
+            self._input_ctrl.SetInsertionPoint(start + len(prefix))
+
+    def _insert_markdown_link(self) -> None:
+        start, end = self._input_ctrl.GetSelection()
+        val = self._input_ctrl.GetValue()
+        selected = val[start:end] or "link"
+        url = wx.GetTextFromUser("Enter URL:", "Insert Link", "https://", self)
+        if not url.strip():
+            return
+        snippet = f"[{selected}]({url.strip()})"
+        self._input_ctrl.SetValue(val[:start] + snippet + val[end:])
+        self._input_ctrl.SetInsertionPoint(start + len(snippet))
+
+    def _handle_clipboard_paste(self) -> bool:
+        if self._chat_id is None or not wx.TheClipboard.Open():
+            return False
+        try:
+            if wx.TheClipboard.IsSupported(wx.DataFormat(wx.DF_BITMAP)):
+                bmp_obj = wx.BitmapDataObject()
+                if wx.TheClipboard.GetData(bmp_obj):
+                    bmp = bmp_obj.GetBitmap()
+                    if bmp.IsOk():
+                        img = bmp.ConvertToImage()
+                        tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+                        tmp.close()
+                        img.SaveFile(tmp.name, wx.BITMAP_TYPE_PNG)
+                        wx.CallAfter(self._confirm_and_send_files, [tmp.name], "Send Pasted Image")
+                        return True
+            if wx.TheClipboard.IsSupported(wx.DataFormat(wx.DF_FILENAME)):
+                file_obj = wx.FileDataObject()
+                if wx.TheClipboard.GetData(file_obj):
+                    paths = [p for p in file_obj.GetFilenames() if Path(p).is_file()]
+                    if paths:
+                        wx.CallAfter(
+                            self._confirm_and_send_files,
+                            paths,
+                            f"Send {len(paths)} Pasted File(s)",
+                        )
+                        return True
+        finally:
+            wx.TheClipboard.Close()
+        return False
+
+    def _confirm_and_send_files(self, paths: list[str], title: str) -> None:
+        dlg = wx.TextEntryDialog(
+            self,
+            f"Optional caption for {len(paths)} file(s):",
+            title,
+            "",
+        )
+        if dlg.ShowModal() == wx.ID_OK:
+            self._send_files(paths, dlg.GetValue())
+        dlg.Destroy()
 
     def _trigger_inline_query(self, bot_username: str, query: str, seq: int) -> None:
         if self._chat_id is None:
@@ -1777,6 +1933,7 @@ class ConversationPanel(wx.Panel):
         )
 
         m_reply = menu.Append(wx.ID_ANY, "&Reply\tCtrl+R")
+        m_quote_reply = menu.Append(wx.ID_ANY, "Reply with &Quote...")
         m_edit = menu.Append(wx.ID_ANY, "&Edit\tCtrl+E") if msg.get("can_be_edited", True) else None
         m_copy = menu.Append(wx.ID_ANY, "&Copy Text\tCtrl+C")
         m_copy_link = menu.Append(wx.ID_ANY, "Copy &Link")
@@ -1821,6 +1978,7 @@ class ConversationPanel(wx.Panel):
             self.Bind(wx.EVT_MENU, lambda _e: self._jump_to_replied_message(), m_jump_reply)
         self.Bind(wx.EVT_MENU, lambda _e: self._toggle_select_message(), m_select)
         self.Bind(wx.EVT_MENU, lambda _e: self._reply_selected(), m_reply)
+        self.Bind(wx.EVT_MENU, lambda _e: self._quote_reply_selected(), m_quote_reply)
         if m_edit is not None:
             self.Bind(wx.EVT_MENU, lambda _e: self._edit_selected(), m_edit)
         self.Bind(wx.EVT_MENU, lambda _e: self._copy_selected(), m_copy)
@@ -1847,6 +2005,7 @@ class ConversationPanel(wx.Panel):
         if msg is None:
             return
         self._reply_to_id = int(msg["id"])
+        self._reply_quote = ""
         snippet = self._format_message(msg)[:80]
         self._reply_banner.SetLabel(f"Replying to: {snippet} (Esc to cancel)")
         self._reply_banner.Show()
@@ -1854,8 +2013,29 @@ class ConversationPanel(wx.Panel):
         self.Layout()
         self._input_ctrl.SetFocus()
 
+    def _quote_reply_selected(self) -> None:
+        msg = self._msg_list.get_selected_message()
+        if msg is None:
+            return
+        content = msg.get("content", {})
+        ft = content.get("text") or content.get("caption") or {}
+        default_text = str(ft.get("text", "")).strip() or self._format_message(msg)
+        dlg = wx.TextEntryDialog(
+            self, "Edit text to quote in your reply:", "Reply with Quote", default_text
+        )
+        if dlg.ShowModal() == wx.ID_OK and dlg.GetValue().strip():
+            self._reply_to_id = int(msg["id"])
+            self._reply_quote = dlg.GetValue().strip()
+            self._reply_banner.SetLabel(f"Quoting: {self._reply_quote[:80]} (Esc to cancel)")
+            self._reply_banner.Show()
+            self._msg_label.SetLabel("&Reply:")
+            self.Layout()
+            self._input_ctrl.SetFocus()
+        dlg.Destroy()
+
     def _cancel_reply(self) -> None:
         self._reply_to_id = 0
+        self._reply_quote = ""
         self._reply_banner.Hide()
         self._msg_label.SetLabel("&Message:")
         self.Layout()
@@ -1920,7 +2100,11 @@ class ConversationPanel(wx.Panel):
                 if int(m.get("id", -1)) == target_id:
                     self._focus_message_row(idx)
                     return
-            self._run_async(self._fetch_and_jump_to_message(self._chat_id, target_id))
+            self.open_chat(
+                self._chat_id,
+                message_thread_id=self._message_thread_id,
+                message_id=target_id,
+            )
             return
         wx.CallAfter(self._msg_list.SetFocus)
         self._run_async(self._fetch_and_announce_reply(reply_chat_id, target_id))
@@ -2116,13 +2300,28 @@ class ConversationPanel(wx.Panel):
         )
         if dlg.ShowModal() == wx.ID_OK:
             targets = dlg.get_selected_targets()
+            send_copy, remove_caption = dlg.get_options()
             if targets:
                 self._selected_ids.clear()
-                self._run_async(self._forward_to_targets(self._chat_id, ids, targets))
+                self._run_async(
+                    self._forward_to_targets(
+                        self._chat_id,
+                        ids,
+                        targets,
+                        send_copy=send_copy,
+                        remove_caption=remove_caption,
+                    )
+                )
         dlg.Destroy()
 
     async def _forward_to_targets(
-        self, from_chat_id: int, message_ids: list[int], targets: list[ForwardTarget]
+        self,
+        from_chat_id: int,
+        message_ids: list[int],
+        targets: list[ForwardTarget],
+        *,
+        send_copy: bool = False,
+        remove_caption: bool = False,
     ) -> None:
         sent = 0
         for target in targets:
@@ -2132,7 +2331,13 @@ class ConversationPanel(wx.Panel):
                     chat = await self._chat_svc.open_or_create_private_chat(target.user_id)
                     cid = int(chat.get("id", 0))
                 if cid:
-                    await self._msg_svc.forward_messages(cid, from_chat_id, message_ids)
+                    await self._msg_svc.forward_messages(
+                        cid,
+                        from_chat_id,
+                        message_ids,
+                        send_copy=send_copy,
+                        remove_caption=remove_caption,
+                    )
                     sent += 1
             except Exception:
                 pass
@@ -2221,33 +2426,88 @@ class ConversationPanel(wx.Panel):
     def _on_attach_file(self, _event: wx.Event) -> None:
         if self._chat_id is None:
             return
-        dlg = wx.FileDialog(self, "Attach File to Send", style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST)
+        dlg = wx.FileDialog(
+            self,
+            "Attach File(s) to Send",
+            style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST | wx.FD_MULTIPLE,
+        )
         if dlg.ShowModal() != wx.ID_OK:
             dlg.Destroy()
             return
-        path = dlg.GetPath()
+        paths = dlg.GetPaths()
         dlg.Destroy()
+        if not paths:
+            return
+        caption = wx.GetTextFromUser(
+            "Optional caption (leave blank for none):", "Attachment Caption", "", self
+        )
+        self._send_files(paths, caption)
 
-        ext = Path(path).suffix.lower()
-        caption = wx.GetTextFromUser("Optional caption (leave blank for none):", "Attachment Caption", "", self)
+    def _send_files(self, paths: list[str], caption: str = "") -> None:
+        if self._chat_id is None or not paths:
+            return
         reply_id = self._reply_to_id
         self._cancel_reply()
 
-        if ext in (".jpg", ".jpeg", ".png", ".webp"):
+        photo_exts = {".jpg", ".jpeg", ".png", ".webp"}
+        video_exts = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
+        audio_exts = {".mp3", ".ogg", ".flac", ".wav", ".m4a", ".opus"}
+
+        if len(paths) > 1:
+            exts = {Path(p).suffix.lower() for p in paths}
+            if exts <= photo_exts:
+                kind = "photo"
+            elif exts <= video_exts:
+                kind = "video"
+            elif exts <= audio_exts:
+                kind = "audio"
+            else:
+                kind = "document"
+            self._run_async(
+                self._msg_svc.send_media_album(
+                    self._chat_id,
+                    paths,
+                    kind,
+                    caption=caption,
+                    reply_to_message_id=reply_id,
+                    message_thread_id=self._message_thread_id,
+                )
+            )
+            return
+
+        path = paths[0]
+        ext = Path(path).suffix.lower()
+        if ext in photo_exts:
             coro = self._msg_svc.send_photo(
-                self._chat_id, path, caption, reply_to_message_id=reply_id, message_thread_id=self._message_thread_id
+                self._chat_id,
+                path,
+                caption,
+                reply_to_message_id=reply_id,
+                message_thread_id=self._message_thread_id,
             )
-        elif ext in (".mp4", ".mov", ".mkv", ".avi", ".webm"):
+        elif ext in video_exts:
             coro = self._msg_svc.send_video(
-                self._chat_id, path, caption, reply_to_message_id=reply_id, message_thread_id=self._message_thread_id
+                self._chat_id,
+                path,
+                caption,
+                reply_to_message_id=reply_id,
+                message_thread_id=self._message_thread_id,
             )
-        elif ext in (".mp3", ".ogg", ".flac", ".wav", ".m4a", ".opus"):
+        elif ext in audio_exts:
             coro = self._msg_svc.send_audio(
-                self._chat_id, path, caption, reply_to_message_id=reply_id, message_thread_id=self._message_thread_id
+                self._chat_id,
+                path,
+                caption,
+                reply_to_message_id=reply_id,
+                message_thread_id=self._message_thread_id,
             )
         else:
             coro = self._msg_svc.send_document(
-                self._chat_id, path, caption, reply_to_message_id=reply_id, message_thread_id=self._message_thread_id
+                self._chat_id,
+                path,
+                caption,
+                reply_to_message_id=reply_id,
+                message_thread_id=self._message_thread_id,
             )
         self._run_async(coro)
 
@@ -2257,11 +2517,13 @@ class ConversationPanel(wx.Panel):
         menu = wx.Menu()
         m_poll = menu.Append(wx.ID_ANY, "Create &Poll / Quiz...")
         m_sticker = menu.Append(wx.ID_ANY, "Send &Sticker...")
+        m_gif = menu.Append(wx.ID_ANY, "Send &GIF...")
         m_sched = menu.Append(wx.ID_ANY, "S&chedule / Send Silently...")
         m_queue = menu.Append(wx.ID_ANY, "View Scheduled &Queue...")
 
         self.Bind(wx.EVT_MENU, self._on_create_poll, m_poll)
         self.Bind(wx.EVT_MENU, self._on_open_stickers, m_sticker)
+        self.Bind(wx.EVT_MENU, self._on_open_gifs, m_gif)
         self.Bind(wx.EVT_MENU, self._on_schedule_send, m_sched)
         self.Bind(wx.EVT_MENU, self._on_view_scheduled_queue, m_queue)
         self._more_btn.PopupMenu(menu)
@@ -2278,6 +2540,20 @@ class ConversationPanel(wx.Panel):
         if self._chat_id is None:
             return
         dlg = StickerDialog(self, self._chat_id, self._msg_svc, self._run_async, self._reply_to_id)
+        dlg.ShowModal()
+        dlg.Destroy()
+
+    def _on_open_gifs(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is None:
+            return
+        dlg = GifDialog(
+            self,
+            self._chat_id,
+            self._msg_svc,
+            self._run_async,
+            self._reply_to_id,
+            self._message_thread_id,
+        )
         dlg.ShowModal()
         dlg.Destroy()
 
@@ -2380,15 +2656,38 @@ class ConversationPanel(wx.Panel):
         if not text:
             return
         reply_id = self._reply_to_id
+        reply_quote = self._reply_quote
+        thread_id = self._message_thread_id
+        chat_id = self._chat_id
         self._cancel_reply()
         self._input_ctrl.Clear()
-        self._run_async(
-            self._msg_svc.send_text(
-                self._chat_id,
-                text,
-                reply_to_message_id=reply_id,
-                message_thread_id=self._message_thread_id,
-            )
+        self._run_async(self._send_text_async(chat_id, text, reply_id, reply_quote, thread_id))
+
+    async def _send_text_async(
+        self,
+        chat_id: int,
+        text: str,
+        reply_id: int,
+        reply_quote: str,
+        thread_id: int,
+    ) -> None:
+        send_text = text
+        entities: list[dict[str, Any]] | None = None
+        if any(tok in text for tok in ("**", "__", "`", "||", "~~", "[")):
+            try:
+                parsed = await self._msg_svc.parse_markdown_entities(text)
+                if parsed.get("text"):
+                    send_text = str(parsed["text"])
+                    entities = list(parsed.get("entities", ()))
+            except Exception:
+                pass
+        await self._msg_svc.send_text(
+            chat_id,
+            send_text,
+            reply_to_message_id=reply_id,
+            reply_quote_text=reply_quote,
+            message_thread_id=thread_id,
+            entities=entities,
         )
 
     def _on_open_profile(self, _event: wx.CommandEvent) -> None:
@@ -2418,6 +2717,33 @@ class ConversationPanel(wx.Panel):
     async def _perform_search(self, chat_id: int, query: str) -> None:
         results = await self._msg_svc.search_chat_messages(chat_id, query)
         wx.CallAfter(self._msg_list.set_messages, list(reversed(results)), select_last=True)
+
+    def _on_jump_unread_mention(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is not None:
+            self._run_async(self._jump_unread_filtered(self._chat_id, "searchMessagesFilterUnreadMention"))
+
+    def _on_jump_unread_reaction(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is not None:
+            self._run_async(self._jump_unread_filtered(self._chat_id, "searchMessagesFilterUnreadReaction"))
+
+    async def _jump_unread_filtered(self, chat_id: int, filter_type: str) -> None:
+        try:
+            msgs = await self._msg_svc.search_chat_messages(
+                chat_id, "", limit=1, filter_type=filter_type
+            )
+            if msgs:
+                target_id = int(msgs[0].get("id", 0))
+                if target_id > 0:
+                    wx.CallAfter(self._jump_to_message_id, target_id)
+                    return
+            if filter_type == "searchMessagesFilterUnreadMention":
+                await self._msg_svc.read_all_chat_mentions(chat_id)
+                await self._bus.publish(SpeechAnnounceRequested("All mentions read", True))
+            else:
+                await self._msg_svc.read_all_chat_reactions(chat_id)
+                await self._bus.publish(SpeechAnnounceRequested("All reactions read", True))
+        except Exception as err:
+            await self._bus.publish(SpeechAnnounceRequested(f"Search error: {err}", True))
 
     def _start_call(self) -> None:
         if self._chat_id is None or not self._chat_svc.can_start_or_join_call(self._chat_id):

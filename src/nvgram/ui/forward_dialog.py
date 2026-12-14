@@ -83,6 +83,13 @@ class ForwardDialog(wx.Dialog):
         self._status_label = wx.StaticText(self, label="Select one or more recipients.")
         root.Add(self._status_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
 
+        opts_row = wx.BoxSizer(wx.HORIZONTAL)
+        self._send_copy_cb = wx.CheckBox(self, label="&Hide sender name (send as copy)")
+        self._remove_caption_cb = wx.CheckBox(self, label="&Remove caption")
+        opts_row.Add(self._send_copy_cb, 0, wx.RIGHT, 12)
+        opts_row.Add(self._remove_caption_cb, 0)
+        root.Add(opts_row, 0, wx.LEFT | wx.RIGHT | wx.TOP, 8)
+
         btn_row = wx.BoxSizer(wx.HORIZONTAL)
         self._send_btn = wx.Button(self, wx.ID_OK, "&Send")
         self._send_btn.SetDefault()
@@ -167,3 +174,7 @@ class ForwardDialog(wx.Dialog):
 
     def get_selected_targets(self) -> list[ForwardTarget]:
         return [t for t in self._all_targets if t.key in self._checked_keys]
+
+    def get_options(self) -> tuple[bool, bool]:
+        """Return (send_copy, remove_caption)."""
+        return self._send_copy_cb.GetValue(), self._remove_caption_cb.GetValue()
