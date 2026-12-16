@@ -117,11 +117,15 @@ class ChatService:
         chat_id: int,
         is_pinned: bool,
         list_type: str = "chatListMain",
+        folder_id: int = 0,
     ) -> None:
+        chat_list: dict[str, Any] = {"@type": list_type}
+        if list_type == "chatListFolder":
+            chat_list["chat_folder_id"] = folder_id
         await self._gateway.request(
             {
                 "@type": "toggleChatIsPinned",
-                "chat_list": {"@type": list_type},
+                "chat_list": chat_list,
                 "chat_id": chat_id,
                 "is_pinned": is_pinned,
             }

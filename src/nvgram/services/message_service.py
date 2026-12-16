@@ -510,13 +510,19 @@ class MessageService:
         return list(res.get("messages", []))
 
     async def search_messages_global(self, query: str, limit: int = 30, *, category: str = "All results") -> list[dict[str, Any]]:
-        """Search messages across all chats."""
+        messages, _ = await self.search_messages_page(query, limit, category=category)
+        return messages
+
+    async def search_messages_page(
+        self, query: str, limit: int = 30, *, category: str = "All results", offset: str = ""
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Return main-list matches and Telegram's opaque continuation token."""
         res = await self._gateway.request(
             {
                 "@type": "searchMessages",
                 "chat_list": {"@type": "chatListMain"},
                 "query": query,
-                "offset": "",
+                "offset": offset,
                 "limit": limit,
                 "filter": {"@type": "searchMessagesFilter" + SEARCH_TYPES[category]},
                 # null = search every chat type.
@@ -525,7 +531,7 @@ class MessageService:
                 "max_date": 0,
             }
         )
-        return list(res.get("messages", []))
+        return list(res.get("messages", [])), res.get("next_offset") or ""
 
     async def download_file(self, file_id: int, priority: int = 16) -> dict[str, Any]:
         """Download a TDLib file synchronously (awaits completion) and return the File object."""

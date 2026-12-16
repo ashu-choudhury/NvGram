@@ -178,6 +178,8 @@ class MainFrame(wx.Frame):
         self._refresh_timer: wx.CallLater | None = None
         self._search_timer: wx.CallLater | None = None
         self._search_seq = 0
+        self._search_offset = ""
+        self._search_busy = False
         self._search_rows: list[_ChatRow] = []
         self._started_at: float = time.time()
         self._last_notif_at: float = 0.0
@@ -420,6 +422,10 @@ class MainFrame(wx.Frame):
         if code == wx.WXK_F6 and self._conv_panel.IsShown() and self._chats_panel.IsShown():
             target = self._conv_panel._msg_list if in_chats else self._chat_list
             target.SetFocus()
+            return
+        if (in_chats and code == wx.WXK_PAGEDOWN and event.GetModifiers() == wx.MOD_CONTROL
+                and self._search_ctrl.GetValue().strip()):
+            self._load_more_results()
             return
         if code == wx.WXK_ESCAPE and in_chats:
             if self._search_ctrl.GetValue().strip():
@@ -732,7 +738,10 @@ class MainFrame(wx.Frame):
         self._chats_panel.Layout()
         if list_type == "chatListFolder" and folder_id:
             self._run_async(self._chat_svc.load_chats("chatListFolder", limit=50, folder_id=folder_id))
-        self._refresh_chats()
+        if self._search_ctrl.GetValue().strip():
+            self._clear_search()
+        else:
+            self._refresh_chats()
         if self._chat_list._model.GetCount() > 0:
             self._chat_list.select_row(0)
         self._chat_list.SetFocus()
@@ -742,6 +751,8 @@ class MainFrame(wx.Frame):
     def _on_search_text(self, _event: wx.CommandEvent | None) -> None:
         if self._search_timer is not None and self._search_timer.IsRunning():
             self._search_timer.Stop()
+        self._search_offset = ""
+        self._search_busy = False
         self.SetStatusText("")
         query = self._search_ctrl.GetValue().strip()
         if not query:
@@ -761,8 +772,12 @@ class MainFrame(wx.Frame):
 
     def _on_search_key(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
-        if code == wx.WXK_DOWN and self._chat_list._model.GetCount() > 0:
-            self._chat_list.select_row(0)
+        if code in (wx.WXK_DOWN, wx.WXK_UP) and not event.GetModifiers():
+            count = self._chat_list._model.GetCount()
+            if not count:
+                event.Skip()
+                return
+            self._chat_list.select_row(0 if code == wx.WXK_DOWN else count - 1)
             self._chat_list.SetFocus()
             return
         if code == wx.WXK_ESCAPE:
@@ -776,35 +791,57 @@ class MainFrame(wx.Frame):
         self._on_search_text(None)
         self._chat_list.SetFocus()
 
-    def _trigger_live_search(self, query: str) -> None:
-        self._search_seq += 1
-        seq = self._search_seq
-        self._run_async(self._perform_live_search(query, seq, self._search_type.GetStringSelection()))
+    def _search_status(self, status: str) -> None:
+        self.SetStatusText(status)
+        self._bus.publish_soon(SpeechAnnounceRequested(status, False))
 
-    async def _perform_live_search(self, query: str, seq: int, category: str) -> None:
+    def _load_more_results(self) -> None:
+        if self._search_busy or (self._search_timer and self._search_timer.IsRunning()):
+            return
+        if not self._search_offset:
+            self._search_status("No more message results.")
+            return
+        self._trigger_live_search(self._search_ctrl.GetValue().strip(), self._search_offset)
+
+    def _trigger_live_search(self, query: str, offset: str = "") -> None:
+        self._search_seq += 1
+        self._search_busy = True
+        self.SetStatusText("Loading more results…" if offset else "Searching…")
+        self._run_async(self._perform_live_search(
+            query, self._search_seq, self._search_type.GetStringSelection(), offset
+        ))
+
+    async def _perform_live_search(self, query: str, seq: int, category: str, offset: str) -> None:
         rows: list[_ChatRow] = []
-        if category == "All results":
+        if not offset and category == "All results":
             await self._search_people_and_chats(query, rows)
         failed = False
         try:
-            msgs = await self._msg_svc.search_messages_global(query, limit=15, category=category)
+            msgs, next_offset = await self._msg_svc.search_messages_page(
+                query, limit=15, category=category, offset=offset
+            )
             for m in msgs:
                 cid = int(m.get("chat_id", 0))
                 mid = int(m.get("id", 0))
                 ctitle = self._client.chats.get(cid, {}).get("title", f"Chat {cid}")
-                text = format_chat_last_message(m, self._client, chat=self._client.chats.get(cid), max_len=70) or "Message"
+                label = f"Message in {ctitle}"
+                if not self._settings_svc.prefs.private_previews:
+                    text = format_chat_last_message(m, self._client, chat=self._client.chats.get(cid), max_len=70)
+                    if text:
+                        label += f": {text}"
                 rows.append(
                     _ChatRow(
                         kind="search_message",
                         chat_id=cid,
-                        label=f"Message in {ctitle}: {text}",
+                        label=label,
                         message_id=mid,
                     )
                 )
         except Exception:
             failed = True
+            next_offset = offset
 
-        wx.CallAfter(self._apply_search_rows, seq, query, rows, failed)
+        wx.CallAfter(self._apply_search_rows, seq, query, rows, failed, offset, next_offset)
 
     async def _search_people_and_chats(self, query: str, rows: list[_ChatRow]) -> None:
         seen_cids: set[int] = set()
@@ -849,14 +886,31 @@ class MainFrame(wx.Frame):
         except Exception:
             pass
 
-    def _apply_search_rows(self, seq: int, query: str, rows: list[_ChatRow], failed: bool) -> None:
+    def _apply_search_rows(
+        self, seq: int, query: str, rows: list[_ChatRow], failed: bool, offset: str, next_offset: str
+    ) -> None:
         if not self or seq != self._search_seq or self._search_ctrl.GetValue().strip() != query:
             return
-        status = "Message search failed. Try again." if failed else f"{len(rows)} results shown"
-        self.SetStatusText(status)
-        self._bus.publish_soon(SpeechAnnounceRequested(status, False))
-        self._search_rows = rows
-        self._chat_list.set_rows(rows)
+        self._search_busy = False
+        if failed and offset:
+            self._search_status("Could not load more results. Press Ctrl+Page Down to retry.")
+            return
+        self._search_offset = next_offset if next_offset != offset else ""
+        merged = {row.key: row for row in self._search_rows} if offset else {}
+        before = len(merged)
+        merged.update((row.key, row) for row in rows)
+        self._search_rows = list(merged.values())
+        self._chat_list.set_rows(self._search_rows)
+        status = f"{len(merged)} results shown."
+        if offset:
+            status = f"{len(merged) - before} more results. {status}"
+        if failed:
+            status = "Message search failed. Try again."
+        elif self._search_offset:
+            status += " Ctrl+Page Down for more."
+        elif offset:
+            status += " End of results."
+        self._search_status(status)
 
     def _on_chat_list_key(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
@@ -866,6 +920,10 @@ class MainFrame(wx.Frame):
             self._clear_search()
         elif code == wx.WXK_ESCAPE and self._current_list == "chatListArchive":
             self._switch_chat_list("chatListMain")
+        elif event.GetModifiers() == (wx.MOD_CONTROL | wx.MOD_SHIFT) and code == ord("U"):
+            cid = self._selected_chat_id()
+            if cid is not None:
+                self._toggle_chat_read(cid)
         elif event.ControlDown() and event.ShiftDown() and code == ord("A"):
             self._toggle_selected_archive()
         elif event.ControlDown() and event.ShiftDown() and code == ord("P"):
@@ -890,12 +948,37 @@ class MainFrame(wx.Frame):
         if cid is not None:
             chat = self._client.chats.get(cid, {})
             is_pinned = any(
-                p.get("list", {}).get("@type") == self._current_list and p.get("is_pinned")
+                ClientService._pos_matches(p, self._current_list, self._current_folder_id) and p.get("is_pinned")
                 for p in chat.get("positions", ())
             )
             self._run_async(
-                self._chat_svc.toggle_chat_pinned(cid, not is_pinned, self._current_list)
+                self._chat_svc.toggle_chat_pinned(cid, not is_pinned, self._current_list, self._current_folder_id)
             )
+
+    def _toggle_chat_read(self, cid: int) -> None:
+        chat = self._client.chats.get(cid)
+        if not chat:
+            return
+        unread = int(chat.get("unread_count", 0)) > 0
+        marked = bool(chat.get("is_marked_as_unread"))
+        last_id = int((chat.get("last_message") or {}).get("id", 0))
+        if unread and not last_id:
+            self.integrated.report("Cannot mark as read until the latest message is available.")
+            return
+
+        async def update() -> None:
+            try:
+                if unread:
+                    await self._chat_svc.mark_all_as_read(cid, [last_id])
+                if marked or not unread:
+                    await self._chat_svc.toggle_chat_marked_as_unread(cid, not marked)
+            except Exception:
+                status = "Could not update read status. Please try again."
+            else:
+                status = "Marked as read." if unread or marked else "Marked as unread."
+            wx.CallAfter(self.integrated.report, status)
+
+        self._run_async(update())
 
     def _on_chat_context_menu(self, _event: wx.ContextMenuEvent) -> None:
         cid = self._selected_chat_id()
@@ -918,7 +1001,7 @@ class MainFrame(wx.Frame):
         is_unread = int(chat.get("unread_count", 0)) > 0 or bool(chat.get("is_marked_as_unread", False))
         m_read = menu.Append(
             wx.ID_ANY,
-            "Mark as &Read" if is_unread else "Mark as &Unread",
+            ("Mark as &Read" if is_unread else "Mark as &Unread") + "\tCtrl+Shift+U",
         )
 
         mute_menu = wx.Menu()
@@ -931,7 +1014,7 @@ class MainFrame(wx.Frame):
         ]
         for label, secs in mute_options:
             item = mute_menu.Append(wx.ID_ANY, label)
-            self.Bind(
+            menu.Bind(
                 wx.EVT_MENU,
                 lambda _e, s=secs: self._run_async(
                     self._chat_svc.set_chat_notification_settings(cid, s)
@@ -946,21 +1029,11 @@ class MainFrame(wx.Frame):
         m_vcall = menu.Append(wx.ID_ANY, "Audio &Call") if can_call else None
         m_secret = menu.Append(wx.ID_ANY, "Start &Secret Chat") if is_private else None
 
-        self.Bind(wx.EVT_MENU, self._on_open_selected_chat, m_open)
-        self.Bind(wx.EVT_MENU, lambda _e: self._toggle_selected_archive(), m_archive)
-        self.Bind(wx.EVT_MENU, lambda _e: self._toggle_selected_pin(), m_pin)
+        menu.Bind(wx.EVT_MENU, self._on_open_selected_chat, m_open)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._toggle_selected_archive(), m_archive)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._toggle_selected_pin(), m_pin)
 
-        def mark_read(_e: wx.CommandEvent) -> None:
-            if is_unread:
-                last_id = int((chat.get("last_message") or {}).get("id", 0))
-                if last_id:
-                    self._run_async(self._chat_svc.mark_all_as_read(cid, [last_id]))
-                if bool(chat.get("is_marked_as_unread", False)):
-                    self._run_async(self._chat_svc.toggle_chat_marked_as_unread(cid, False))
-            else:
-                self._run_async(self._chat_svc.toggle_chat_marked_as_unread(cid, True))
-
-        self.Bind(wx.EVT_MENU, mark_read, m_read)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._toggle_chat_read(cid), m_read)
 
         def open_prof(_e: wx.CommandEvent) -> None:
             from nvgram.ui.profile_dialog import ProfileDialog
@@ -979,15 +1052,15 @@ class MainFrame(wx.Frame):
             dlg.ShowModal()
             dlg.Destroy()
 
-        self.Bind(wx.EVT_MENU, open_prof, m_profile)
+        menu.Bind(wx.EVT_MENU, open_prof, m_profile)
         if m_vcall is not None:
-            self.Bind(
+            menu.Bind(
                 wx.EVT_MENU,
                 lambda _e: self._start_voice_call(cid, is_private, ctype),
                 m_vcall,
             )
         if m_secret is not None:
-            self.Bind(
+            menu.Bind(
                 wx.EVT_MENU,
                 lambda _e: self._run_async(self._secret_svc.create_secret_chat(int(ctype["user_id"]))),
                 m_secret,
@@ -1153,7 +1226,10 @@ class MainFrame(wx.Frame):
             self._run_async(self._link_svc.announce_result(res))
 
     def _on_open_settings(self, _event: wx.Event) -> None:
+        was_private = self._settings_svc.prefs.private_previews
         dlg = SettingsDialog(self, self._settings_svc, self._chat_svc, self._run_async)
         if dlg.ShowModal() == wx.ID_OK and self._apply_preferences:
             self._apply_preferences()
         dlg.Destroy()
+        if was_private != self._settings_svc.prefs.private_previews:
+            self._on_search_text(None)

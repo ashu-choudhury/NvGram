@@ -768,8 +768,15 @@ class ConversationPanel(wx.Panel):
         same = self._chat_id == chat_id and self._message_thread_id == message_thread_id
         if self._chat_id is not None and not same:
             self.close_current_chat()
-        if same and message_id:
-            self._run_async(self._load_chat(chat_id, target_message_id=message_id))
+        if same:
+            if message_id:
+                self._run_async(self._load_chat(chat_id, target_message_id=message_id))
+            elif self._join_panel_btn.IsShownOnScreen():
+                self._join_panel_btn.SetFocus()
+            elif self._input_ctrl.IsShownOnScreen():
+                self._input_ctrl.SetFocus()
+            else:
+                self._msg_list.SetFocus()
             return
         self._chat_id = chat_id
         self._message_thread_id = message_thread_id
@@ -790,8 +797,7 @@ class ConversationPanel(wx.Panel):
         # Load existing cloud draft synced from phone/other devices
         chat = self._client.chats.get(chat_id, {})
         self._read_outbox = int(chat.get("last_read_outbox_message_id") or 0)
-        if not same:
-            self._input_ctrl.ChangeValue(read_draft(chat.get("draft_message")))
+        self._input_ctrl.ChangeValue(read_draft(chat.get("draft_message")))
 
         self._update_header()
         can_join, is_channel, title = self._can_join_current_chat()

@@ -80,3 +80,7 @@ Open a chat with Enter. In wide windows, F6 moves between the chat list and mess
 Press Ctrl+K, type a search term, then Tab to choose All results, Photos, Videos, Files, Audio, Voice notes or Links. Media searches cover the main chat list. Press Down from the search field to browse results and Enter to open a match. Escape from the search field clears the query and filter.
 
 On Linux, after the Linux setup above, the source checkout can use the existing .venv-linux launcher automatically when the default Python environment lacks wxPython.
+
+With focus in the search field or results, press Ctrl+Page Down to load the next 15 message matches. The current selection stays in place. Press Up from the search field to reach the last result. If a page fails, press Ctrl+Page Down again to retry. Private previews hide message text in results.
+
+In the chat list, press Ctrl+Shift+U to mark the highlighted chat as read or unread without opening it. Marking a chat as read can send a read receipt. Marking it unread adds a reminder for you and does not undo a receipt. Ctrl+Shift+P toggles pinning in the current folder. In split view, Ctrl+Alt+F toggles the highlighted chat in Favorites when focus is in the sidebar and the open chat when focus is in the conversation.

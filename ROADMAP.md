@@ -51,4 +51,5 @@ The [Integrated release notes](RELEASE-2.0.2.md) list 20 additions plus opt-in u
 ### Desktop navigation and search progress
 
 - Implemented responsive chat and conversation panes, F6 pane switching and reduced selection and read-receipt refreshes. Verify speech with Linda and Orca on a live desktop.
-- Added main-list message search filters for photos, videos, documents, audio, voice notes and links. Verify live Telegram results. Date, sender and pagination remain open.
+- Added main-list message search filters for photos, videos, documents, audio, voice notes and links. Verify live Telegram results. Date and sender filters remain open.
+- Added Ctrl+Page Down in the search pane using MessageService.search_messages_page and MainFrame. Automated checks cover opaque offsets, duplicate results, retry, stale searches and private previews. Verify selection and spoken feedback with live Telegram and Linda or Orca.

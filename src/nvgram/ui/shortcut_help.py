@@ -4,10 +4,13 @@ import wx
 
 SHORTCUTS = (
     "Ctrl+K or Ctrl+F — Search chats and messages",
+    "Ctrl+Page Down — Load more message results in search",
+    "Down or Up in search — Move to the first or last result",
     "Ctrl+N — Open contacts",
     "Ctrl+Shift+S — Saved Messages",
     "Ctrl+1 through Ctrl+9 — Switch folders in the chat list",
     "Ctrl+Shift+A — Archive or restore a chat",
+    "Ctrl+Shift+U — Mark the highlighted chat as read or unread",
     "Ctrl+Shift+P — Pin or unpin a chat",
     "F6 — Switch between chats and messages when both panes are visible",
     "Escape — Clear sidebar search or return to the chat list",

@@ -296,7 +296,11 @@ class Integrated:
         self.report("Retry submitted.")
 
     def favorite(self):
-        cid = self.cid or self.frame._selected_chat_id()
+        focus = wx.Window.FindFocus()
+        in_chats = focus is not None and self.frame._chats_panel.IsDescendant(focus)
+        cid = self.frame._selected_chat_id() if in_chats else self.cid
+        if not self.panel.IsShown() and not in_chats:
+            cid = self.frame._selected_chat_id()
         if not cid:
             return self.report("Select a chat first.")
         ids = self.prefs.favorites.get(self.account, [])
