@@ -18,6 +18,17 @@ def retryable(message):
                 and not state.get("required_paid_message_star_count"))
 
 
+SEARCH_TYPES = {
+    "All results": "Empty",
+    "Photos": "Photo",
+    "Videos": "Video",
+    "Files": "Document",
+    "Audio": "Audio",
+    "Voice notes": "VoiceNote",
+    "Links": "Url",
+}
+
+
 class MessageService:
     """Handles all message operations including attachments, threads, bots, polls, and search."""
 
@@ -498,7 +509,7 @@ class MessageService:
         res = await self._gateway.request(payload)
         return list(res.get("messages", []))
 
-    async def search_messages_global(self, query: str, limit: int = 30) -> list[dict[str, Any]]:
+    async def search_messages_global(self, query: str, limit: int = 30, *, category: str = "All results") -> list[dict[str, Any]]:
         """Search messages across all chats."""
         res = await self._gateway.request(
             {
@@ -507,7 +518,7 @@ class MessageService:
                 "query": query,
                 "offset": "",
                 "limit": limit,
-                "filter": {"@type": "searchMessagesFilterEmpty"},
+                "filter": {"@type": "searchMessagesFilter" + SEARCH_TYPES[category]},
                 # null = search every chat type.
                 "chat_type_filter": None,
                 "min_date": 0,

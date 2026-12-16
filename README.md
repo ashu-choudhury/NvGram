@@ -72,3 +72,11 @@ On first launch, enter your Telegram `API ID` and `API Hash` from [my.telegram.o
 
 
 For a repeatable filter check, run `.venv-linux/bin/python tools/measure_noise.py` using the distribution's ALSA speech sample or provide a mono 48 kHz PCM16 WAV path. It adds synthetic stationary noise and reports noise power change, projection onto the original speech, and processing time. This benchmark does not measure real call quality.
+
+### Navigating chats and messages
+
+Open a chat with Enter. In wide windows, F6 moves between the chat list and messages. Narrow windows show one pane at a time. Escape returns to the list. Ctrl+Space marks a message for a group action. Marked messages include “Selected” at the end of their text.
+
+Press Ctrl+K, type a search term, then Tab to choose All results, Photos, Videos, Files, Audio, Voice notes or Links. Media searches cover the main chat list. Press Down from the search field to browse results and Enter to open a match. Escape from the search field clears the query and filter.
+
+On Linux, after the Linux setup above, the source checkout can use the existing .venv-linux launcher automatically when the default Python environment lacks wxPython.

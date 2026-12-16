@@ -47,3 +47,8 @@ The [Integrated release notes](RELEASE-2.0.2.md) list 20 additions plus opt-in u
 2. Test success, cancellation, missing permissions, disconnect and retry. Use isolated credentials and temporary data directories.
 3. Verify names, roles, states, Tab and Shift+Tab order, arrow navigation, Escape and focus restoration with Linda and Orca. Ensure errors are visible with speech disabled. Check for duplicate speech and exposed private text.
 4. Run automated tests and record manual results, device and desktop versions. Update this file and the user guide. Leave unverified items open.
+
+### Desktop navigation and search progress
+
+- Implemented responsive chat and conversation panes, F6 pane switching and reduced selection and read-receipt refreshes. Verify speech with Linda and Orca on a live desktop.
+- Added main-list message search filters for photos, videos, documents, audio, voice notes and links. Verify live Telegram results. Date, sender and pagination remain open.

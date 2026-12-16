@@ -30,7 +30,7 @@ from nvgram.services.auth_service import AuthService
 from nvgram.services.chat_service import ChatService
 from nvgram.services.client_service import ClientService
 from nvgram.services.link_service import LinkResolution, LinkService
-from nvgram.services.message_service import MessageService
+from nvgram.services.message_service import SEARCH_TYPES, MessageService
 from nvgram.services.secret_chat_service import SecretChatService
 from nvgram.services.settings_service import SettingsService
 from nvgram.ui.call_dialog import CallDialog
@@ -54,6 +54,10 @@ class _ChatRow:
     user_id: int = 0
     message_id: int = 0
 
+    @property
+    def key(self):
+        return self.kind, self.chat_id, self.user_id, self.message_id
+
 
 class _ChatListModel(dv.DataViewVirtualListModel):
     """Virtual model for native GtkTreeView / DataViewCtrl (zero AT-SPI panel lag)."""
@@ -74,8 +78,8 @@ class _ChatListModel(dv.DataViewVirtualListModel):
         return ""
 
     def set_rows(self, rows: list[_ChatRow]) -> None:
-        old_keys = [(r.kind, r.chat_id) for r in self.rows]
-        new_keys = [(r.kind, r.chat_id) for r in rows]
+        old_keys = [r.key for r in self.rows]
+        new_keys = [r.key for r in rows]
         if old_keys == new_keys:
             # Update only changed labels in-place (avoids GtkTreeModel Reset / AT-SPI freeze)
             for idx, (old_r, new_r) in enumerate(zip(self.rows, rows)):
@@ -116,7 +120,7 @@ class _VirtualChatList(dv.DataViewCtrl):
     def set_rows(self, rows: list[_ChatRow]) -> None:
         selected_row = self.get_selected_index()
         selected_id = (
-            (self._model.rows[selected_row].kind, self._model.rows[selected_row].chat_id)
+            self._model.rows[selected_row].key
             if 0 <= selected_row < len(self._model.rows)
             else None
         )
@@ -125,10 +129,11 @@ class _VirtualChatList(dv.DataViewCtrl):
             target = 0
             if selected_id is not None:
                 for idx, r in enumerate(rows):
-                    if (r.kind, r.chat_id) == selected_id:
+                    if r.key == selected_id:
                         target = idx
                         break
-            self.select_row(target)
+            if target != self.get_selected_index():
+                self.select_row(target)
 
     def get_row(self, index: int) -> _ChatRow | None:
         if 0 <= index < len(self._model.rows):
@@ -154,7 +159,7 @@ class MainFrame(wx.Frame):
         link_svc: LinkService | None = None,
         apply_preferences: Callable[[], None] | None = None,
     ) -> None:
-        super().__init__(None, title=APP_TITLE, size=(860, 620))
+        super().__init__(None, title=APP_TITLE, size=(1100, 700))
         self._bus = bus
         self._client = client
         self._auth_svc = auth_svc
@@ -186,7 +191,7 @@ class MainFrame(wx.Frame):
         self._connection_changed(ConnectionStateChanged(client.connection_state))
 
         self._container = wx.Panel(self)
-        self._root_sizer = wx.BoxSizer(wx.VERTICAL)
+        self._root_sizer = wx.BoxSizer(wx.HORIZONTAL)
 
         # Chat List Screen
         self._chats_panel = wx.Panel(self._container)
@@ -203,17 +208,28 @@ class MainFrame(wx.Frame):
         search_lbl = wx.StaticText(self._chats_panel, label="S&earch:")
         self._search_ctrl = wx.TextCtrl(self._chats_panel, style=wx.TE_PROCESS_ENTER)
         self._search_ctrl.SetName("Search chats, bots, contacts, and messages")
-        self._search_ctrl.SetHint("Search chats, @bots, contacts, messages (Ctrl+K)...")
 
         self._contacts_btn = wx.Button(self._chats_panel, label="&Contacts")
         self._settings_btn = wx.Button(self._chats_panel, label="&Settings")
-        top_bar.Add(self._back_main_btn, 0, wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 6)
-        top_bar.Add(self._folder_choice, 0, wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 8)
-        top_bar.Add(search_lbl, 0, wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 4)
-        top_bar.Add(self._search_ctrl, 1, wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 8)
-        top_bar.Add(self._contacts_btn, 0, wx.RIGHT | wx.ALIGN_CENTER_VERTICAL, 6)
-        top_bar.Add(self._settings_btn, 0, wx.ALIGN_CENTER_VERTICAL)
+        self._chats_panel.SetName("Chats")
+        self._folder_choice.SetMinSize((120, -1))
+        top_bar.Add(self._folder_choice, 1, wx.EXPAND)
         chats_sizer.Add(top_bar, 0, wx.ALL | wx.EXPAND, 8)
+        self._search_ctrl.SetHint("Search (Ctrl+K)")
+        self._search_type = wx.Choice(self._chats_panel, choices=list(SEARCH_TYPES))
+        self._search_type.SetName("Search result type")
+        self._search_type.SetSelection(0)
+        self._search_type.MoveAfterInTabOrder(self._search_ctrl)
+        self._search_type.Bind(wx.EVT_CHOICE, self._on_search_text)
+        search = wx.BoxSizer(wx.HORIZONTAL)
+        search.Add(search_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        search.Add(self._search_ctrl, 1, wx.RIGHT, 6)
+        search.Add(self._search_type, 0)
+        chats_sizer.Add(search, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        actions = wx.WrapSizer(wx.HORIZONTAL)
+        for button in (self._back_main_btn, self._contacts_btn, self._settings_btn):
+            actions.Add(button, 0, wx.RIGHT | wx.BOTTOM, 6)
+        chats_sizer.Add(actions, 0, wx.EXPAND | wx.LEFT, 8)
 
         self._chat_list = _VirtualChatList(self._chats_panel)
         chats_sizer.Add(self._chat_list, 1, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
@@ -238,8 +254,9 @@ class MainFrame(wx.Frame):
         self._conv_panel.Hide()
 
         self._root_sizer.Add(self._chats_panel, 1, wx.EXPAND)
-        self._root_sizer.Add(self._conv_panel, 1, wx.EXPAND)
+        self._root_sizer.Add(self._conv_panel, 2, wx.EXPAND)
         self._container.SetSizer(self._root_sizer)
+        self._container.Bind(wx.EVT_SIZE, self._resize_panes)
         self.Centre()
 
         self._back_main_btn.Bind(wx.EVT_BUTTON, lambda _e: self._switch_chat_list("chatListMain"))
@@ -384,8 +401,33 @@ class MainFrame(wx.Frame):
         self._run_async(self._chat_svc.set_online(event.GetActive()))
         event.Skip()
 
+    def _resize_panes(self, event=None):
+        wide = self._container.GetClientSize().width >= self.FromDIP(1020)
+        show = wide or not self._conv_panel.IsShown()
+        if self._chats_panel.IsShown() != show:
+            focus = wx.Window.FindFocus()
+            if not show and focus is not None and self._chats_panel.IsDescendant(focus):
+                self._conv_panel._msg_list.SetFocus()
+            self._chats_panel.Show(show)
+        self._container.Layout()
+        if event is not None:
+            event.Skip()
+
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
+        focus = wx.Window.FindFocus()
+        in_chats = focus is not None and self._chats_panel.IsDescendant(focus)
+        if code == wx.WXK_F6 and self._conv_panel.IsShown() and self._chats_panel.IsShown():
+            target = self._conv_panel._msg_list if in_chats else self._chat_list
+            target.SetFocus()
+            return
+        if code == wx.WXK_ESCAPE and in_chats:
+            if self._search_ctrl.GetValue().strip():
+                self._clear_search()
+            else:
+                # Let the focused control handle Escape (including leaving Archive).
+                event.Skip()
+            return
         if self._conv_panel.IsShown() and event.GetModifiers() == wx.MOD_ALT and ord("1") <= code <= ord("9"):
             self.integrated.review(code - ord("0"))
             return
@@ -398,12 +440,12 @@ class MainFrame(wx.Frame):
         if event.GetModifiers() == wx.MOD_CONTROL and code in (ord("K"), ord("F")):
             # Search is reachable from a conversation too: a keyboard-only user
             # should not have to back out to the chat list first.
-            if self._conv_panel.IsShown():
+            if not self._chats_panel.IsShown():
                 self._show_chat_list()
             self._search_ctrl.SetFocus()
             self._search_ctrl.SelectAll()
             return
-        if self._chats_panel.IsShown() and event.GetModifiers() == wx.MOD_CONTROL:
+        if in_chats and event.GetModifiers() == wx.MOD_CONTROL:
             if ord("1") <= code <= ord("9"):
                 idx = code - ord("1")
                 if idx < len(self._folder_choices):
@@ -697,9 +739,10 @@ class MainFrame(wx.Frame):
 
     # --- Inline Live Search ---
 
-    def _on_search_text(self, _event: wx.CommandEvent) -> None:
+    def _on_search_text(self, _event: wx.CommandEvent | None) -> None:
         if self._search_timer is not None and self._search_timer.IsRunning():
             self._search_timer.Stop()
+        self.SetStatusText("")
         query = self._search_ctrl.GetValue().strip()
         if not query:
             self._search_seq += 1
@@ -728,19 +771,42 @@ class MainFrame(wx.Frame):
         event.Skip()
 
     def _clear_search(self) -> None:
-        self._search_seq += 1
-        self._search_ctrl.SetValue("")
-        self._search_rows = []
-        self._refresh_chats()
+        self._search_type.SetSelection(0)
+        self._search_ctrl.ChangeValue("")
+        self._on_search_text(None)
         self._chat_list.SetFocus()
 
     def _trigger_live_search(self, query: str) -> None:
         self._search_seq += 1
         seq = self._search_seq
-        self._run_async(self._perform_live_search(query, seq))
+        self._run_async(self._perform_live_search(query, seq, self._search_type.GetStringSelection()))
 
-    async def _perform_live_search(self, query: str, seq: int) -> None:
+    async def _perform_live_search(self, query: str, seq: int, category: str) -> None:
         rows: list[_ChatRow] = []
+        if category == "All results":
+            await self._search_people_and_chats(query, rows)
+        failed = False
+        try:
+            msgs = await self._msg_svc.search_messages_global(query, limit=15, category=category)
+            for m in msgs:
+                cid = int(m.get("chat_id", 0))
+                mid = int(m.get("id", 0))
+                ctitle = self._client.chats.get(cid, {}).get("title", f"Chat {cid}")
+                text = format_chat_last_message(m, self._client, chat=self._client.chats.get(cid), max_len=70) or "Message"
+                rows.append(
+                    _ChatRow(
+                        kind="search_message",
+                        chat_id=cid,
+                        label=f"Message in {ctitle}: {text}",
+                        message_id=mid,
+                    )
+                )
+        except Exception:
+            failed = True
+
+        wx.CallAfter(self._apply_search_rows, seq, query, rows, failed)
+
+    async def _search_people_and_chats(self, query: str, rows: list[_ChatRow]) -> None:
         seen_cids: set[int] = set()
         try:
             local_chats = await self._chat_svc.search_chats_local(query, limit=15)
@@ -783,29 +849,12 @@ class MainFrame(wx.Frame):
         except Exception:
             pass
 
-        try:
-            msgs = await self._msg_svc.search_messages_global(query, limit=15)
-            for m in msgs:
-                cid = int(m.get("chat_id", 0))
-                mid = int(m.get("id", 0))
-                ctitle = self._client.chats.get(cid, {}).get("title", f"Chat {cid}")
-                text = format_chat_last_message(m, self._client, chat=self._client.chats.get(cid), max_len=70) or "Message"
-                rows.append(
-                    _ChatRow(
-                        kind="search_message",
-                        chat_id=cid,
-                        label=f"Message in {ctitle}: {text}",
-                        message_id=mid,
-                    )
-                )
-        except Exception:
-            pass
-
-        wx.CallAfter(self._apply_search_rows, seq, query, rows)
-
-    def _apply_search_rows(self, seq: int, query: str, rows: list[_ChatRow]) -> None:
+    def _apply_search_rows(self, seq: int, query: str, rows: list[_ChatRow], failed: bool) -> None:
         if not self or seq != self._search_seq or self._search_ctrl.GetValue().strip() != query:
             return
+        status = "Message search failed. Try again." if failed else f"{len(rows)} results shown"
+        self.SetStatusText(status)
+        self._bus.publish_soon(SpeechAnnounceRequested(status, False))
         self._search_rows = rows
         self._chat_list.set_rows(rows)
 
@@ -967,9 +1016,8 @@ class MainFrame(wx.Frame):
                 dlg.Destroy()
                 return
         self.integrated.remember(chat_id)
-        self._chats_panel.Hide()
         self._conv_panel.Show()
-        self._container.Layout()
+        self._resize_panes()
         self._conv_panel.open_chat(
             chat_id, message_thread_id=message_thread_id, message_id=message_id
         )

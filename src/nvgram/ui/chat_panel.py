@@ -322,9 +322,12 @@ class _VirtualMessageList(dv.DataViewCtrl):
             self._suppress_select_event = True
             try:
                 item = self._model.GetItem(row)
-                self.UnselectAll()
-                self.Select(item)
-                self.SetCurrentItem(item)
+                # GTK moves the single selection with the cursor. Clearing it first
+                # generates a separate "not selected" accessibility event.
+                if self.GetCurrentItem() != item:
+                    self.SetCurrentItem(item)
+                if self.get_selected_index() != row:
+                    self.Select(item)
                 self.EnsureVisible(item)
             finally:
                 self._suppress_select_event = False
@@ -459,6 +462,9 @@ class ConversationPanel(wx.Panel):
 
         header.Add(self._back_btn, 0, wx.RIGHT, 6)
         header.Add(self._profile_btn, 1, wx.RIGHT, 6)
+        self._profile_btn.SetMinSize((110, -1))
+        root.Add(header, 0, wx.ALL | wx.EXPAND, 8)
+        header = wx.WrapSizer(wx.HORIZONTAL)
         header.Add(self._e2ee_btn, 0, wx.RIGHT, 6)
         header.Add(self._start_bot_btn, 0, wx.RIGHT, 6)
         header.Add(self._join_btn, 0, wx.RIGHT, 6)
@@ -527,6 +533,8 @@ class ConversationPanel(wx.Panel):
 
         composer.Add(self._msg_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         composer.Add(self._input_ctrl, 1, wx.RIGHT | wx.EXPAND, 6)
+        root.Add(composer, 0, wx.ALL | wx.EXPAND, 8)
+        composer = wx.WrapSizer(wx.HORIZONTAL)
         composer.Add(self._attach_btn, 0, wx.RIGHT, 6)
         composer.Add(self._more_btn, 0, wx.RIGHT, 6)
         composer.Add(self._voice_msg_btn, 0, wx.RIGHT, 6)
@@ -614,7 +622,7 @@ class ConversationPanel(wx.Panel):
         )
         items = extract_message_interactive_items(msg, reply_info=reply_info)
         items.sort(key=lambda it: it["kind"] != "url")
-        if items == getattr(self, "_action_items", None) and self._msg_actions_panel.IsShown():
+        if items == getattr(self, "_action_items", None) and self._msg_actions_panel.IsShown() == bool(items):
             return
         self._action_items = items
         self._msg_actions_sizer.Clear(delete_windows=True)
@@ -781,6 +789,7 @@ class ConversationPanel(wx.Panel):
 
         # Load existing cloud draft synced from phone/other devices
         chat = self._client.chats.get(chat_id, {})
+        self._read_outbox = int(chat.get("last_read_outbox_message_id") or 0)
         if not same:
             self._input_ctrl.ChangeValue(read_draft(chat.get("draft_message")))
 
@@ -1143,14 +1152,31 @@ class ConversationPanel(wx.Panel):
             chat = self._client.chats.get(event.chat_id, {})
             mentions = int(chat.get("unread_mention_count") or 0)
             reactions = int(chat.get("unread_reaction_count") or 0)
-            self._mentions_btn.SetLabel(f"@ &Mentions ({mentions})")
-            self._reactions_btn.SetLabel(f"♥ &Reactions ({reactions})")
-            self._mentions_btn.Show(mentions > 0 and self._msg_list.IsShown())
-            self._reactions_btn.Show(reactions > 0 and self._msg_list.IsShown())
-            self.Layout()
-            self._msg_list._model._text_cache.clear()
-            for idx in range(len(self._msg_list._model.messages)):
-                self._msg_list._model.RowChanged(idx)
+            changed = False
+            for button, label, count in (
+                (self._mentions_btn, "@ &Mentions", mentions),
+                (self._reactions_btn, "♥ &Reactions", reactions),
+            ):
+                text = f"{label} ({count})"
+                if button.GetLabel() != text:
+                    button.SetLabel(text)
+                    changed = True
+                if button.Show(count > 0 and self._msg_list.IsShown()):
+                    changed = True
+            if changed:
+                self.Layout()
+
+            # Don't invalidate the focused row for unrelated chat updates.
+            last_read = int(chat.get("last_read_outbox_message_id") or 0)
+            low, high = sorted((self._read_outbox, last_read))
+            self._read_outbox = last_read
+            if low != high:
+                model = self._msg_list._model
+                for idx, message in enumerate(model.messages):
+                    mid = int(message.get("id", 0))
+                    if message.get("is_outgoing") and low < mid <= high:
+                        model._text_cache.pop(mid, None)
+                        model.RowChanged(idx)
 
     def _on_online_count(self, event: ChatOnlineCountChanged) -> None:
         if event.chat_id == self._chat_id:
@@ -1832,7 +1858,7 @@ class ConversationPanel(wx.Panel):
                 extras.append("Read" if int(msg.get("id", 0)) <= last_read else "Sent")
 
         suffix = f". {', '.join(extras)}" if extras else ""
-        prefix = "Selected. " if int(msg.get("id", 0)) in self._selected_ids else ""
+        selection = ". Selected" if int(msg.get("id", 0)) in self._selected_ids else ""
         reply_tag = ""
         if msg.get("reply_to"):
             reply_info = self._resolve_reply_info(msg)
@@ -1842,7 +1868,7 @@ class ConversationPanel(wx.Panel):
                 reply_tag = f"Reply to {reply_info['sender']}. "
             else:
                 reply_tag = "Reply. "
-        return f"{prefix}{sender_name}: {reply_tag}{body}{suffix}"
+        return f"{sender_name}: {reply_tag}{body}{suffix}{selection}"
 
     @staticmethod
     def _format_duration(seconds: int) -> str:
