@@ -60,6 +60,9 @@ def format_message_body(msg: dict[str, Any]) -> str:
         case "messageVideoNote":
             dur = int((content.get("video_note") or {}).get("duration", 0))
             return f"Video message, {format_duration(dur)}" if dur else "Video message"
+        case "messageDice":
+            value = content.get("value") or "rolling"
+            return f"Dice {content.get('emoji', '')} — {value}"
         case "messageCall":
             return format_call_summary(content, is_outgoing=bool(msg.get("is_outgoing", False)))
         case "messagePhoto":

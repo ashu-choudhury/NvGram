@@ -68,6 +68,7 @@ class MessageService:
         schedule_date: int = 0,
         disable_notification: bool = False,
         entities: list[dict[str, Any]] | None = None,
+        when_online: bool = False,
     ) -> dict[str, Any]:
         formatted: dict[str, Any] = {"@type": "formattedText", "text": text}
         if entities:
@@ -93,9 +94,21 @@ class MessageService:
                     "position": 0,
                 }
             payload["reply_to"] = reply_to
-        if opts := self._build_send_options(schedule_date, disable_notification):
+        if schedule_date and when_online:
+            raise ValueError("Choose a date or online delivery.")
+        opts = self._build_send_options(schedule_date, disable_notification)
+        if when_online:
+            opts = {"@type": "messageSendOptions", "disable_notification": disable_notification,
+                    "scheduling_state": {"@type": "messageSchedulingStateSendWhenOnline"}}
+        if opts:
             payload["options"] = opts
         return await self._gateway.request(payload)
+
+    async def send_dice(self, chat_id: int, emoji: str, thread: int = 0):
+        return await self._gateway.request({
+            "@type": "sendMessage", "chat_id": chat_id, "topic_id": self._topic(thread),
+            "input_message_content": {"@type": "inputMessageDice", "emoji": emoji, "clear_draft": False}
+        })
 
     async def _send_media_file(
         self,

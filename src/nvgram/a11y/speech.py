@@ -47,15 +47,15 @@ class SpeechService:
 
             proxy = Gio.DBusProxy.new_for_bus_sync(
                 Gio.BusType.SESSION,
-                Gio.DBusProxyFlags.DO_NOT_LOAD_PROPERTIES,
+                Gio.DBusProxyFlags.DO_NOT_LOAD_PROPERTIES | Gio.DBusProxyFlags.DO_NOT_AUTO_START,
                 None,
                 "org.gnome.Orca.Service",
                 "/org/gnome/Orca/Service",
                 "org.gnome.Orca.Service",
                 None,
             )
-            if proxy.get_name_owner() is not None:
-                self._orca_proxy = proxy
+            # Keep tracking the service if Linda starts after NVGram or restarts.
+            self._orca_proxy = proxy
         except Exception:
             logger.debug("org.gnome.Orca.Service not available on session bus", exc_info=True)
             self._orca_proxy = None

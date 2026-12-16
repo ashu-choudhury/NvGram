@@ -45,7 +45,7 @@ def build_launch_command(executable: str | None = None) -> str:
         return f'"{executable}"'
     if getattr(sys, "frozen", False):
         return f'"{sys.executable}"'
-    nvgram_bin = shutil.which("nvgram")
+    nvgram_bin = os.environ.get("NVGRAM_LINUX_LAUNCHER") or shutil.which("nvgram")
     if nvgram_bin:
         return f'"{nvgram_bin}"'
     return f'"{sys.executable}" -m nvgram'
@@ -151,6 +151,9 @@ def is_tg_protocol_registered(desktop_dir: Path | None = None) -> bool:
     return False
 
 
+CALL_ACTIONS = ("answer", "decline", "mute", "unmute", "hangup", "status", "focus")
+
+
 class SingleInstanceBridge:
     """Local IPC bridge so secondary launches forward tg:// / t.me URLs to the running app."""
 
@@ -160,9 +163,11 @@ class SingleInstanceBridge:
         self._port_path = data_dir / "nvgram.port"
         self._server: asyncio.AbstractServer | None = None
 
-    def try_send(self, urls: list[str], *, focus: bool = True, timeout: float = 1.0) -> bool:
+    def try_send(self, urls: list[str], *, focus: bool = True, timeout: float = 1.0, action: str = "") -> bool:
         """Forward *urls* to an already-running instance. Returns True if delivered."""
-        payload = json.dumps({"urls": urls, "focus": focus}).encode("utf-8") + b"\n"
+        if action and (not sys.platform.startswith("linux") or action not in CALL_ACTIONS):
+            return False
+        payload = json.dumps({"urls": urls, "focus": focus, "action": action}).encode("utf-8") + b"\n"
 
         if os.name != "nt":
             if not self._sock_path.exists():
@@ -174,7 +179,6 @@ class SingleInstanceBridge:
                     sock.sendall(payload)
                 return True
             except OSError:
-                self._sock_path.unlink(missing_ok=True)
                 return False
 
         if not self._port_path.exists():
@@ -192,7 +196,10 @@ class SingleInstanceBridge:
             self._port_path.unlink(missing_ok=True)
             return False
 
-    async def start_server(self, on_message: Callable[[list[str], bool], None]) -> None:
+    async def start_server(
+        self, on_message: Callable[[list[str], bool], None],
+        on_action: Callable[[str], None] | None = None,
+    ) -> None:
         """Start listening on the local IPC endpoint for incoming URLs."""
         self._data_dir.mkdir(parents=True, exist_ok=True)
 
@@ -203,6 +210,11 @@ class SingleInstanceBridge:
                 raw = await asyncio.wait_for(reader.readline(), timeout=2.0)
                 if raw:
                     data = json.loads(raw.decode("utf-8"))
+                    action = data.get("action")
+                    if action:
+                        if sys.platform.startswith("linux") and on_action and action in CALL_ACTIONS:
+                            on_action(action)
+                        return
                     urls = [
                         str(u).strip()
                         for u in data.get("urls", ())
@@ -221,7 +233,11 @@ class SingleInstanceBridge:
 
         if os.name != "nt":
             self._sock_path.unlink(missing_ok=True)
-            self._server = await asyncio.start_unix_server(_handle_client, path=str(self._sock_path))
+            self._server = await asyncio.start_unix_server(
+                _handle_client, path=str(self._sock_path), start_serving=False
+            )
+            self._sock_path.chmod(0o600)
+            await self._server.start_serving()
         else:
             self._port_path.unlink(missing_ok=True)
             self._server = await asyncio.start_server(_handle_client, "127.0.0.1", 0)

@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-import keyring
+from unittest.mock import Mock
 import pytest
 
 from nvgram.core.credentials import ApiCredentials, CredentialStore
@@ -17,14 +17,13 @@ from nvgram.core.events import (
     AuthStage,
     AuthStateChanged,
     CallStateChanged,
-    ChatUpdated,
     NewMessageReceived,
     SecretChatUpdated,
     UserStatusChanged,
     MessageSendFailed,
     MessageSendSucceeded,
 )
-from nvgram.core.tdlib_gateway import TDLibError, TDLibGateway
+from nvgram.core.tdlib_gateway import TDLibGateway
 from nvgram.services.auth_service import AuthService
 from nvgram.services.client_service import ClientService
 
@@ -79,14 +78,10 @@ class FakeTdTransport:
 
 @pytest.mark.asyncio
 async def test_auth_flow_and_client_updates(tmp_path: Path, monkeypatch) -> None:
-    mem: dict[tuple[str, str], str] = {}
-    monkeypatch.setattr(keyring, "get_password", lambda s, u: mem.get((s, u)))
-    monkeypatch.setattr(keyring, "set_password", lambda s, u, p: mem.__setitem__((s, u), p))
-    monkeypatch.setattr(
-        keyring,
-        "delete_password",
-        lambda s, u: mem.pop((s, u), None),
-    )
+    vault = Mock()
+    vault.get.return_value = None
+    vault.set.side_effect = lambda creds: setattr(vault.get, "return_value", creds)
+    monkeypatch.setattr(CredentialStore, "_get_native_vault", lambda self: vault)
 
     bus = EventBus()
     transport = FakeTdTransport()

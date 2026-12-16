@@ -26,6 +26,7 @@ class GroupCallDialog(wx.Frame):
         client: ClientService,
         run_async: Callable[[Any], None],
         on_closed: Callable[[int], Any] | None = None,
+        on_audio: Callable[..., None] | None = None,
     ) -> None:
         title = client.chats.get(chat_id, {}).get("title", f"Chat {chat_id}")
         super().__init__(None, title=f"Voice Chat — {title}", size=(500, 390))
@@ -36,12 +37,15 @@ class GroupCallDialog(wx.Frame):
         self._client = client
         self._run_async = run_async
         self._on_closed = on_closed
+        self._ending = False
+        self._closing = False
 
         panel = wx.Panel(self)
         root = wx.BoxSizer(wx.VERTICAL)
         self._status = wx.StaticText(panel, label="Connected to Group Voice Chat")
         root.Add(self._status, 0, wx.ALL | wx.EXPAND, 10)
 
+        self._participant_keys: list[int] = []
         self._list = wx.ListBox(panel)
         self._list.SetName("Voice Chat Participants")
         root.Add(self._list, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 10)
@@ -54,6 +58,10 @@ class GroupCallDialog(wx.Frame):
         for b in (self._mute_btn, self._hand_btn, self._leave_btn, self._end_btn):
             row.Add(b, 1, wx.RIGHT, 6)
         root.Add(row, 0, wx.ALL | wx.EXPAND, 10)
+        if on_audio:
+            audio = wx.Button(panel, label="Noise &filters and diagnostics…")
+            audio.Bind(wx.EVT_BUTTON, on_audio)
+            root.Add(audio, 0, wx.ALL, 8)
         panel.SetSizer(root)
         self.Centre()
 
@@ -68,7 +76,14 @@ class GroupCallDialog(wx.Frame):
         self._refresh_participants()
 
     def _on_close(self, event: wx.CloseEvent) -> None:
+        if self._closing:
+            event.Skip()
+            return
+        self._closing = True
         self._unsub()
+        if self._gc_id in self._calls.group_calls:
+            action = self._calls.end_group_call if self._ending else self._calls.leave_group_call
+            self._run_async(action(self._gc_id))
         cb = self._on_closed
         self._on_closed = None
         if cb is not None:
@@ -76,16 +91,19 @@ class GroupCallDialog(wx.Frame):
         event.Skip()
 
     def _on_participants_updated(self, event: GroupCallParticipantsUpdated) -> None:
-        if event.group_call_id == self._gc_id:
+        if not self._closing and event.group_call_id == self._gc_id:
             self._refresh_participants()
 
     def _refresh_participants(self) -> None:
         sess = self._calls.group_calls.get(self._gc_id)
-        self._list.Clear()
         if sess is None:
             return
         self._mute_btn.SetLabel("&Unmute" if sess.is_muted else "M&ute")
-        for p in sess.participants.values():
+        index = self._list.GetSelection()
+        selected = self._participant_keys[index] if 0 <= index < len(self._participant_keys) else None
+        participants = sess.participants.copy()
+        labels = []
+        for p in participants.values():
             pid = p.get("participant_id", {})
             name = "Participant"
             if pid.get("@type") == "messageSenderUser":
@@ -99,29 +117,50 @@ class GroupCallDialog(wx.Frame):
             if p.get("is_hand_raised"):
                 flags.append("Hand Raised")
             label = f"{name} — {', '.join(flags)}" if flags else name
-            self._list.Append(label)
+            labels.append(label)
+        keys = list(participants)
+        if keys != self._participant_keys:
+            self._participant_keys = keys
+            self._list.Set(labels)
+            if selected in participants:
+                self._list.SetSelection(keys.index(selected))
+            elif labels and index >= 0:
+                self._list.SetSelection(min(index, len(labels) - 1))
+        else:
+            for row, label in enumerate(labels):
+                if self._list.GetString(row) != label:
+                    self._list.SetString(row, label)
 
     def _on_toggle_mute(self, _e: wx.CommandEvent) -> None:
         sess = self._calls.group_calls.get(self._gc_id)
         if sess is None:
             return
-        new_muted = not sess.is_muted
-        self._run_async(self._calls.toggle_group_call_mute(self._gc_id, new_muted))
-        self._mute_btn.SetLabel("&Unmute" if new_muted else "M&ute")
-        self._run_async(
-            self._bus.publish(
-                SpeechAnnounceRequested("Muted" if new_muted else "Unmuted", True)
-            )
-        )
+        self._mute_btn.Disable()
+        future = self._run_async(self._calls.toggle_group_call_mute(self._gc_id, not sess.is_muted))
+        future.add_done_callback(lambda f: wx.CallAfter(self._mute_finished, f))
+
+    def _mute_finished(self, future):
+        if not self or self._closing:
+            return
+        self._mute_btn.Enable()
+        self._refresh_participants()
+        try:
+            future.result()
+        except Exception:
+            self._status.SetLabel("Could not change group mute. Check your permissions.")
+        else:
+            self._status.SetLabel("Connected to Group Voice Chat")
 
     def _on_raise_hand(self, _e: wx.CommandEvent) -> None:
         self._run_async(self._calls.raise_hand(self._gc_id))
         self._run_async(self._bus.publish(SpeechAnnounceRequested("Hand raised", True)))
 
     def _on_leave(self, _e: wx.CommandEvent) -> None:
-        self._run_async(self._calls.leave_group_call(self._gc_id))
         self.Close()
 
     def _on_end(self, _e: wx.CommandEvent) -> None:
-        self._run_async(self._calls.end_group_call(self._gc_id))
+        if wx.MessageBox("End the voice chat for everyone?", "End voice chat",
+                         wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION, self) != wx.YES:
+            return
+        self._ending = True
         self.Close()

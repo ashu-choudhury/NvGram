@@ -11,6 +11,9 @@ import wx
 import wx.adv
 import wx.dataview as dv
 
+from nvgram import APP_TITLE
+from nvgram.ui.integrated import Integrated
+from nvgram.ui.update_ui import UpdateUI
 from nvgram.core.event_bus import EventBus
 from nvgram.core.events import (
     CallStateChanged,
@@ -30,11 +33,14 @@ from nvgram.services.message_service import MessageService
 from nvgram.services.secret_chat_service import SecretChatService
 from nvgram.services.settings_service import SettingsService
 from nvgram.ui.call_dialog import CallDialog
+from nvgram.ui.shortcut_help import ShortcutHelp
+from nvgram.ui.starred import StarredDialog
+from nvgram.ui.call_tools import CallAudioDialog, CallHistory
 from nvgram.ui.chat_panel import ConversationPanel
 from nvgram.ui.contacts_dialog import ContactsDialog
 from nvgram.ui.folder_dialog import FolderManagerDialog, extract_folder_title
 from nvgram.ui.group_call_dialog import GroupCallDialog
-from nvgram.ui.message_formatting import format_chat_last_message, format_message_preview
+from nvgram.ui.message_formatting import format_chat_last_message
 from nvgram.ui.settings_dialog import SettingsDialog
 from nvgram.ui.topics_panel import TopicsDialog
 
@@ -145,8 +151,9 @@ class MainFrame(wx.Frame):
         audio_svc: AudioService,
         run_async: Callable[[Any], None],
         link_svc: LinkService | None = None,
+        apply_preferences: Callable[[], None] | None = None,
     ) -> None:
-        super().__init__(None, title="NVGram", size=(860, 620))
+        super().__init__(None, title=APP_TITLE, size=(860, 620))
         self._bus = bus
         self._client = client
         self._auth_svc = auth_svc
@@ -154,6 +161,7 @@ class MainFrame(wx.Frame):
         self._msg_svc = msg_svc
         self._secret_svc = secret_svc
         self._settings_svc = settings_svc
+        self._apply_preferences = apply_preferences
         self._call_svc = call_svc
         self._link_svc = link_svc
         self._run_async = run_async
@@ -167,10 +175,12 @@ class MainFrame(wx.Frame):
         self._search_rows: list[_ChatRow] = []
         self._started_at: float = time.time()
         self._last_notif_at: float = 0.0
+        self._dialing = False
         self._call_dialogs: dict[int, CallDialog] = {}
         self._group_call_dialogs: dict[int, GroupCallDialog] = {}
 
         self._build_menu()
+        self.CreateStatusBar()
 
         self._container = wx.Panel(self)
         self._root_sizer = wx.BoxSizer(wx.VERTICAL)
@@ -218,6 +228,8 @@ class MainFrame(wx.Frame):
             audio_svc=audio_svc,
             run_async=run_async,
             on_back=self._show_chat_list,
+            preferences=settings_svc.prefs,
+            on_start_call=self._start_voice_call,
             on_open_chat=self.open_chat_by_id,
         )
         self._conv_panel.Hide()
@@ -249,6 +261,7 @@ class MainFrame(wx.Frame):
         self.Bind(wx.EVT_ACTIVATE, self._on_activate)
         self.Bind(wx.EVT_CLOSE, self._on_close)
 
+        self.integrated = Integrated(self)
         self._rebuild_folder_choices()
         self._refresh_chats()
         self._run_async(self._load_initial_lists())
@@ -266,6 +279,10 @@ class MainFrame(wx.Frame):
         file_menu = wx.Menu()
         contacts_item = file_menu.Append(wx.ID_ANY, "&Contacts...\tCtrl+N")
         saved_item = file_menu.Append(wx.ID_ANY, "&Saved Messages\tCtrl+Shift+S")
+        star = file_menu.Append(wx.ID_ANY, "Star or unstar selected message\tCtrl+Shift+B")
+        starred = file_menu.Append(wx.ID_ANY, "Starred messages…\tCtrl+Alt+B")
+        self.Bind(wx.EVT_MENU, self._toggle_star, star)
+        self.Bind(wx.EVT_MENU, self._show_stars, starred)
         new_group_item = file_menu.Append(wx.ID_ANY, "New &Group...")
         new_channel_item = file_menu.Append(wx.ID_ANY, "New &Channel...")
         join_link_item = file_menu.Append(wx.ID_ANY, "&Join via Invite Link...")
@@ -276,6 +293,17 @@ class MainFrame(wx.Frame):
         logout_item = file_menu.Append(wx.ID_ANY, "&Log Out")
         exit_item = file_menu.Append(wx.ID_EXIT, "E&xit\tCtrl+Q")
         menubar.Append(file_menu, "&File")
+        calls = wx.Menu()
+        history = calls.Append(wx.ID_ANY, "Call &history…\tCtrl+Shift+H")
+        audio = calls.Append(wx.ID_ANY, "Call &audio and diagnostics…\tCtrl+Alt+D")
+        menubar.Append(calls, "&Calls")
+        self.Bind(wx.EVT_MENU, self._show_history, history)
+        self.Bind(wx.EVT_MENU, self._show_audio, audio)
+        help_menu = wx.Menu()
+        shortcuts = help_menu.Append(wx.ID_ANY, "&Keyboard shortcuts…\tF1")
+        self.Bind(wx.EVT_MENU, self._show_shortcuts, shortcuts)
+        self.updates = UpdateUI(self, help_menu)
+        menubar.Append(help_menu, "&Help")
         self.SetMenuBar(menubar)
 
         self.Bind(wx.EVT_MENU, self._on_open_contacts, contacts_item)
@@ -289,16 +317,81 @@ class MainFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, lambda _e: self._run_async(self._auth_svc.logout()), logout_item)
         self.Bind(wx.EVT_MENU, lambda _e: self.Close(), exit_item)
 
+    def _show_shortcuts(self, event):
+        with ShortcutHelp(self) as dlg:
+            dlg.ShowModal()
+
+    def call_action(self, action: str) -> None:
+        candidates = []
+        for cid, window in self._call_dialogs.copy().items():
+            session = self._call_svc.calls.get(cid)
+            if not session or not window:
+                continue
+            if action in ("answer", "decline"):
+                if session.is_outgoing or session.state != "callStatePending":
+                    continue
+            elif action not in ("focus", "status") and cid != self._call_svc.active_call_id:
+                continue
+            candidates.append(window)
+        if len(candidates) != 1:
+            text = "Choose a call window." if candidates else "No matching private call."
+            self._bus.publish_soon(SpeechAnnounceRequested(text, True))
+            return
+        candidates[0].perform_action(action)
+
+    def _toggle_star(self, event):
+        account = int(self._client.options.get("my_id") or 0)
+        panel = self._conv_panel
+        cid = panel._chat_id
+        msg = panel._msg_list.get_selected_message() if panel.IsShown() else None
+        kind = self._client.chats.get(cid, {}).get("type", {}).get("@type")
+        if not account or not cid or not msg or msg.get("id", 0) <= 0:
+            text = "Select a message in an open chat first."
+        elif kind == "chatTypeSecret" or msg.get("self_destruct_type") or msg.get("sending_state"):
+            text = "This message cannot be starred."
+        else:
+            target = (cid, msg["id"])
+            enabled = target not in self._settings_svc.stars(account)
+            try:
+                self._settings_svc.set_star(account, target, enabled)
+                text = "Message starred on this device." if enabled else "Star removed."
+            except OSError:
+                text = "Could not save starred messages."
+        self.SetStatusText(text)
+        self._bus.publish_soon(SpeechAnnounceRequested(text, True))
+
+    def _show_stars(self, event):
+        account = int(self._client.options.get("my_id") or 0)
+        if not account:
+            return
+        with StarredDialog(self, account) as dlg:
+            if dlg.ShowModal() == wx.ID_OK and dlg.target:
+                cid, mid = dlg.target
+                self.open_chat_by_id(cid, message_id=mid)
+
+    def _show_history(self, event):
+        CallHistory(self).Show()
+
+    def _show_audio(self, event=None):
+        with CallAudioDialog(self, self._call_svc, self._settings_svc, self._bus) as dlg:
+            dlg.ShowModal()
+
     def _on_activate(self, event: wx.ActivateEvent) -> None:
         self._run_async(self._chat_svc.set_online(event.GetActive()))
         event.Skip()
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
+        if self._conv_panel.IsShown() and event.GetModifiers() == wx.MOD_ALT and ord("1") <= code <= ord("9"):
+            self.integrated.review(code - ord("0"))
+            return
+        if code == wx.WXK_ESCAPE and self._conv_panel.IsShown() and self._conv_panel._reply_to_id:
+            self._conv_panel._cancel_reply()
+            return
         if code == wx.WXK_ESCAPE and self._conv_panel.IsShown():
             self._show_chat_list()
             return
-        if event.ControlDown() and code in (ord("K"), ord("F")):
+        if event.GetModifiers() == wx.MOD_CONTROL and code in (ord("K"), ord("F")):
             # Search is reachable from a conversation too: a keyboard-only user
             # should not have to back out to the chat list first.
             if self._conv_panel.IsShown():
@@ -306,7 +399,7 @@ class MainFrame(wx.Frame):
             self._search_ctrl.SetFocus()
             self._search_ctrl.SelectAll()
             return
-        if self._chats_panel.IsShown() and event.ControlDown():
+        if self._chats_panel.IsShown() and event.GetModifiers() == wx.MOD_CONTROL:
             if ord("1") <= code <= ord("9"):
                 idx = code - ord("1")
                 if idx < len(self._folder_choices):
@@ -316,6 +409,7 @@ class MainFrame(wx.Frame):
         event.Skip()
 
     def _on_close(self, event: wx.CloseEvent) -> None:
+        self.integrated.timer.Stop()
         if self._refresh_timer is not None and self._refresh_timer.IsRunning():
             self._refresh_timer.Stop()
         if self._search_timer is not None and self._search_timer.IsRunning():
@@ -368,7 +462,7 @@ class MainFrame(wx.Frame):
 
     def _start_voice_call(self, chat_id: int, is_private: bool, ctype: dict[str, Any]) -> None:
         """Start a 1-on-1 audio call, or create/join this chat's voice chat."""
-        if self._call_svc.calls or self._call_svc.group_calls:
+        if self._dialing or self._call_svc.calls or self._call_svc.group_calls:
             self._bus.publish_soon(
                 SpeechAnnounceRequested("A call is already in progress. End it first.", True)
             )
@@ -377,14 +471,14 @@ class MainFrame(wx.Frame):
                     existing.Raise()
                     break
             return
+        self._dialing = True
         if is_private:
-            self._run_async(
-                self._call_svc.start_call(int(ctype.get("user_id", 0)), is_video=False)
-            )
+            future = self._run_async(self._call_svc.start_call(int(ctype["user_id"])))
+            future.add_done_callback(lambda f: wx.CallAfter(self._on_voice_chat_ready, chat_id, None, f))
             return
         video_chat = self._client.chats.get(chat_id, {}).get("video_chat") or {}
         gc_id = int(video_chat.get("group_call_id", 0) or 0)
-        if gc_id and video_chat.get("has_participants"):
+        if gc_id:
             coro = self._call_svc.join_group_call(chat_id, gc_id)
             known_id = gc_id
         else:
@@ -398,10 +492,18 @@ class MainFrame(wx.Frame):
                 )
             )
 
-    def _on_voice_chat_ready(self, chat_id: int, group_call_id: int, fut: Any) -> None:
+    def _on_voice_chat_ready(self, chat_id: int, group_call_id: int | None, fut: Any) -> None:
+        if not self:
+            return
+        self._dialing = False
         try:
             result = fut.result()
-        except Exception:
+        except Exception as exc:
+            message = f"Could not place call. {exc}"
+            self._bus.publish_soon(SpeechAnnounceRequested(message, True))
+            wx.MessageBox(message, "Call failed", wx.OK | wx.ICON_ERROR, self)
+            return
+        if group_call_id is None:
             return
         gc_id = group_call_id or int(result or 0)
         if gc_id:
@@ -420,6 +522,7 @@ class MainFrame(wx.Frame):
             self._call_svc,
             self._client,
             self._run_async,
+            on_audio=self._show_audio,
             on_closed=lambda gid: self._group_call_dialogs.pop(gid, None),
         )
         self._group_call_dialogs[group_call_id] = dlg
@@ -438,6 +541,7 @@ class MainFrame(wx.Frame):
                 self._client,
                 self._run_async,
                 call_id=event.call_id,
+                on_audio=self._show_audio,
                 on_closed=lambda cid: self._call_dialogs.pop(cid, None),
             )
             self._call_dialogs[event.call_id] = dlg
@@ -458,6 +562,8 @@ class MainFrame(wx.Frame):
 
     def _on_new_message_notify(self, event: NewMessageReceived) -> None:
         msg = event.message
+        if time.time() < self._settings_svc.prefs.quiet_until:
+            return
         if msg.get("is_outgoing", False):
             return
         msg_date = int(msg.get("date", 0))
@@ -466,14 +572,17 @@ class MainFrame(wx.Frame):
         chat = self._client.chats.get(event.chat_id, {})
         if int(chat.get("notification_settings", {}).get("mute_for", 0)) > 0:
             return
-        if self.IsActive() and self._conv_panel.IsShown() and self._conv_panel._chat_id == event.chat_id:
-            return
+        reading = self.IsActive() and self._conv_panel.IsShown() and self._conv_panel._chat_id == event.chat_id
         now = time.monotonic()
         if now - self._last_notif_at < 1.5:
             return
         self._last_notif_at = now
         title = chat.get("title", "New Message")
-        body = self._format_last_message(msg) or "New message"
+        body = "New message" if self._settings_svc.prefs.private_previews else (self._format_last_message(msg) or "New message")
+        if self._settings_svc.prefs.announce_incoming_messages and self.IsActive():
+            self._bus.publish_soon(SpeechAnnounceRequested(f"{title}. {body}", False))
+        if reading:
+            return
         try:
             notif = wx.adv.NotificationMessage(title=title, message=body, parent=self)
             notif.Show(timeout=wx.adv.NotificationMessage.Timeout_Auto)
@@ -511,7 +620,7 @@ class MainFrame(wx.Frame):
                 parts.append(f"{unread} unread")
             elif marked_unread:
                 parts.append("unread")
-            if preview:
+            if preview and not self._settings_svc.prefs.private_previews:
                 parts.append(preview)
             rows.append(_ChatRow(kind="chat", chat_id=cid, label=" — ".join(parts)))
 
@@ -526,7 +635,7 @@ class MainFrame(wx.Frame):
         self._current_list = list_type
         self._current_folder_id = folder_id
         self._back_main_btn.Show(list_type == "chatListArchive")
-        title = "NVGram — Archived Chats" if list_type == "chatListArchive" else "NVGram"
+        title = APP_TITLE + (" — Archived Chats" if list_type == "chatListArchive" else "")
         self.SetTitle(title)
         self._chats_panel.Layout()
         if list_type == "chatListFolder" and folder_id:
@@ -804,6 +913,7 @@ class MainFrame(wx.Frame):
                 dlg.ShowModal()
                 dlg.Destroy()
                 return
+        self.integrated.remember(chat_id)
         self._chats_panel.Hide()
         self._conv_panel.Show()
         self._container.Layout()
@@ -940,5 +1050,6 @@ class MainFrame(wx.Frame):
 
     def _on_open_settings(self, _event: wx.Event) -> None:
         dlg = SettingsDialog(self, self._settings_svc, self._chat_svc, self._run_async)
-        dlg.ShowModal()
+        if dlg.ShowModal() == wx.ID_OK and self._apply_preferences:
+            self._apply_preferences()
         dlg.Destroy()

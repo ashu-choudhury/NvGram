@@ -13,6 +13,17 @@ from nvgram.core.tdlib_gateway import TDLibGateway
 class AppPreferences(msgspec.Struct):
     """Local accessibility and UI preferences persisted as JSON."""
 
+    check_updates: bool = False
+    quiet_until: int = 0
+    private_previews: bool = False
+    ctrl_enter: bool = False
+    zoom: int = 0
+    favorites: dict[str, list[int]] = msgspec.field(default_factory=dict)
+    templates: dict[str, list[str]] = msgspec.field(default_factory=dict)
+    reminders: dict[str, list[tuple[int, int, int]]] = msgspec.field(default_factory=dict)
+    starred: dict[str, list[tuple[int, int]]] = msgspec.field(default_factory=dict)
+    mic_noise_level: int = 2
+    speaker_noise_level: int = 1
     speech_enabled: bool = True
     earcons_enabled: bool = True
     announce_incoming_messages: bool = True
@@ -38,7 +49,33 @@ class SettingsService:
 
     def save_prefs(self) -> None:
         self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
-        self._prefs_path.write_bytes(msgspec.json.encode(self.prefs))
+        from tempfile import NamedTemporaryFile
+
+        with NamedTemporaryFile(dir=self._prefs_path.parent, delete=False) as tmp:
+            path = Path(tmp.name)
+            try:
+                tmp.write(msgspec.json.encode(self.prefs))
+                tmp.close()
+                path.replace(self._prefs_path)
+            finally:
+                path.unlink(missing_ok=True)
+
+    def stars(self, account: int) -> list[tuple[int, int]]:
+        return list(self.prefs.starred.get(str(account), []))
+
+    def set_star(self, account: int, target: tuple[int, int], enabled: bool) -> None:
+        if account <= 0 or not target[0] or target[1] <= 0:
+            raise ValueError("Invalid message reference")
+        old = self.prefs.starred
+        rows = [row for row in self.stars(account) if row != target]
+        if enabled:
+            rows.insert(0, target)
+        self.prefs.starred = {**old, str(account): rows}
+        try:
+            self.save_prefs()
+        except OSError:
+            self.prefs.starred = old
+            raise
 
     # --- Privacy & Security ---
 

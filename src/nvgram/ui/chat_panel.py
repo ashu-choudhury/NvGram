@@ -15,6 +15,7 @@ import wx
 import wx.adv
 import wx.dataview as dv
 
+from nvgram.services.integrated import draft_text as read_draft
 from nvgram.core.event_bus import EventBus
 from nvgram.core.events import (
     ChatActionUpdated,
@@ -43,7 +44,6 @@ from nvgram.services.secret_chat_service import SecretChatService
 from nvgram.ui.bot_keyboard_dialog import BotKeyboardDialog
 from nvgram.ui.forward_dialog import ForwardDialog, ForwardTarget
 from nvgram.ui.gif_dialog import GifDialog
-from nvgram.ui.group_call_dialog import GroupCallDialog
 from nvgram.ui.group_manage_dialog import GroupManageDialog, PinnedMessagesDialog
 from nvgram.ui.message_formatting import (
     format_call_summary,
@@ -313,6 +313,10 @@ class _VirtualMessageList(dv.DataViewCtrl):
         if self._suppress_select_event:
             event.Skip()
             return
+        self._notify_selection()
+        event.Skip()
+
+    def _notify_selection(self) -> None:
         idx = self.get_selected_index()
         if idx == 0 and self._model.messages:
             self._on_reach_top()
@@ -322,7 +326,6 @@ class _VirtualMessageList(dv.DataViewCtrl):
                 self._on_message_viewed(mid)
         if self._on_message_selected is not None:
             self._on_message_selected(self.get_selected_raw_message())
-        event.Skip()
 
     def set_messages(
         self,
@@ -373,6 +376,8 @@ class ConversationPanel(wx.Panel):
         run_async: Callable[[Any], None],
         on_back: Callable[[], None],
         on_open_chat: Callable[[int], None] | None = None,
+        preferences: Any = None,
+        on_start_call: Callable[[int, bool, dict[str, Any]], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._bus = bus
@@ -380,11 +385,13 @@ class ConversationPanel(wx.Panel):
         self._chat_svc = chat_svc
         self._msg_svc = msg_svc
         self._secret_svc = secret_svc
-        self._call_svc = call_svc
+        self._on_start_call = on_start_call
         self._audio_svc = audio_svc
         self._run_async = run_async
         self._on_back = on_back
         self._on_open_chat = on_open_chat
+        self._preferences = preferences
+        self.jump_history: list[int] = []
         self._chat_id: int | None = None
         self._reply_to_id: int = 0
         self._reply_quote: str = ""
@@ -489,7 +496,7 @@ class ConversationPanel(wx.Panel):
         # 3. Composer (Label + Input Box + Attach + More + Voice Message + Send)
         composer = wx.BoxSizer(wx.HORIZONTAL)
         self._msg_label = wx.StaticText(self, label="&Message:")
-        self._input_ctrl = wx.TextCtrl(self, style=wx.TE_PROCESS_ENTER)
+        self._input_ctrl = wx.TextCtrl(self, style=wx.TE_MULTILINE, size=(-1, 58))
         self._input_ctrl.SetName("Message")
         self._input_ctrl.SetHint("Type a message...")
         self._attach_btn = wx.Button(self, label="&Attach")
@@ -524,7 +531,6 @@ class ConversationPanel(wx.Panel):
         self._more_btn.Bind(wx.EVT_BUTTON, self._on_composer_more)
         self._voice_msg_btn.Bind(wx.EVT_BUTTON, self._on_toggle_voice_record)
         self._send_btn.Bind(wx.EVT_BUTTON, self._on_send)
-        self._input_ctrl.Bind(wx.EVT_TEXT_ENTER, self._on_send)
         self._input_ctrl.Bind(wx.EVT_TEXT, self._on_input_text)
         self._input_ctrl.Bind(wx.EVT_KEY_DOWN, self._on_input_key)
 
@@ -668,6 +674,10 @@ class ConversationPanel(wx.Panel):
             await self._bus.publish(SpeechAnnounceRequested(f"Button error: {err}", True))
 
     def close_current_chat(self) -> None:
+        self.jump_history.clear()
+        self._inline_seq += 1
+        if self._inline_timer and self._inline_timer.IsRunning():
+            self._inline_timer.Stop()
         if self._draft_timer is not None and self._draft_timer.IsRunning():
             self._draft_timer.Stop()
         if self._chat_id is not None:
@@ -690,6 +700,12 @@ class ConversationPanel(wx.Panel):
                 if int(m.get("id", -1)) == message_id:
                     self._focus_message_row(idx)
                     return
+        same = self._chat_id == chat_id and self._message_thread_id == message_thread_id
+        if self._chat_id is not None and not same:
+            self.close_current_chat()
+        if same and message_id:
+            self._run_async(self._load_chat(chat_id, target_message_id=message_id))
+            return
         self._chat_id = chat_id
         self._message_thread_id = message_thread_id
         self._reply_to_id = 0
@@ -708,17 +724,8 @@ class ConversationPanel(wx.Panel):
 
         # Load existing cloud draft synced from phone/other devices
         chat = self._client.chats.get(chat_id, {})
-        draft = chat.get("draft_message")
-        draft_text = (
-            draft.get("input_message_text", {}).get("text", {}).get("text", "")
-            if isinstance(draft, dict)
-            else ""
-        )
-        self._updating_draft_from_remote = True
-        try:
-            self._input_ctrl.SetValue(draft_text)
-        finally:
-            self._updating_draft_from_remote = False
+        if not same:
+            self._input_ctrl.ChangeValue(read_draft(chat.get("draft_message")))
 
         self._update_header()
         can_join, is_channel, title = self._can_join_current_chat()
@@ -903,6 +910,8 @@ class ConversationPanel(wx.Panel):
 
     def _apply_older(self, chat_id: int, older: list[dict[str, Any]]) -> None:
         if chat_id == self._chat_id and older:
+            present = {m["id"] for m in self._msg_list._model.messages}
+            older = [m for m in older if m["id"] not in present]
             self._msg_list.prepend_messages(older)
             self._prefetch_missing_replies(older)
 
@@ -1074,6 +1083,14 @@ class ConversationPanel(wx.Panel):
 
     def _on_chat_updated(self, event: ChatUpdated) -> None:
         if event.chat_id == self._chat_id:
+            chat = self._client.chats.get(event.chat_id, {})
+            mentions = int(chat.get("unread_mention_count") or 0)
+            reactions = int(chat.get("unread_reaction_count") or 0)
+            self._mentions_btn.SetLabel(f"@ &Mentions ({mentions})")
+            self._reactions_btn.SetLabel(f"♥ &Reactions ({reactions})")
+            self._mentions_btn.Show(mentions > 0 and self._msg_list.IsShown())
+            self._reactions_btn.Show(reactions > 0 and self._msg_list.IsShown())
+            self.Layout()
             self._msg_list._model._text_cache.clear()
             for idx in range(len(self._msg_list._model.messages)):
                 self._msg_list._model.RowChanged(idx)
@@ -1085,12 +1102,17 @@ class ConversationPanel(wx.Panel):
     def _on_chat_action(self, event: ChatActionUpdated) -> None:
         if event.chat_id != self._chat_id:
             return
+        previous = self._active_action
         if not event.action_text:
             self._active_action = ""
         else:
             name = self._client.users.get(event.user_id, {}).get("first_name", "")
             self._active_action = f"{name} is {event.action_text}".strip() if name else event.action_text
         self._update_header()
+        if (self._preferences and self._preferences.announce_typing and self._active_action
+                and previous != self._active_action and self.IsShownOnScreen()
+                and self.GetTopLevelParent().IsActive()):
+            self._bus.publish_soon(SpeechAnnounceRequested(self._active_action, False))
 
     def _on_interaction_updated(self, event: MessageInteractionUpdated) -> None:
         if event.chat_id != self._chat_id:
@@ -1153,6 +1175,8 @@ class ConversationPanel(wx.Panel):
         if event.chat_id != self._chat_id:
             return
         deleted = set(event.message_ids)
+        self._selected_ids.difference_update(deleted)
+        self.jump_history = [mid for mid in self.jump_history if mid not in deleted]
         remaining = [m for m in self._msg_list._model.messages if int(m.get("id", -1)) not in deleted]
         if len(remaining) != len(self._msg_list._model.messages):
             self._msg_list.set_messages(remaining, select_last=False)
@@ -1196,6 +1220,8 @@ class ConversationPanel(wx.Panel):
     def _on_draft_updated(self, event: ChatDraftUpdated) -> None:
         if event.chat_id != self._chat_id:
             return
+        if self._draft_timer and self._draft_timer.IsRunning():
+            return
         if self._input_ctrl.GetValue() != event.draft_text:
             self._updating_draft_from_remote = True
             try:
@@ -1229,10 +1255,11 @@ class ConversationPanel(wx.Panel):
         if self._draft_timer is not None and self._draft_timer.IsRunning():
             self._draft_timer.Stop()
         cid = self._chat_id
+        reply_id = self._reply_to_id
         self._draft_timer = wx.CallLater(
             1000,
             lambda: self._run_async(
-                self._chat_svc.set_chat_draft(cid, self._input_ctrl.GetValue(), self._reply_to_id)
+                self._chat_svc.set_chat_draft(cid, val, reply_id)
             ),
         )
 
@@ -1262,6 +1289,13 @@ class ConversationPanel(wx.Panel):
 
     def _on_input_key(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+            ctrl_required = bool(self._preferences and self._preferences.ctrl_enter)
+            if event.ShiftDown() or (ctrl_required and not event.ControlDown()):
+                self._input_ctrl.WriteText("\n")
+            else:
+                self._on_send(event)
+            return
         if code == wx.WXK_TAB and event.ShiftDown() and not event.ControlDown():
             if self._reply_kb_panel.IsShown():
                 kb_children = [c for c in self._reply_kb_panel.GetChildren() if c.IsShown() and c.AcceptsFocus()]
@@ -1284,10 +1318,10 @@ class ConversationPanel(wx.Panel):
         if event.ControlDown() and code == ord("V"):
             if self._handle_clipboard_paste():
                 return
-        if event.ControlDown() and not event.ShiftDown() and code == ord("B"):
+        if event.GetModifiers() == wx.MOD_CONTROL and code == ord("B"):
             self._wrap_input_selection("**", "**")
             return
-        if event.ControlDown() and not event.ShiftDown() and code == ord("I"):
+        if event.GetModifiers() == wx.MOD_CONTROL and code == ord("I"):
             self._wrap_input_selection("__", "__")
             return
         if event.ControlDown() and event.ShiftDown() and code == ord("M"):
@@ -1845,6 +1879,14 @@ class ConversationPanel(wx.Panel):
 
     def _on_msg_list_key(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
+        # GTK may retain a stale internal cursor after a programmatic reply jump.
+        if wx.Platform == "__WXGTK__" and not event.HasAnyModifiers() and code in (wx.WXK_DOWN, wx.WXK_UP):
+            row = self._msg_list.get_selected_index()
+            target = row + (1 if code == wx.WXK_DOWN else -1)
+            if row >= 0 and 0 <= target < len(self._msg_list._model.messages):
+                self._msg_list.select_row(target)
+                self._msg_list._notify_selection()
+                return
         if code == wx.WXK_TAB and not event.ShiftDown() and not event.ControlDown():
             self._on_message_selected(self._msg_list.get_selected_raw_message())
             children = self._msg_actions_panel.GetChildren()
@@ -1884,17 +1926,17 @@ class ConversationPanel(wx.Panel):
             self._delete_selected()
         elif code == wx.WXK_F2 or (event.ControlDown() and code == ord("E")):
             self._edit_selected()
-        elif event.ControlDown() and code == ord("R"):
+        elif event.GetModifiers() == wx.MOD_CONTROL and code == ord("R"):
             self._reply_selected()
         elif event.ControlDown() and code == ord("C"):
             self._copy_selected()
-        elif event.ControlDown() and code == ord("S"):
+        elif event.GetModifiers() == wx.MOD_CONTROL and code == ord("S"):
             self._save_as_selected()
         elif event.ControlDown() and code == ord("P"):
             self._pin_selected()
         elif event.ControlDown() and event.ShiftDown() and code == ord("N"):
             self._on_open_pinned(event)
-        elif code == ord("B"):
+        elif code == ord("B") and not event.HasAnyModifiers():
             self._open_bot_buttons()
         else:
             event.Skip()
@@ -2092,10 +2134,13 @@ class ConversationPanel(wx.Panel):
         reply_chat_id = int(reply_to.get("chat_id", 0))
         self._jump_to_message_id(target_id, reply_chat_id)
 
-    def _jump_to_message_id(self, target_id: int, reply_chat_id: int = 0) -> None:
+    def _jump_to_message_id(self, target_id: int, reply_chat_id: int = 0, *, remember: bool = True) -> None:
         if self._chat_id is None or target_id <= 0:
             return
         if reply_chat_id in (0, self._chat_id):
+            origin = self._msg_list.get_selected_message()
+            if remember and origin and origin["id"] > 0 and origin["id"] != target_id:
+                self.jump_history = [*self.jump_history[-29:], origin["id"]]
             for idx, m in enumerate(self._msg_list._model.messages):
                 if int(m.get("id", -1)) == target_id:
                     self._focus_message_row(idx)
@@ -2121,11 +2166,9 @@ class ConversationPanel(wx.Panel):
     def _finish_jump_focus(self, idx: int, msg: dict[str, Any] | None) -> None:
         if not self or not self._msg_list:
             return
-        # Select the target row and move focus to _msg_list BEFORE clearing
-        # _msg_actions_panel: destroying the focused HyperlinkCtrl first causes
-        # GTK to auto-focus _msg_list while the old row is still selected.
-        self._msg_list.select_row(idx)
+        # GTK can restore its previous keyboard cursor on focus.
         self._msg_list.SetFocus()
+        self._msg_list.select_row(idx)
         self._on_message_selected(msg)
         if msg is not None:
             text = self._format_message(msg)
@@ -2647,7 +2690,7 @@ class ConversationPanel(wx.Panel):
         dlg.ShowModal()
         dlg.Destroy()
 
-    def _on_send(self, _event: wx.CommandEvent) -> None:
+    def _on_send(self, _event: wx.CommandEvent | None, *, when_online=False) -> None:
         if self._chat_id is None:
             return
         text = self._input_ctrl.GetValue().strip()
@@ -2661,7 +2704,19 @@ class ConversationPanel(wx.Panel):
         chat_id = self._chat_id
         self._cancel_reply()
         self._input_ctrl.Clear()
-        self._run_async(self._send_text_async(chat_id, text, reply_id, reply_quote, thread_id))
+        future = self._run_async(self._send_text_async(chat_id, text, reply_id, reply_quote, thread_id, when_online))
+        if future is not None:
+            future.add_done_callback(lambda f: wx.CallAfter(self._send_finished, f, chat_id, thread_id, text, when_online))
+
+    def _send_finished(self, future, cid, thread, text, online):
+        if not self or future.cancelled():
+            return
+        if future.exception():
+            if cid == self._chat_id and thread == self._message_thread_id and not self._input_ctrl.GetValue():
+                self._input_ctrl.SetValue(text)
+            wx.MessageBox(str(future.exception()), "Message not sent", wx.OK | wx.ICON_ERROR, self)
+        elif online:
+            self._bus.publish_soon(SpeechAnnounceRequested("Scheduled for next online.", True))
 
     async def _send_text_async(
         self,
@@ -2670,6 +2725,7 @@ class ConversationPanel(wx.Panel):
         reply_id: int,
         reply_quote: str,
         thread_id: int,
+        when_online: bool = False,
     ) -> None:
         send_text = text
         entities: list[dict[str, Any]] | None = None
@@ -2688,6 +2744,7 @@ class ConversationPanel(wx.Panel):
             reply_quote_text=reply_quote,
             message_thread_id=thread_id,
             entities=entities,
+            when_online=when_online,
         )
 
     def _on_open_profile(self, _event: wx.CommandEvent) -> None:
@@ -2716,7 +2773,18 @@ class ConversationPanel(wx.Panel):
 
     async def _perform_search(self, chat_id: int, query: str) -> None:
         results = await self._msg_svc.search_chat_messages(chat_id, query)
-        wx.CallAfter(self._msg_list.set_messages, list(reversed(results)), select_last=True)
+        wx.CallAfter(self._show_search_results, chat_id, results)
+
+    def _show_search_results(self, cid, results):
+        if not self or cid != self._chat_id:
+            return
+        if not results:
+            self._bus.publish_soon(SpeechAnnounceRequested("No messages found.", True))
+            return
+        labels = [self._get_sender_name(m) + " — " + format_message_body(m) for m in results]
+        with wx.SingleChoiceDialog(self, "Open a matching message", "Search results", labels) as dlg:
+            if dlg.ShowModal() == wx.ID_OK and cid == self._chat_id:
+                self._jump_to_message_id(results[dlg.GetSelection()]["id"])
 
     def _on_jump_unread_mention(self, _event: wx.CommandEvent) -> None:
         if self._chat_id is not None:
@@ -2748,39 +2816,7 @@ class ConversationPanel(wx.Panel):
     def _start_call(self) -> None:
         if self._chat_id is None or not self._chat_svc.can_start_or_join_call(self._chat_id):
             return
-        if self._call_svc.calls or self._call_svc.group_calls:
-            self._run_async(
-                self._bus.publish(
-                    SpeechAnnounceRequested(
-                        "A call is already in progress. End it before starting a new call.",
-                        True,
-                    )
-                )
-            )
-            wx.MessageBox(
-                "A call is already in progress. End it before starting a new call.",
-                "Call in Progress",
-                wx.OK | wx.ICON_INFORMATION,
-                self,
-            )
-            return
         chat = self._client.chats.get(self._chat_id, {})
         ctype = chat.get("type", {})
-        if ctype.get("@type") == "chatTypePrivate":
-            self._run_async(self._call_svc.start_call(int(ctype["user_id"]), is_video=False))
-        else:
-            existing_gc_id = int(chat.get("video_chat", {}).get("group_call_id", 0))
-            self._run_async(self._join_or_create_group_call(self._chat_id, existing_gc_id))
-
-    async def _join_or_create_group_call(self, chat_id: int, existing_gc_id: int) -> None:
-        gc_id = existing_gc_id
-        if gc_id == 0:
-            gc_id = await self._call_svc.create_group_call(chat_id)
-        await self._call_svc.join_group_call(chat_id, gc_id)
-        wx.CallAfter(self._show_group_call_dialog, chat_id, gc_id)
-
-    def _show_group_call_dialog(self, chat_id: int, gc_id: int) -> None:
-        dlg = GroupCallDialog(
-            self, chat_id, gc_id, self._bus, self._call_svc, self._client, self._run_async
-        )
-        dlg.Show()
+        if self._on_start_call:
+            self._on_start_call(self._chat_id, ctype.get("@type") == "chatTypePrivate", ctype)

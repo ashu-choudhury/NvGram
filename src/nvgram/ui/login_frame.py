@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable
 from typing import Any
 
 import wx
 
+from nvgram import APP_TITLE
 from nvgram.core.event_bus import EventBus
 from nvgram.core.events import AuthErrorEvent, AuthStage, AuthStateChanged, SpeechAnnounceRequested
 from nvgram.services.auth_service import AuthService
@@ -22,7 +22,7 @@ class LoginFrame(wx.Frame):
         auth: AuthService,
         run_async: Callable[[Any], None],
     ) -> None:
-        super().__init__(None, title="NVGram — Sign In", size=(460, 320))
+        super().__init__(None, title=APP_TITLE + " — Sign In", size=(460, 320))
         self._bus = bus
         self._auth = auth
         self._run_async = run_async

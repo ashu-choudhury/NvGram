@@ -1,21 +1,10 @@
-# NVGram
+# NVGram Integrated 2.0.2
 
-**NVGram** is a universal, futuristic, and accessibility-first Telegram desktop client built with **Python**, **TDLib** (`tdjson`), **wxPython**, **ntgcalls**, and native screen-reader bridges (**Orca D-Bus** on Linux, **NVDA / JAWS / VoiceOver** via `accessible-output3` on Windows and macOS).
+Read the [20 new features, fixes and updater guide](RELEASE-2.0.2.md).
 
----
+See the [Linux roadmap and feature inventory](ROADMAP.md) for implementation status, known gaps and call-quality testing.
 
-## Vision
-
-Most modern messaging apps treat accessibility as an afterthought—wrapping web views in heavy Electron shells that lag under screen readers, trap keyboard focus, and hide core features behind mouse-only gestures.
-
-**NVGram's vision** is to prove that a desktop Telegram client can be **simultaneously futuristic, fast, universal across Linux, Windows, and macOS, and 100% native to assistive technologies**:
-
-1. **Universal Cross-Platform Native UI**: One clean Python codebase rendering native GTK3 (`GtkTreeView`, `GtkMenu`) on Linux, native Win32 on Windows, and native Cocoa on macOS—with zero Electron overhead and zero AT-SPI lag via virtual list models (`DataViewVirtualListModel`).
-2. **Keyboard-First & Screen-Reader Native**: Every workflow—from live inline search across chats, contacts, `@bots`, and messages, to `/` bot command menus, to `Tab`-navigable links and inline buttons inside messages—is engineered for effortless keyboard and screen-reader control.
-3. **Full Core Telegram Power**: Not a stripped-down toy client. NVGram brings deep TDLib integration: Chat Folders, Contacts, Saved Messages, Bots (commands, inline keyboards, reply keyboards, `@bot` inline queries), Polls & Quizzes, Scheduled & Silent Messages, Forum Topics, Channel Comments, Group Management, End-to-End Encrypted Secret Chats, and P2P + Group Voice Calls (`ntgcalls` WebRTC).
-4. **Calm, Intentional Audio & Notifications**: Official Telegram call ringtones, non-blocking voice note recording and resumable playback with speed/seek controls, startup-sync sound suppression, and native OS desktop notifications.
-
----
+NVGram is a keyboard-first Telegram desktop client using Python, TDLib, wxPython and ntgcalls. Linux screen reader announcements go through the Linda/Orca D-Bus service.
 
 ## Features
 
@@ -30,6 +19,28 @@ Most modern messaging apps treat accessibility as an afterthought—wrapping web
 - **Settings**: Accessibility preferences, My Profile editor, Privacy & Security rules, Blocked Users, Notification Scopes, Active Sessions, Storage Cache optimization, and SOCKS5/HTTP/MTProto Proxy management.
 
 ---
+
+## Linux call controls
+
+With a private call window focused, use Ctrl+A to answer, Ctrl+M to mute or unmute, Ctrl+H to hold or resume, and Ctrl+E to decline or hang up. Ctrl+D asks Linda or Orca to read the caller, connection status, elapsed time and microphone state. The clock starts when WebRTC connects.
+
+Closing a private call window ends that call. Closing a group window leaves the voice chat. **End Chat** asks for confirmation before ending it for everyone. Minimize the window to keep talking.
+
+### Noise reduction and diagnostics
+
+Open **Calls → Call audio and diagnostics** with Ctrl+Alt+D or use the filter button in either call window. Choose Off, Light, Balanced or Strong independently for the microphone and incoming voices. OK applies both settings to active calls and saves them. Start with Balanced for the mic and Light for incoming audio. Reduce the strength if quiet voices sound thin.
+
+[SpeexDSP](https://github.com/xiph/speexdsp) processes 10 ms frames locally. Missing libraries fall back to unfiltered audio. Incoming filtering changes what you hear. Mic filtering changes what other people hear. This does not repair network loss or provide acoustic echo cancellation. **Read current diagnostics** reports the latest frame peaks and drop counters since the device opened. There is no mic preview or recording in this tool.
+
+Use Ctrl+Shift+H to browse Telegram call history, filter missed and declined calls, load older calls, open the original chat or redial a private contact by voice.
+
+### Desktop-wide call controls
+
+In your Linux desktop's custom keyboard shortcuts, assign an absolute command such as `/path/to/NvGram/run-linux --call mute`. Available actions are `answer`, `decline`, `mute`, `unmute`, `hangup`, `focus` and `status`. These commands target a running private call window through the local user socket. Ambiguous targets are rejected. NVGram does not change desktop key bindings automatically.
+
+### Navigation and local stars
+
+Press F1 in the main window for searchable shortcut help. Use Ctrl+Shift+B on a selected message to toggle a star and Ctrl+Alt+B to browse, open or remove stars. This local feature follows the [Starred Messages suggestion](https://bugs.telegram.org/c/87/45). Only account, chat and message IDs are stored in preferences. References stay on this device across logout until removed. Previews are requested from Telegram when selected. Secret chats and self-destructing messages are excluded.
 
 ## Requirements
 
@@ -48,12 +59,16 @@ Most modern messaging apps treat accessibility as an afterthought—wrapping web
 git clone https://github.com/ashu-choudhury/nvgram.git
 cd nvgram
 
-# Install dependencies and run tests
-uv sync
-uv run pytest -q
-
-# Launch NVGram
-uv run nvgram
+# Linux Mint 22 / Ubuntu 24.04 with the distribution Python
+sudo apt install python3-wxgtk4.0 python3-gi libportaudio2 ffmpeg libspeexdsp1
+uv venv --python /usr/bin/python3 --system-site-packages .venv-linux
+UV_PROJECT_ENVIRONMENT=.venv-linux uv sync --python /usr/bin/python3 --frozen
+./run-linux --check
+./run-linux --test -q
+./run-linux
 ```
 
 On first launch, enter your Telegram `API ID` and `API Hash` from [my.telegram.org](https://my.telegram.org) (stored securely in your OS keyring), then sign in with your phone number or QR code.
+
+
+For a repeatable filter check, run `.venv-linux/bin/python tools/measure_noise.py` using the distribution's ALSA speech sample or provide a mono 48 kHz PCM16 WAV path. It adds synthetic stationary noise and reports noise power change, projection onto the original speech, and processing time. This benchmark does not measure real call quality.

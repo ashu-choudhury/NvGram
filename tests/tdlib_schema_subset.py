@@ -93,6 +93,7 @@ FUNCTIONS: dict[str, tuple[tuple[str, str], ...]] = {
     "searchChatMessages": (('chat_id', 'int53'), ('topic_id', 'MessageTopic'), ('query', 'string'), ('sender_id', 'MessageSender'), ('from_message_id', 'int53'), ('offset', 'int32'), ('limit', 'int32'), ('filter', 'SearchMessagesFilter')),
     "searchChats": (('query', 'string'), ('type_filter', 'SearchChatTypeFilter'), ('limit', 'int32')),
     "searchContacts": (('query', 'string'), ('limit', 'int32')),
+    "searchCallMessages": (("offset", "string"), ("limit", "int32"), ("only_missed", "Bool")),
     "searchMessages": (('chat_list', 'ChatList'), ('query', 'string'), ('offset', 'string'), ('limit', 'int32'), ('filter', 'SearchMessagesFilter'), ('chat_type_filter', 'SearchMessagesChatTypeFilter'), ('min_date', 'int32'), ('max_date', 'int32')),
     "searchPublicChat": (('username', 'string'),),
     "searchPublicChats": (('query', 'string'), ('type_filter', 'SearchChatTypeFilter')),

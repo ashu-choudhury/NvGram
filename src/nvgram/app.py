@@ -62,9 +62,12 @@ class NVGramApp:
         self.secret_svc = SecretChatService(gateway=self.gateway)
         self.settings_svc = SettingsService(gateway=self.gateway, data_dir=self.creds.data_dir)
         self.call_svc = CallService(gateway=self.gateway, bus=self.bus)
+        prefs = self.settings_svc.prefs
+        self.call_svc.set_noise_levels(prefs.mic_noise_level, prefs.speaker_noise_level)
         self.audio_svc = AudioService(
             bus=self.bus,
             earcons_enabled=self.settings_svc.prefs.earcons_enabled,
+            preferences=prefs,
             client=self.client_svc,
         )
         self.speech_svc = SpeechService(
@@ -89,6 +92,13 @@ class NVGramApp:
         assert self._loop is not None
         return asyncio.run_coroutine_threadsafe(coro, self._loop)
 
+    def _apply_preferences(self) -> None:
+        prefs = self.settings_svc.prefs
+        self.speech_svc.enabled = prefs.speech_enabled
+        self.audio_svc.earcons_enabled = prefs.earcons_enabled
+        if not prefs.earcons_enabled:
+            self._loop.call_soon_threadsafe(self.audio_svc.stop_ringing)
+
     def _on_auth_state(self, event: AuthStateChanged) -> None:
         if event.stage == AuthStage.READY:
             if self._login_frame is not None:
@@ -107,6 +117,7 @@ class NVGramApp:
                     audio_svc=self.audio_svc,
                     run_async=self.run_async,
                     link_svc=self.link_svc,
+                    apply_preferences=self._apply_preferences,
                 )
                 self._main_frame.Show()
                 if self._pending_urls:
@@ -145,12 +156,19 @@ class NVGramApp:
             self.bus.set_event_loop(loop)
             self._loop_ready.set()
             loop.create_task(self.gateway.start())
-            loop.create_task(self._bridge.start_server(self._on_ipc_urls))
+            loop.create_task(self._bridge.start_server(self._on_ipc_urls, self._on_call_action))
             loop.run_forever()
 
         t = threading.Thread(target=runner, name="nvgram-asyncio", daemon=True)
         t.start()
         return t
+
+    def _on_call_action(self, action: str) -> None:
+        wx.CallAfter(self._dispatch_call_action, action)
+
+    def _dispatch_call_action(self, action: str) -> None:
+        if self._main_frame:
+            self._main_frame.call_action(action)
 
     def _on_ipc_urls(self, urls: list[str], focus: bool) -> None:
         wx.CallAfter(self._handle_incoming_urls, urls, focus)
@@ -204,5 +222,8 @@ class NVGramApp:
         return 0
 
     async def _shutdown_async(self) -> None:
+        self.audio_svc.close()
+        self.speech_svc.close()
+        self.call_svc.close()
         await self._bridge.stop()
         await self.gateway.stop()

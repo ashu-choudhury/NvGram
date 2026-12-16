@@ -1,0 +1,43 @@
+#!/bin/sh
+# Use wxGTK built for the distribution Python, including a local installation if present.
+set -eu
+cd "$(dirname "$0")"
+envdir="$PWD/.venv-linux"
+if [ ! -x "$envdir/bin/python" ]; then
+    echo "Set up .venv-linux as described in README.md first." >&2
+    exit 1
+fi
+export NVGRAM_LINUX_LAUNCHER="$PWD/run-linux"
+export PATH="$envdir/bin:$envdir/wx/usr/bin:$PATH"
+if [ -d "$envdir/wx/usr/lib" ]; then
+    arch=$("$envdir/bin/python" -c 'import sysconfig; print(sysconfig.get_config_var("MULTIARCH"))')
+    export LD_LIBRARY_PATH="$envdir/wx/usr/lib/$arch${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export PYTHONPATH="$envdir/wx/usr/lib/python3/dist-packages${PYTHONPATH:+:$PYTHONPATH}"
+fi
+if [ "${1:-}" = "--rollback" ]; then
+    rm -f "$envdir/updates/current"
+    echo "Restored the bundled Integrated version. Restart NVGram."
+    exit 0
+fi
+if [ -d "$envdir/updates/current/nvgram" ] && [ "${1:-}" != "--test" ]; then
+    active=$(readlink -f "$envdir/updates/current")
+    export PYTHONPATH="$active${PYTHONPATH:+:$PYTHONPATH}"
+fi
+case "${1:-}" in
+    --version) exec "$envdir/bin/python" -c 'from nvgram import APP_TITLE; print(APP_TITLE)' ;;
+    --test) shift; exec "$envdir/bin/python" -m pytest "$@" ;;
+    --check) exec "$envdir/bin/python" -c '
+import shutil, wx
+from nvgram.app import NVGramApp
+from nvgram.media.denoise import NoiseFilter
+from nvgram.a11y.speech import SpeechService
+from nvgram.core.event_bus import EventBus
+reader = SpeechService(EventBus())
+print("wxGTK", wx.version())
+print("SpeexDSP", "ready" if NoiseFilter(2).level else "unavailable")
+print("FFmpeg", shutil.which("ffmpeg") or "unavailable")
+print("Linda/Orca service", "online" if reader._orca_proxy and reader._orca_proxy.get_name_owner() else "offline")
+reader.close()
+' ;;
+    *) exec "$envdir/bin/nvgram" "$@" ;;
+esac

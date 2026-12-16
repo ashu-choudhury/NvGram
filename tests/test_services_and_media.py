@@ -303,6 +303,11 @@ async def test_core_telegram_services_and_audio_controls(tmp_path: Path) -> None
         await settings.set_username("@ashu")
         await settings.get_blocked_users()
         await settings.toggle_proxy(1, True)
+        # The fake TDLib response has no real ICE transport. Keep media local to this test.
+        from unittest.mock import AsyncMock
+        calls._webrtc = AsyncMock()
+        calls._webrtc.create_call.return_value = '{"ssrc":1234}'
+        calls._apply_audio_devices = AsyncMock()
         await calls.join_group_call(100, 555)
         await calls.raise_hand(555)
         await calls.end_group_call(555)

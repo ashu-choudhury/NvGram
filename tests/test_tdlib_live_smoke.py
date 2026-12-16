@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-import keyring
 import pytest
 
 from nvgram.core.credentials import CredentialStore
@@ -17,7 +16,7 @@ from nvgram.services.auth_service import AuthService
 
 @pytest.mark.asyncio
 async def test_live_tdlib_emits_need_credentials(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(keyring, "get_password", lambda s, u: None)
+    monkeypatch.setattr(CredentialStore, "_get_native_vault", lambda self: None)
 
     bus = EventBus()
     gateway = TDLibGateway(bus=bus, receive_timeout=0.2)

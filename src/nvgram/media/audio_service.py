@@ -36,10 +36,12 @@ class AudioService:
         *,
         earcons_enabled: bool = True,
         client: Any = None,
+        preferences: Any = None,
     ) -> None:
         self._bus = bus
         self.earcons_enabled = earcons_enabled
         self._client = client
+        self._preferences = preferences
         self._started_at: float = time.time()
         self._last_msg_sound_at: float = 0.0
         self._recording_stream: sd.RawInputStream | None = None
@@ -61,6 +63,8 @@ class AudioService:
         self.playback_speed: float = 1.0
 
         # Ringing loop state
+        self._ready_calls: set[int] = set()
+        self._ring_generation = 0
         self._ring_stream: sd.RawOutputStream | None = None
         self._ring_pcm: bytes = b""
         self._ring_offset: int = 0
@@ -541,9 +545,10 @@ class AudioService:
 
     async def start_ringing(self, *, outgoing: bool) -> None:
         self.stop_ringing()
+        generation = self._ring_generation
         fname = "call_outgoing.mp3" if outgoing else "call_incoming.mp3"
         pcm = await self._load_sound_pcm(fname)
-        if not pcm:
+        if not pcm or generation != self._ring_generation or not self.earcons_enabled:
             return
         self._ring_pcm = pcm
         self._ring_offset = 0
@@ -573,6 +578,7 @@ class AudioService:
             self._ring_stream = None
 
     def stop_ringing(self) -> None:
+        self._ring_generation += 1
         stream = self._ring_stream
         self._ring_stream = None
         if stream is not None:
@@ -584,6 +590,8 @@ class AudioService:
 
     async def _on_new_message(self, event: NewMessageReceived) -> None:
         if not self.earcons_enabled:
+            return
+        if self._preferences and time.time() < self._preferences.quiet_until:
             return
         msg = event.message
         if msg.get("is_outgoing", False):
@@ -610,6 +618,8 @@ class AudioService:
             await self.play_tone(freq_hz=880.0, duration_s=0.07)
 
     async def _on_call_state(self, event: CallStateChanged) -> None:
+        if event.state in ("callStateDiscarded", "callStateError"):
+            self._ready_calls.discard(event.call_id)
         if not self.earcons_enabled:
             return
         match event.state:
@@ -617,6 +627,9 @@ class AudioService:
                 if self._ring_stream is None:
                     await self.start_ringing(outgoing=event.is_outgoing)
             case "callStateReady":
+                if event.call_id in self._ready_calls:
+                    return
+                self._ready_calls.add(event.call_id)
                 self.stop_ringing()
                 await self.play_sound("call_connect.mp3")
             case "callStateDiscarded" | "callStateError":

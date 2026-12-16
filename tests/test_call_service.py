@@ -374,7 +374,7 @@ async def test_call_ready_starts_p2p_media_in_order(harness: _Harness) -> None:
 
     session = harness.svc.calls[CALL_ID]
     assert session.media_started is True
-    assert session.connected_at is not None
+    assert session.connected_at is None  # WebRTC has not reported CONNECTED yet.
     assert session.emojis == ("🐱", "🐶")
 
 
@@ -419,6 +419,7 @@ async def test_signaling_arriving_before_media_is_buffered(harness: _Harness) ->
 async def test_hang_up_sends_discard_call_with_required_fields(harness: _Harness) -> None:
     await harness.svc.start_call(PEER_USER_ID)
     await harness.call_ready()
+    harness.svc._on_connection_change(PEER_USER_ID, SimpleNamespace(state="CONNECTED"))
     await harness.svc.hang_up(CALL_ID)
 
     req = harness.transport.only("discardCall")
@@ -653,3 +654,113 @@ async def test_duplicate_call_ready_does_not_double_start_media(harness: _Harnes
         harness.call_ready(),
     )
     assert harness.webrtc.names().count("connect_p2p") == 1
+
+
+@pytest.mark.asyncio
+async def test_external_pcm_and_simultaneous_speakers(harness, monkeypatch):
+    from array import array
+    from unittest.mock import AsyncMock, MagicMock
+
+    mod = call_service_mod
+    ntg = mod.ntgcalls
+    ntg.MediaSource.EXTERNAL = "EXTERNAL"
+    ntg.StreamDevice = SimpleNamespace(MICROPHONE="MIC")
+    ntg.FrameData = object
+    mic, speaker = MagicMock(), MagicMock()
+    monkeypatch.setattr(mod.sd, "query_devices", lambda: [])
+    monkeypatch.setattr(mod.sd, "RawInputStream", mic)
+    monkeypatch.setattr(mod.sd, "RawOutputStream", speaker)
+    rtc = harness.webrtc
+    rtc.send_external_frame = AsyncMock()
+    await harness.svc._apply_audio_devices(rtc, 42)
+    assert mic.call_args.kwargs["blocksize"] == speaker.call_args.kwargs["blocksize"] == 480
+    samples = array("h", range(960)).tobytes()
+    for chunk in (samples[:960], samples[960:]):
+        mic.call_args.kwargs["callback"](chunk, 480, None, None)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert b"".join(c.args[2] for c in rtc.send_external_frame.await_args_list) == samples
+
+    def receive(*levels):
+        frames = [SimpleNamespace(data=array("h", [v] * 480).tobytes()) for v in levels]
+        harness.svc._on_webrtc_frames(42, "PLAYBACK", "MIC", frames)
+
+    output = bytearray(960)
+    play = speaker.call_args.kwargs["callback"]
+    receive(1000, 3000)
+    play(output, 480, None, None)
+    assert not any(output)
+    receive(-500)
+    for expected in (2000, -500):
+        play(output, 480, None, None)
+        assert array("h", output) == array("h", [expected] * 480)
+
+
+@pytest.mark.asyncio
+async def test_hold_preserves_mute_and_unjoined_groups_do_not_block_calls(harness):
+    from nvgram.core.events import GroupCallUpdated
+
+    await harness.bus.publish(GroupCallUpdated(555, {"chat_id": 10}))
+    assert not harness.svc.group_calls
+    cid = await harness.svc.start_call(PEER_USER_ID)
+    harness.svc.set_muted(cid, True)
+    await harness.svc.hold_call(cid)
+    await harness.svc.switch_call(cid)
+    assert harness.svc.calls[cid].is_muted
+
+
+@pytest.mark.asyncio
+async def test_failed_group_connection_releases_session(harness):
+    _FakeWebRTC.fail_on = "connect"
+    with pytest.raises(RuntimeError):
+        await harness.svc.join_group_call(GROUP_CHAT_ID, GROUP_CALL_ID)
+    assert not harness.svc.group_calls
+    assert "stop" in harness.webrtc.names()
+    assert harness.transport.only("leaveGroupCall")["group_call_id"] == GROUP_CALL_ID
+
+
+@pytest.mark.asyncio
+async def test_rejected_group_exit_still_stops_local_audio(harness):
+    from nvgram.core.tdlib_gateway import TDLibError
+
+    await harness.svc.join_group_call(GROUP_CHAT_ID, GROUP_CALL_ID)
+    harness.transport.overrides["endGroupCall"] = {
+        "@type": "error", "code": 403, "message": "CHAT_ADMIN_REQUIRED"
+    }
+    with pytest.raises(TDLibError):
+        await harness.svc.end_group_call(GROUP_CALL_ID)
+    assert GROUP_CALL_ID not in harness.svc.group_calls
+    assert ("stop", (GROUP_CHAT_ID,)) in harness.webrtc.ops
+    assert any("Local audio stopped" in text for text in harness.announcements)
+
+
+@pytest.mark.asyncio
+async def test_late_ready_after_close_does_not_reopen_microphone(harness):
+    await harness.svc.start_call(PEER_USER_ID)
+    await harness.svc.hang_up(CALL_ID)
+    await harness.call_ready()
+    await harness.svc.hang_up(CALL_ID)
+    assert CALL_ID not in harness.svc.calls
+    assert "create_p2p_call" not in harness.webrtc.names()
+    assert harness.transport.only("discardCall")["call_id"] == CALL_ID
+
+
+@pytest.mark.asyncio
+async def test_group_unmute_denial_preserves_local_mute(harness):
+    from nvgram.core.tdlib_gateway import TDLibError
+
+    await harness.svc.join_group_call(GROUP_CHAT_ID, GROUP_CALL_ID)
+    harness.transport.overrides["toggleGroupCallParticipantIsMuted"] = {
+        "@type": "error", "code": 403, "message": "CHAT_ADMIN_REQUIRED"
+    }
+    with pytest.raises(TDLibError):
+        await harness.svc.toggle_group_call_mute(GROUP_CALL_ID, False)
+    assert harness.svc.group_calls[GROUP_CALL_ID].is_muted
+    assert "unmute" not in harness.webrtc.names()
+
+
+@pytest.mark.asyncio
+async def test_call_history_cursor_and_missed_filter(harness):
+    await harness.svc.history("cursor", True)
+    req = harness.transport.only("searchCallMessages")
+    assert req["only_missed"] and req["offset"] == "cursor" and req["limit"] == 50

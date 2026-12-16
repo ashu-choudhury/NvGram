@@ -236,3 +236,20 @@ def test_extract_message_interactive_items_includes_tg_scheme() -> None:
     urls = [it["value"] for it in items if it["kind"] == "url"]
     assert "tg://resolve?domain=telegram" in urls
     assert "https://t.me/c/123456/78" in urls
+
+
+@pytest.mark.asyncio
+async def test_linux_call_shortcuts_use_private_socket(tmp_path):
+    import sys
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux only")
+    bridge = SingleInstanceBridge(tmp_path)
+    actions = asyncio.Queue()
+    await bridge.start_server(lambda *args: None, actions.put_nowait)
+    try:
+        assert (tmp_path / "nvgram.sock").stat().st_mode & 0o777 == 0o600
+        assert not bridge.try_send([], action="unknown")
+        assert await asyncio.to_thread(bridge.try_send, [], action="mute")
+        assert await asyncio.wait_for(actions.get(), 2) == "mute"
+    finally:
+        await bridge.stop()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from nvgram.services.integrated import draft_text
 from nvgram.core.event_bus import EventBus
 from nvgram.core.events import (
     CallStateChanged,
@@ -142,12 +143,14 @@ class ClientService:
                 draft = data.get("draft_message")
                 if chat_id in self.chats:
                     self.chats[chat_id]["draft_message"] = draft
-                draft_text = ""
-                if isinstance(draft, dict):
-                    draft_text = (
-                        draft.get("input_message_text", {}).get("text", {}).get("text", "")
-                    )
-                await self._bus.publish(ChatDraftUpdated(chat_id=chat_id, draft_text=draft_text))
+                await self._bus.publish(ChatDraftUpdated(chat_id=chat_id, draft_text=draft_text(draft)))
+
+            case "updateChatUnreadMentionCount" | "updateChatUnreadReactionCount":
+                chat_id = int(data["chat_id"])
+                key = "unread_mention_count" if "unread_mention_count" in data else "unread_reaction_count"
+                if chat_id in self.chats:
+                    self.chats[chat_id][key] = int(data.get(key, 0))
+                    await self._bus.publish(ChatUpdated(chat_id=chat_id, chat=self.chats[chat_id]))
 
             case "updateChatReadOutbox":
                 chat_id = int(data["chat_id"])

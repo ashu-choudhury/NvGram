@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+name="nvgram-integrated-$version-linux"
+wheel="nvgram-$version-py3-none-any.whl"
+uv lock --check
+uv build --wheel
+git archive --format=tar.gz --prefix="$name/" --output="dist/$name.tar.gz" HEAD -- README.md ROADMAP.md RELEASE-*.md pyproject.toml uv.lock run-linux src tests tools
+cd dist
+sha256sum "$name.tar.gz" "$wheel" > "$name.sha256"
+sha256sum -c "$name.sha256"
