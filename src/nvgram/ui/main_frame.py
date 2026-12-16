@@ -12,13 +12,14 @@ import wx.adv
 import wx.dataview as dv
 
 from nvgram import APP_TITLE
-from nvgram.ui.integrated import Integrated
+from nvgram.ui.integrated import Integrated, choose_caller
 from nvgram.ui.update_ui import UpdateUI
 from nvgram.core.event_bus import EventBus
 from nvgram.core.events import (
     CallStateChanged,
     ChatFoldersUpdated,
     ChatUpdated,
+    ConnectionStateChanged,
     NewMessageReceived,
     OpenUrlRequested,
     SpeechAnnounceRequested,
@@ -180,7 +181,9 @@ class MainFrame(wx.Frame):
         self._group_call_dialogs: dict[int, GroupCallDialog] = {}
 
         self._build_menu()
-        self.CreateStatusBar()
+        self.CreateStatusBar(2).SetStatusWidths([-1, 195])
+        self._last_connection = ""
+        self._connection_changed(ConnectionStateChanged(client.connection_state))
 
         self._container = wx.Panel(self)
         self._root_sizer = wx.BoxSizer(wx.VERTICAL)
@@ -252,6 +255,7 @@ class MainFrame(wx.Frame):
 
         self._unsubs = [
             self._bus.subscribe_ui(ChatUpdated, self._on_chat_updated),
+            self._bus.subscribe_ui(ConnectionStateChanged, self._connection_changed),
             self._bus.subscribe_ui(ChatFoldersUpdated, self._on_folders_updated),
             self._bus.subscribe_ui(CallStateChanged, self._on_call_state),
             self._bus.subscribe_ui(NewMessageReceived, self._on_new_message_notify),
@@ -419,6 +423,19 @@ class MainFrame(wx.Frame):
         self._unsubs.clear()
         event.Skip()
 
+    def _connection_changed(self, event):
+        state = {
+            "connectionStateReady": "Connected",
+            "connectionStateWaitingForNetwork": "Waiting for network",
+            "connectionStateConnectingToProxy": "Connecting to proxy",
+            "connectionStateConnecting": "Connecting",
+            "connectionStateUpdating": "Syncing messages",
+        }.get(event.state, "Connection unknown")
+        self.SetStatusText(state, 1)
+        if self._last_connection and self._last_connection != state:
+            self._bus.publish_soon(SpeechAnnounceRequested(state, False))
+        self._last_connection = state
+
     def _on_chat_updated(self, _event: ChatUpdated) -> None:
         if self._search_ctrl.GetValue().strip():
             return
@@ -442,7 +459,10 @@ class MainFrame(wx.Frame):
                 labels.append(extract_folder_title(folder))
                 choices.append(("chatListFolder", fid, False))
         self._folder_choices = choices
-        self._folder_choice.SetItems(labels)
+        counts = self._client.unread_by_folder()
+        labels = [f"{label} ({counts.get((kind,fid),0)} unread)" for label,(kind,fid,_) in zip(labels,choices)]
+        if self._folder_choice.GetStrings() != labels:
+            self._folder_choice.SetItems(labels)
         sel = 0
         for idx, (lt, fid, uo) in enumerate(choices):
             if (lt, fid, uo) == (self._current_list, self._current_folder_id, self._unread_only):
@@ -460,9 +480,20 @@ class MainFrame(wx.Frame):
         self._unread_only = unread_only
         self._switch_chat_list(list_type, folder_id)
 
+    def _add_call(self, window):
+        calls = self._call_svc.calls.copy()
+        uid = choose_caller(window, self._client, {c.user_id for c in calls.values()},
+                            "Add call — current call will be held", "Hold and call")
+        if uid and window and window._current_call_id() in self._call_svc.calls:
+            self._start_voice_call(uid, True, {"user_id": uid})
+
     def _start_voice_call(self, chat_id: int, is_private: bool, ctype: dict[str, Any]) -> None:
         """Start a 1-on-1 audio call, or create/join this chat's voice chat."""
-        if self._dialing or self._call_svc.calls or self._call_svc.group_calls:
+        calls = self._call_svc.calls.copy()
+        can_add = is_private and len(calls) == 1 and all(
+            c.state == "callStateReady" and c.user_id != ctype.get("user_id")
+            for c in calls.values())
+        if self._dialing or (calls and not can_add) or self._call_svc.group_calls:
             self._bus.publish_soon(
                 SpeechAnnounceRequested("A call is already in progress. End it first.", True)
             )
@@ -514,6 +545,7 @@ class MainFrame(wx.Frame):
         if existing is not None and existing:
             existing.Raise()
             return
+        previous = wx.Window.FindFocus()
         dlg = GroupCallDialog(
             self,
             chat_id,
@@ -523,10 +555,19 @@ class MainFrame(wx.Frame):
             self._client,
             self._run_async,
             on_audio=self._show_audio,
-            on_closed=lambda gid: self._group_call_dialogs.pop(gid, None),
+            on_closed=lambda gid: self._call_closed(self._group_call_dialogs, gid, previous),
         )
         self._group_call_dialogs[group_call_id] = dlg
         dlg.Show()
+
+    def _call_closed(self, windows, key, previous):
+        window = windows.pop(key, None)
+        if window and window.IsActive():
+            wx.CallAfter(self._restore_focus, previous)
+
+    def _restore_focus(self, previous):
+        if self and previous and previous.IsShownOnScreen() and previous.IsEnabled():
+            previous.SetFocus()
 
     def _on_call_state(self, event: CallStateChanged) -> None:
         if event.state == "callStatePending":
@@ -534,6 +575,7 @@ class MainFrame(wx.Frame):
             # key the window by call id to avoid stacking duplicate dialogs.
             if event.call_id in self._call_dialogs:
                 return
+            previous = wx.Window.FindFocus()
             dlg = CallDialog(
                 self,
                 self._bus,
@@ -542,7 +584,8 @@ class MainFrame(wx.Frame):
                 self._run_async,
                 call_id=event.call_id,
                 on_audio=self._show_audio,
-                on_closed=lambda cid: self._call_dialogs.pop(cid, None),
+                on_add=self._add_call,
+                on_closed=lambda cid: self._call_closed(self._call_dialogs, cid, previous),
             )
             self._call_dialogs[event.call_id] = dlg
             dlg.Show()
@@ -557,8 +600,12 @@ class MainFrame(wx.Frame):
             )
             dlg.Raise()
         elif event.state in ("callStateDiscarded", "callStateError"):
-            if self._call_dialogs.pop(event.call_id, None) is not None:
-                self._bus.publish_soon(SpeechAnnounceRequested("Call ended", True))
+            reason = {"callDiscardReasonMissed":"Missed call", "callDiscardReasonDeclined":"Call declined",
+                      "callDiscardReasonDisconnected":"Call disconnected", "callDiscardReasonHungUp":"Call ended"}.get(event.reason)
+            if event.state == "callStateError":
+                reason = f"Call failed. {event.reason or 'Unknown error'}"
+            self.SetStatusText(reason or "Call ended")
+            self._bus.publish_soon(SpeechAnnounceRequested(reason or "Call ended", True))
 
     def _on_new_message_notify(self, event: NewMessageReceived) -> None:
         msg = event.message
@@ -590,6 +637,9 @@ class MainFrame(wx.Frame):
             pass
 
     def _refresh_chats(self) -> None:
+        if not self:
+            return
+        self._rebuild_folder_choices()
         if self._search_ctrl.GetValue().strip():
             return
         rows: list[_ChatRow] = []
@@ -656,6 +706,9 @@ class MainFrame(wx.Frame):
             self._search_rows = []
             self._refresh_chats()
             return
+        self._search_seq += 1
+        self._search_rows = []
+        self._chat_list.set_rows([])
         self._search_timer = wx.CallLater(250, self._trigger_live_search, query)
 
     def _on_search_enter(self, _event: wx.CommandEvent) -> None:
@@ -751,7 +804,7 @@ class MainFrame(wx.Frame):
         wx.CallAfter(self._apply_search_rows, seq, query, rows)
 
     def _apply_search_rows(self, seq: int, query: str, rows: list[_ChatRow]) -> None:
-        if seq != self._search_seq or self._search_ctrl.GetValue().strip() != query:
+        if not self or seq != self._search_seq or self._search_ctrl.GetValue().strip() != query:
             return
         self._search_rows = rows
         self._chat_list.set_rows(rows)
@@ -929,10 +982,13 @@ class MainFrame(wx.Frame):
         if row.kind == "archive_folder":
             self._switch_chat_list("chatListArchive")
             return
+        query = self._search_ctrl.GetValue().strip()
+        if query and not self._settings_svc.prefs.private_previews:
+            self.integrated.searches = [query] + [q for q in self.integrated.searches if q != query][:19]
         if row.kind == "contact_user" and row.user_id:
             self._run_async(self._open_private_user_chat(row.user_id))
             return
-        self.open_chat_by_id(row.chat_id)
+        self.open_chat_by_id(row.chat_id, message_id=row.message_id)
 
     async def _open_private_user_chat(self, user_id: int) -> None:
         chat = await self._chat_svc.open_or_create_private_chat(user_id)

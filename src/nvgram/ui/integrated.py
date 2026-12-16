@@ -14,6 +14,8 @@ from nvgram.services.integrated import (
     next_unread,
     search_rows,
 )
+from nvgram.services.message_service import retryable
+from nvgram.ui.transfers import Transfers
 from nvgram.ui.message_formatting import format_message_body
 
 
@@ -63,6 +65,29 @@ class Picker(wx.Dialog):
             self.EndModal(wx.ID_OK)
 
 
+def choose_caller(parent, client, excluded, title, action):
+    contacts = {}
+    me = int(client.options.get("my_id") or 0)
+    for chat in client.chats.copy().values():
+        kind = chat.get("type") or {}
+        if kind.get("@type") == "chatTypePrivate":
+            contacts[kind["user_id"]] = chat.get("title")
+    for uid, user in client.users.copy().items():
+        if user.get("is_contact"):
+            contacts.setdefault(uid, " ".join(user.get(k, "") for k in ("first_name","last_name")).strip())
+        if (user.get("type") or {}).get("@type") in ("userTypeBot","userTypeDeleted","userTypeUnknown"):
+            contacts.pop(uid, None)
+    rows = sorted((name or "User", uid) for uid, name in contacts.items()
+                  if uid and uid != me and uid not in excluded)
+    if not rows:
+        wx.MessageBox("No other eligible contacts or private chats loaded.", title, parent=parent)
+        return None
+    with Picker(parent, title, [f"{name} ({uid})" for name, uid in rows], action) as dlg:
+        if dlg.ShowModal() == wx.ID_OK and dlg.result is not None:
+            return rows[dlg.result][1]
+    return None
+
+
 class Integrated:
     def __init__(self, frame):
         self.frame = frame
@@ -71,6 +96,9 @@ class Integrated:
         self.settings = frame._settings_svc
         self.prefs = self.settings.prefs
         self.recent = []
+        self.searches = []
+        self.retrying = set()
+        self.download_window = None
         self.anchor = None
         self.fonts = [
             (w, w.GetFont().GetPointSize())
@@ -94,6 +122,9 @@ class Integrated:
                         ("Favorite chats", "", lambda: self.inbox("Favorites")),
                         ("Recently opened chats", "Ctrl+Alt+R", lambda: self.inbox("Recent")),
                         ("Drafts", "", lambda: self.inbox("Drafts")),
+                        ("Recent searches", "", self.search_history),
+                        ("Downloads this session", "Ctrl+Shift+D", self.downloads),
+                        ("Connection status", "", lambda: self.report(self.frame.GetStatusBar().GetStatusText(1))),
                         ("Unread mentions", "", lambda: self.inbox("Mentions")),
                         ("Next unread chat", "Ctrl+Alt+U", self.unread),
                         ("Find in loaded messages", "Ctrl+Shift+F", self.find),
@@ -111,6 +142,9 @@ class Integrated:
                         ("Manage reminders", "", self.reminders),
                         ("Quick replies", "Ctrl+Alt+Q", self.templates),
                         ("Draft statistics", "Ctrl+Alt+W", self.stats),
+                        ("Send options and link previews", "", lambda: self.panel._on_schedule_send(None) if self.can_write() else None),
+                        ("Scheduled messages", "", self.queue),
+                        ("Retry failed message", "Ctrl+Alt+Y", self.retry),
                         ("Send when online", "", self.online),
                         ("Send animated dice", "", self.dice),
                     ],
@@ -207,6 +241,59 @@ class Integrated:
             return False
         self.save(key, {**getattr(self.prefs, key), self.account: rows})
         return True
+
+    def queue(self):
+        if self.cid:
+            self.panel._on_view_scheduled_queue(None)
+        else:
+            self.report("Open a chat first.")
+
+    def downloads(self):
+        if not self.download_window:
+            self.download_window = Transfers(self.frame)
+        self.download_window.Show()
+        self.download_window.Raise()
+
+    def search_history(self):
+        if not self.searches:
+            return self.report("No searches opened this session.")
+        rows = list(self.searches)
+        index = self.pick("Recent searches", [*rows, "Clear search history"])
+        if index == len(rows):
+            self.searches.clear()
+            self.report("Search history cleared.")
+        elif index is not None:
+            if self.cid:
+                self.frame._show_chat_list()
+            self.frame._search_ctrl.SetValue(rows[index])
+            self.frame._search_ctrl.SetFocus()
+
+    def retry(self):
+        msg = self.selected()
+        if not msg:
+            return
+        if not retryable(msg):
+            return self.report("Retry is unavailable. Check the message error or compose a new message.")
+        key = (self.cid,msg["id"])
+        if key in self.retrying:
+            return self.report("Retry already in progress.")
+        if wx.MessageBox("Resend this failed message?", "Retry",wx.YES_NO|wx.NO_DEFAULT,self.frame) != wx.YES:
+            return
+        self.retrying.add(key)
+        future = self.frame._run_async(self.frame._msg_svc.retry_failed(key[0],msg))
+        future.add_done_callback(lambda f:wx.CallAfter(self.retry_done,key,f))
+
+    def retry_done(self,key,future):
+        self.retrying.discard(key)
+        if not self.frame:
+            return
+        try:
+            message = future.result()
+        except Exception as exc:
+            return self.report(f"Retry failed. {exc}")
+        if key[0] == self.cid:
+            self.panel.replace_outgoing(key[1],message)
+        self.report("Retry submitted.")
 
     def favorite(self):
         cid = self.cid or self.frame._selected_chat_id()

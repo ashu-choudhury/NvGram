@@ -237,6 +237,7 @@ class ClientService:
                         chat_id=int(msg.get("chat_id", 0)),
                         message=msg,
                         error=str(err.get("message", "send failed")),
+                        old_message_id=int(data.get("old_message_id", msg.get("id", 0))),
                     )
                 )
 
@@ -280,6 +281,8 @@ class ClientService:
                         is_video=bool(call.get("is_video", False)),
                         is_outgoing=bool(call.get("is_outgoing", False)),
                         emojis=emojis,
+                        reason=str((state_obj.get("error") or {}).get("message")
+                                   or (state_obj.get("reason") or {}).get("@type") or ""),
                     )
                 )
 
@@ -342,12 +345,25 @@ class ClientService:
     ) -> list[dict[str, Any]]:
         """Return chats belonging to list_type (or folder_id), sorted descending by TDLib order."""
         items: list[tuple[int, dict[str, Any]]] = []
-        for chat in self.chats.values():
+        for chat in self.chats.copy().values():
             order = self._chat_order_in_list(chat, list_type, folder_id)
             if order > 0:
                 items.append((order, chat))
         items.sort(key=lambda pair: pair[0], reverse=True)
         return [chat for _, chat in items]
+
+    def unread_by_folder(self):
+        counts = {}
+        for chat in self.chats.copy().values():
+            if not (chat.get("unread_count") or chat.get("is_marked_as_unread")):
+                continue
+            for pos in chat.get("positions", ()):
+                if int(pos.get("order", 0)) <= 0:
+                    continue
+                folder = pos.get("list", {})
+                key = (folder.get("@type"), int(folder.get("chat_folder_id", 0)))
+                counts[key] = counts.get(key, 0) + 1
+        return counts
 
     def get_unread_chats(self) -> list[dict[str, Any]]:
         """Return main chats that have unread messages or are manually marked unread."""

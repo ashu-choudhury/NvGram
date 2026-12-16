@@ -124,6 +124,7 @@ class MessageSendFailed(DomainEvent):
     chat_id: int
     message: dict[str, Any]
     error: str
+    old_message_id: int = 0
 
 
 @dataclass(slots=True, frozen=True)
@@ -152,6 +153,7 @@ class CallStateChanged(DomainEvent):
     is_video: bool
     is_outgoing: bool
     emojis: tuple[str, ...] = ()
+    reason: str = ""
 
 
 @dataclass(slots=True, frozen=True)

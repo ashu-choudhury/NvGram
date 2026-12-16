@@ -16,6 +16,7 @@ Every TDLib request built here matches the field names in the official
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import base64
 import json
 import logging
@@ -87,6 +88,8 @@ class GroupCallSession:
     chat_id: int
     is_muted: bool = True
     participants: dict[int, dict[str, Any]] = field(default_factory=dict)
+    gains: dict[int, int] = field(default_factory=dict)
+    hand_raised: bool = False
 
 
 @dataclass(slots=True)
@@ -94,6 +97,8 @@ class _AudioIO:
     """Live sounddevice capture/playback streams bridged to ntgcalls EXTERNAL."""
 
     mic_queue: asyncio.Queue[bytes]
+    owner: CallSession | None = None
+    group: GroupCallSession | None = None
     play_buf: bytearray = field(default_factory=bytearray)
     play_lock: threading.Lock = field(default_factory=threading.Lock)
     mic_stream: Any = None
@@ -280,10 +285,21 @@ class CallService:
         if mode != ntgcalls.StreamMode.PLAYBACK:
             return
         io = self._audio_io.get(key)
-        if io is None or not frames:
+        if io is None or not frames or (io.owner and io.owner.is_held):
             return
         # Each callback contains concurrent SSRCs for a single time slice.
-        chunks = [f.data for f in frames if f.data]
+        gains = io.group.gains if io.group else {}
+        chunks = []
+        for frame in frames:
+            if not frame.data:
+                continue
+            gain = gains.get(int(getattr(frame, "ssrc", 0)) & 0xffffffff, 10000)
+            if gain == 10000:
+                chunks.append(frame.data)
+            elif gain:
+                samples = memoryview(frame.data).cast("h")
+                chunks.append(array("h", (max(-32768, min(32767, x * gain // 10000))
+                                          for x in samples)).tobytes())
         if not chunks:
             return
         data = chunks[0]
@@ -389,6 +405,7 @@ class CallService:
         if io is None:
             io = _AudioIO(
                 mic_queue=asyncio.Queue(maxsize=6),
+                group=group, owner=owner,
                 tx_filter=NoiseFilter(self.noise_levels[0]),
                 rx_filter=NoiseFilter(self.noise_levels[1]),
             )
@@ -400,6 +417,11 @@ class CallService:
             def spk_cb(outdata: bytearray, frames: int, _t: Any, _status: Any) -> None:
                 needed = frames * 2
                 with io.play_lock:
+                    if owner and owner.is_held:
+                        io.play_buf.clear()
+                        io.primed = False
+                        outdata[:] = bytes(needed)
+                        return
                     avail = len(io.play_buf)
                     # Prime two frames on startup or starvation to absorb callback jitter.
                     if not io.primed and avail < needed * 2:
@@ -583,52 +605,71 @@ class CallService:
 
     # --- 1-on-1 & Multi-Call API (Audio-Focused) ---
 
+    async def invite_voice_chat(self, group_call_id: int, user_id: int) -> None:
+        if group_call_id not in self.group_calls:
+            raise ValueError("Voice chat has ended")
+        await self._gateway.request({"@type": "inviteVideoChatParticipants",
+                                     "group_call_id": group_call_id, "user_ids": [user_id]})
+
+    @asynccontextmanager
+    async def _handoff(self, target=None):
+        previous = self.active_call_id
+        if previous == target:
+            previous = None
+        try:
+            if previous is not None:
+                await self.hold_call(previous)
+            yield
+        finally:
+            if previous in self.calls and self.active_call_id is None:
+                await self.switch_call(previous)
+
     async def start_call(self, user_id: int, *, is_video: bool = False) -> int:
         """Initiate an outgoing 1-on-1 P2P audio call, holding any active call."""
-        if self.active_call_id is not None:
-            await self.hold_call(self.active_call_id)
-        # NVGram places audio calls only: asking TDLib for a video call without
-        # ever publishing camera streams would show the peer a broken video call.
-        res = await self._gateway.request(
-            {
-                "@type": "createCall",
-                "user_id": user_id,
-                "protocol": self._tdlib_protocol(),
-                "is_video": False,
-            }
-        )
-        call_id = int(res["id"])
-        if call_id in self._ended_ids:
-            return call_id
-        if call_id not in self.calls:
-            self.calls[call_id] = CallSession(
-                call_id=call_id,
-                user_id=user_id,
-                is_video=False,
-                is_outgoing=True,
+        if any(c.user_id == user_id and (c.is_held or c.call_id == self.active_call_id) for c in self.calls.copy().values()):
+            raise ValueError("Already calling this person")
+        async with self._handoff():
+            # NVGram places audio calls only: asking TDLib for a video call without
+            # ever publishing camera streams would show the peer a broken video call.
+            res = await self._gateway.request(
+                {
+                    "@type": "createCall",
+                    "user_id": user_id,
+                    "protocol": self._tdlib_protocol(),
+                    "is_video": False,
+                }
             )
-        self.active_call_id = call_id
-        return call_id
+            call_id = int(res["id"])
+            if call_id in self._ended_ids:
+                return call_id
+            if call_id not in self.calls:
+                self.calls[call_id] = CallSession(
+                    call_id=call_id,
+                    user_id=user_id,
+                    is_video=False,
+                    is_outgoing=True,
+                )
+            self.active_call_id = call_id
+            return call_id
 
     async def accept_call(self, call_id: int) -> None:
         """Accept an incoming audio call, automatically holding any active call."""
-        if self.active_call_id is not None and self.active_call_id != call_id:
-            await self.hold_call(self.active_call_id)
-        await self._gateway.request(
-            {
-                "@type": "acceptCall",
-                "call_id": call_id,
-                "protocol": self._tdlib_protocol(),
-            }
-        )
-        session = self.calls.get(call_id)
-        if session is None:
-            return
-        session.is_held = False
-        session.is_muted = False
-        self.active_call_id = call_id
-        if self._webrtc is not None:
-            await self._set_stream_mute(self._webrtc, session.user_id, False)
+        async with self._handoff(call_id):
+            await self._gateway.request(
+                {
+                    "@type": "acceptCall",
+                    "call_id": call_id,
+                    "protocol": self._tdlib_protocol(),
+                }
+            )
+            session = self.calls.get(call_id)
+            if session is None:
+                return
+            session.is_held = False
+            session.is_muted = False
+            self.active_call_id = call_id
+            if self._webrtc is not None:
+                await self._set_stream_mute(self._webrtc, session.user_id, False)
 
     def _tdlib_protocol(self) -> dict[str, Any]:
         """TDLib ``callProtocol`` built from what this ntgcalls build supports."""
@@ -672,6 +713,11 @@ class CallService:
             return
         session.muted_before_hold = session.is_muted
         session.is_held = True
+        io = self._audio_io.get(session.user_id)
+        if io:
+            with io.play_lock:
+                io.play_buf.clear()
+                io.primed = False
         session.is_muted = True
         if self._webrtc is not None:
             await self._set_stream_mute(self._webrtc, session.user_id, True)
@@ -803,6 +849,10 @@ class CallService:
         if session.is_muted:
             await self._set_stream_mute(webrtc, chat_id, True)
         await self._announce("Joined voice chat", True)
+        try:
+            await self.load_participants(group_call_id)
+        except Exception:
+            logger.warning("Participant list unavailable", exc_info=True)
 
     async def toggle_group_call_mute(self, group_call_id: int, muted: bool) -> None:
         session = self.group_calls.get(group_call_id)
@@ -831,19 +881,45 @@ class CallService:
             session.is_muted = False
         await self._announce("Muted" if muted else "Unmuted", True)
 
-    async def raise_hand(self, group_call_id: int) -> None:
+    async def load_participants(self, group_call_id: int) -> None:
+        await self._gateway.request({"@type": "loadGroupCallParticipants",
+                                     "group_call_id": group_call_id, "limit": 100})
+
+    async def set_participant_volume(self, group_call_id: int, key: int, percent: int) -> None:
+        session = self.group_calls.get(group_call_id)
+        p = session.participants.get(key) if session else None
+        if not p or p.get("is_current_user") or not 1 <= percent <= 200:
+            raise ValueError("Select another active participant and a volume from 1 to 200 percent.")
+        await self._gateway.request({"@type": "setGroupCallParticipantVolumeLevel",
+            "group_call_id": group_call_id, "participant_id": p["participant_id"],
+            "volume_level": percent * 100})
+        if key in session.participants:
+            session.participants[key] = {**session.participants[key], "volume_level": percent * 100}
+            self._refresh_gains(session)
+
+    def _refresh_gains(self, session: GroupCallSession):
+        # TDLib exposes signed 32-bit IDs while WebRTC uses unsigned SSRCs.
+        session.gains = {
+            int(p["audio_source_id"]) & 0xffffffff:
+            (0 if p.get("is_muted_for_current_user") else int(p.get("volume_level", 10000)))
+            for p in session.participants.values() if p.get("audio_source_id")
+        }
+        self._bus.publish_soon(GroupCallParticipantsUpdated(group_call_id=session.group_call_id))
+
+    async def raise_hand(self, group_call_id: int, raised: bool = True) -> None:
         participant = await self._self_participant()
         if participant is None:
-            logger.warning("Cannot raise hand without our own user id")
-            return
+            raise RuntimeError("Cannot identify the current participant.")
         await self._gateway.request(
             {
                 "@type": "toggleGroupCallParticipantIsHandRaised",
                 "group_call_id": group_call_id,
                 "participant_id": participant,
-                "is_hand_raised": True,
+                "is_hand_raised": raised,
             }
         )
+        if session := self.group_calls.get(group_call_id):
+            session.hand_raised = raised
 
     async def end_group_call(self, group_call_id: int) -> None:
         await self._exit_group(group_call_id, "endGroupCall")
@@ -979,11 +1055,13 @@ class CallService:
         if session is None or not participant:
             return
         pid = json.dumps(participant.get("participant_id", {}), sort_keys=True)
-        if participant.get("order") == "0":
+        if participant.get("order") in ("", "0"):
             session.participants.pop(hash(pid), None)
         else:
             session.participants[hash(pid)] = participant
-        self._bus.publish_soon(GroupCallParticipantsUpdated(group_call_id=gc_id))
+        if participant.get("is_current_user"):
+            session.hand_raised = bool(participant.get("is_hand_raised"))
+        self._refresh_gains(session)
 
     @staticmethod
     def _rtc_servers(state_obj: dict[str, Any]) -> list[Any]:

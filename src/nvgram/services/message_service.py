@@ -8,6 +8,16 @@ from typing import Any
 from nvgram.core.tdlib_gateway import TDLibGateway
 
 
+REPEAT_DAYS = {0: "Once", 1: "Daily", 7: "Weekly", 14: "Every two weeks", 30: "Every 30 days", 91: "Every 91 days", 182: "Every 182 days", 365: "Every 365 days"}
+
+
+def retryable(message):
+    state = message.get("sending_state") or {}
+    return bool(state.get("@type") == "messageSendingStateFailed" and state.get("can_retry")
+                and not state.get("need_another_reply_quote")
+                and not state.get("required_paid_message_star_count"))
+
+
 class MessageService:
     """Handles all message operations including attachments, threads, bots, polls, and search."""
 
@@ -69,6 +79,8 @@ class MessageService:
         disable_notification: bool = False,
         entities: list[dict[str, Any]] | None = None,
         when_online: bool = False,
+        repeat_days: int = 0,
+        preview: str = "auto",
     ) -> dict[str, Any]:
         formatted: dict[str, Any] = {"@type": "formattedText", "text": text}
         if entities:
@@ -94,12 +106,24 @@ class MessageService:
                     "position": 0,
                 }
             payload["reply_to"] = reply_to
+        if preview not in ("auto", "off", "above", "small", "large"):
+            raise ValueError("Unknown link preview option")
+        if preview != "auto":
+            payload["input_message_content"]["link_preview_options"] = {
+                "@type": "linkPreviewOptions", "is_disabled": preview == "off",
+                "show_above_text": preview == "above", "url": "",
+                "force_small_media": preview == "small", "force_large_media": preview == "large"
+            }
+        if repeat_days not in REPEAT_DAYS or (repeat_days and schedule_date <= 0):
+            raise ValueError("Choose a supported interval and a first delivery time")
         if schedule_date and when_online:
             raise ValueError("Choose a date or online delivery.")
         opts = self._build_send_options(schedule_date, disable_notification)
         if when_online:
             opts = {"@type": "messageSendOptions", "disable_notification": disable_notification,
                     "scheduling_state": {"@type": "messageSchedulingStateSendWhenOnline"}}
+        if repeat_days:
+            opts["scheduling_state"]["repeat_period"] = repeat_days * 86400
         if opts:
             payload["options"] = opts
         return await self._gateway.request(payload)
@@ -517,6 +541,29 @@ class MessageService:
                 "synchronous": False,
             }
         )
+
+    async def pause_download(self, file_id: int):
+        await self._gateway.request({"@type": "cancelDownloadFile", "file_id": file_id, "only_if_pending": False})
+
+    async def retry_failed(self, chat_id: int, message: dict[str, Any]):
+        if not retryable(message) or message.get("chat_id") != chat_id:
+            raise ValueError("This message cannot be retried automatically.")
+        response = await self._gateway.request({
+            "@type": "resendMessages", "chat_id": chat_id, "message_ids": [message["id"]],
+            "quote": None, "paid_message_star_count": 0,
+        })
+        messages = response.get("messages")
+        if not messages or not messages[0]:
+            raise RuntimeError("Telegram did not accept this retry.")
+        return messages[0]
+
+    async def reschedule(self, chat_id: int, message_id: int, timestamp: int):
+        if timestamp <= 0:
+            raise ValueError("Choose a delivery time.")
+        await self._gateway.request({
+            "@type": "editMessageSchedulingState", "chat_id": chat_id, "message_id": message_id,
+            "scheduling_state": {"@type": "messageSchedulingStateSendAtDate","send_date":timestamp,"repeat_period":0}
+        })
 
     async def delete_file(self, file_id: int) -> None:
         """Delete a downloaded file from TDLib's local cache."""

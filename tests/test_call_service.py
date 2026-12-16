@@ -764,3 +764,41 @@ async def test_call_history_cursor_and_missed_filter(harness):
     await harness.svc.history("cursor", True)
     req = harness.transport.only("searchCallMessages")
     assert req["only_missed"] and req["offset"] == "cursor" and req["limit"] == 50
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["createCall", "acceptCall"])
+async def test_failed_handoff_restores_muted_call(harness, operation):
+    from nvgram.core.tdlib_gateway import TDLibError
+
+    svc = harness.svc
+    first = await svc.start_call(PEER_USER_ID)
+    await harness.call_ready(call_id=first)
+    svc.set_muted(first, True)
+    harness.transport.overrides[operation] = {"@type":"error","code":403,"message":"DENIED"}
+    with pytest.raises(TDLibError):
+        if operation == "createCall":
+            await svc.start_call(1000)
+        else:
+            await svc.accept_call(999)
+    assert svc.active_call_id == first and not svc.calls[first].is_held
+    assert svc.calls[first].is_muted
+
+
+@pytest.mark.asyncio
+async def test_group_invite_and_volume(harness):
+    from array import array
+
+    svc = harness.svc
+    await svc.join_group_call(GROUP_CHAT_ID, GROUP_CALL_ID)
+    await svc.invite_voice_chat(GROUP_CALL_ID, 42)
+    assert harness.transport.only("inviteVideoChatParticipants")["user_ids"] == [42]
+    session = svc.group_calls[GROUP_CALL_ID]
+    svc._handle_group_call_participant({"group_call_id": GROUP_CALL_ID, "participant": {
+        "participant_id":{"@type":"messageSenderUser","user_id":42}, "audio_source_id":-1, "order":"1"}})
+    await svc.set_participant_volume(GROUP_CALL_ID, next(iter(session.participants)), 200)
+    io = call_service_mod._AudioIO(mic_queue=asyncio.Queue(), group=session)
+    svc._audio_io[GROUP_CHAT_ID] = io
+    frame = SimpleNamespace(ssrc=0xffffffff, data=array("h",[20000,-20000]).tobytes())
+    svc._on_webrtc_frames(GROUP_CHAT_ID, "PLAYBACK", "MIC", [frame])
+    assert array("h",io.play_buf).tolist() == [32767,-32768]

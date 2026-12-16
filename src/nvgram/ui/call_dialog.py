@@ -25,6 +25,7 @@ class CallDialog(wx.Frame):
         run_async: Callable[[Any], None],
         call_id: int | None = None,
         on_closed: Callable[[int], Any] | None = None,
+        on_add: Callable[..., None] | None = None,
         on_audio: Callable[..., None] | None = None,
     ) -> None:
         super().__init__(None, title="NVGram — End-to-End Encrypted Audio Call", size=(560, 370))
@@ -81,10 +82,13 @@ class CallDialog(wx.Frame):
         self._mute_btn = wx.Button(panel, label="M&ute")
         self._hold_btn = wx.Button(panel, label="H&old")
         self._hangup_btn = wx.Button(panel, label="&Hang Up")
-        for b in (self._accept_btn, self._mute_btn, self._hold_btn, self._hangup_btn):
+        self._add_btn = wx.Button(panel, label="Add &call…")
+        self._on_add = on_add
+        self._add_btn.Bind(wx.EVT_BUTTON, lambda e: self.perform_action("add"))
+        for b in (self._add_btn, self._accept_btn, self._mute_btn, self._hold_btn, self._hangup_btn):
             row.Add(b, 1, wx.RIGHT, 6)
         sizer.Add(row, 0, wx.ALL | wx.EXPAND, 10)
-        sizer.Add(wx.StaticText(panel, label="Ctrl+A answer, Ctrl+M mute, Ctrl+H hold, Ctrl+D status, Ctrl+E end"),
+        sizer.Add(wx.StaticText(panel, label="Ctrl+A answer, Ctrl+M mute, Ctrl+H hold, Ctrl+N add call, Ctrl+D status, Ctrl+E end"),
                   0, wx.LEFT | wx.BOTTOM, 10)
         if on_audio:
             audio = wx.Button(panel, label="Noise &filters and diagnostics…")
@@ -133,6 +137,7 @@ class CallDialog(wx.Frame):
         minutes, seconds = divmod(session.duration_seconds, 60)
         self._elapsed.SetLabel(f"Duration {minutes:02d}:{seconds:02d}")
         # Another call can put this one on hold or resume it.
+        self._add_btn.Enable(bool(self._on_add) and session.state == "callStateReady" and len(self._calls.calls) == 1)
         if self._waiting_for_session or self._hold_btn.GetLabelText() != ("Resume" if session.is_held else "Hold"):
             self._refresh()
 
@@ -141,7 +146,7 @@ class CallDialog(wx.Frame):
             event.Skip()
             return
         key = event.GetKeyCode()
-        action = {ord("A"): "answer", ord("M"): "toggle", ord("H"): "hold",
+        action = {ord("N"): "add", ord("A"): "answer", ord("M"): "toggle", ord("H"): "hold",
                   ord("E"): "hangup", ord("D"): "status"}.get(key)
         if action:
             self.perform_action(action)
@@ -158,6 +163,8 @@ class CallDialog(wx.Frame):
         if action == "focus":
             self.Iconize(False)
             self.Raise()
+        elif action == "add" and self._add_btn.IsEnabled() and self._on_add:
+            self._on_add(self)
         elif action == "status":
             self._tick(None)
             mic = "Muted" if session.is_muted else "Unmuted"
@@ -210,6 +217,7 @@ class CallDialog(wx.Frame):
     def _refresh(self) -> None:
         cid = self._current_call_id()
         if cid is None or cid not in self._calls.calls:
+            self._add_btn.Disable()
             self._accept_btn.Disable()
             self._hold_btn.Disable()
             self._mute_btn.Disable()
@@ -227,6 +235,7 @@ class CallDialog(wx.Frame):
         incoming = not sess.is_outgoing and sess.state == "callStatePending"
         self._accept_btn.Enable(incoming)
         self._hangup_btn.SetLabel("&Decline" if incoming else "&Hang Up")
+        self._add_btn.Enable(bool(self._on_add) and sess.state == "callStateReady" and len(self._calls.calls) == 1)
         self._hold_btn.Enable(sess.state == "callStateReady")
         self._hold_btn.SetLabel("&Resume" if sess.is_held else "H&old")
         self._mute_btn.Enable(not sess.is_held and sess.state == "callStateReady")
@@ -257,7 +266,19 @@ class CallDialog(wx.Frame):
     def _on_accept(self, _e: wx.CommandEvent) -> None:
         cid = self._current_call_id()
         if cid is not None:
-            self._run_async(self._calls.accept_call(cid))
+            self._accept_btn.Disable()
+            future = self._run_async(self._calls.accept_call(cid))
+            if future is not None:
+                future.add_done_callback(lambda f: wx.CallAfter(self._answer_done, f))
+
+    def _answer_done(self, future):
+        if not self or self._closing:
+            return
+        try:
+            future.result()
+        except Exception as exc:
+            self._refresh_if_open()
+            self._bus.publish_soon(SpeechAnnounceRequested(f"Answer failed. {exc}", True))
 
     def _on_mute(self, _e: wx.CommandEvent) -> None:
         cid = self._current_call_id()

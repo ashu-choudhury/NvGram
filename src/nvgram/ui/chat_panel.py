@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import shutil
@@ -9,6 +10,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Any
 
 import wx
@@ -104,12 +106,16 @@ def extract_message_interactive_items(
     ft = content.get("text") or content.get("caption")
     if isinstance(ft, dict):
         text = str(ft.get("text", ""))
+        covered = []
         for ent in ft.get("entities", ()):
             etype = ent.get("type", {})
             tname = etype.get("@type", "")
             sub = _utf16_slice(text, int(ent.get("offset", 0)), int(ent.get("length", 0)))
             if not sub:
                 continue
+            if tname in ("textEntityTypeUrl", "textEntityTypeTextUrl"):
+                start = int(ent.get("offset", 0))
+                covered.append((start, start + int(ent.get("length", 0))))
             if tname == "textEntityTypeUrl":
                 url = sub if "://" in sub else f"https://{sub}"
                 items.append({"kind": "url", "label": f"Link: {sub}", "value": url})
@@ -140,6 +146,9 @@ def extract_message_interactive_items(
             r"(tg://[^\s<>()]+|https?://[^\s<>()]+|www\.[^\s<>()]+|(?:t\.me|telegram\.(?:me|dog))/[^\s<>()]+)",
             text,
         ):
+            offset = len(text[:m.start()].encode("utf-16-le")) // 2
+            if any(a <= offset < b for a, b in covered):
+                continue
             raw_url = m.group(1).rstrip(".,;:!?)]}")
             url = raw_url if "://" in raw_url else f"https://{raw_url}"
             if url not in seen_values:
@@ -159,7 +168,11 @@ def extract_message_interactive_items(
                 items.append({"kind": "open_mention", "label": f"Open {mention}", "value": val})
                 seen_values.add(key)
 
-    rm = msg.get("reply_markup", {})
+    preview = content.get("link_preview") or {}
+    address = preview.get("url")
+    if address and address not in seen_values and not any(i["kind"] == "url" for i in items):
+        items.append({"kind":"url", "label":"Link preview", "value":address})
+    rm = msg.get("reply_markup") or {}
     if rm.get("@type") == "replyMarkupInlineKeyboard":
         mid = int(msg.get("id", 0))
         for row in rm.get("rows", ()):
@@ -197,6 +210,13 @@ def extract_message_interactive_items(
                     )
                 else:
                     items.append({"kind": "unsupported", "label": f"Button: {btext}", "value": btname})
+    for item in items:
+        if item["kind"] != "url":
+            continue
+        target = item["value"]
+        title = preview.get("title") or preview.get("site_name") if target == address else None
+        label = title or item["label"]
+        item["label"] = label if target in label else f"{label} — {target}"
     return items
 
 
@@ -391,6 +411,7 @@ class ConversationPanel(wx.Panel):
         self._on_back = on_back
         self._on_open_chat = on_open_chat
         self._preferences = preferences
+        self.download_names: dict[int, str] = {}
         self.jump_history: list[int] = []
         self._chat_id: int | None = None
         self._reply_to_id: int = 0
@@ -568,6 +589,9 @@ class ConversationPanel(wx.Panel):
         self._input_ctrl.SetFocus()
 
     def _on_actions_char_hook(self, event: wx.KeyEvent) -> None:
+        if event.GetKeyCode() == wx.WXK_ESCAPE:
+            self._msg_list.SetFocus()
+            return
         if event.GetKeyCode() == wx.WXK_TAB and not event.ControlDown():
             children = [c for c in self._msg_actions_panel.GetChildren() if c.IsShown() and c.AcceptsFocus()]
             focused = wx.Window.FindFocus()
@@ -583,25 +607,32 @@ class ConversationPanel(wx.Panel):
 
     def _on_message_selected(self, msg: dict[str, Any] | None) -> None:
         """Rebuild native Tab-focusable links, commands, and inline buttons for the selected message."""
-        self._msg_actions_sizer.Clear(delete_windows=True)
         reply_info = (
             self._resolve_reply_info(msg)
             if msg and msg.get("@type") != "unread_separator"
             else None
         )
         items = extract_message_interactive_items(msg, reply_info=reply_info)
+        items.sort(key=lambda it: it["kind"] != "url")
+        if items == getattr(self, "_action_items", None) and self._msg_actions_panel.IsShown():
+            return
+        self._action_items = items
+        self._msg_actions_sizer.Clear(delete_windows=True)
         if not items:
             self._msg_actions_panel.Hide()
             self.Layout()
             return
-        for item in items[:24]:
+        for item in items:
             if item.get("kind") in ("jump_reply", "url"):
                 ctrl: wx.Control = wx.adv.HyperlinkCtrl(
                     self._msg_actions_panel,
-                    label=item["label"],
+                    label=wx.Control.Ellipsize(item["label"].replace("\n", " "), wx.ClientDC(self), wx.ELLIPSIZE_MIDDLE, 420).replace("&","&&"),
                     url=str(item.get("value") or "#"),
                 )
                 ctrl.SetName(item["label"])
+                if item["kind"] == "url":
+                    ctrl.SetToolTip(item["value"])
+                    ctrl.Bind(wx.EVT_KEY_DOWN, lambda e, it=item: self._link_key(e, it))
                 ctrl.Bind(
                     wx.adv.EVT_HYPERLINK,
                     lambda _e, it=item: self._activate_interactive_item(it),
@@ -617,6 +648,35 @@ class ConversationPanel(wx.Panel):
         self._msg_actions_panel.Show()
         self.Layout()
 
+    def _link_key(self, event, item):
+        key = event.GetKeyCode()
+        if key in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER, wx.WXK_SPACE) and not event.HasAnyModifiers():
+            self._activate_interactive_item(item)
+        elif key == ord("C") and event.GetModifiers() == wx.MOD_CONTROL:
+            self._put_clipboard_and_announce(item["value"], "Link address copied")
+        else:
+            event.Skip()
+
+    def _open_destination(self, url):
+        try:
+            parts = urlsplit(url)
+            if any(ord(ch) < 32 for ch in url) or parts.username is not None:
+                raise ValueError
+            if is_telegram_url(url):
+                self._bus.publish_soon(OpenUrlRequested(url))
+                return
+            if parts.scheme in ("http", "https") and parts.hostname:
+                if wx.LaunchDefaultBrowser(url):
+                    return
+            elif parts.scheme == "mailto" and parts.path:
+                if wx.LaunchDefaultApplication(url):
+                    return
+            else:
+                raise ValueError
+        except (ValueError, OSError, RuntimeError):
+            pass
+        self._bus.publish_soon(SpeechAnnounceRequested("Cannot open this link. Check its address or default application.", True))
+
     def _activate_interactive_item(self, item: dict[str, Any]) -> None:
         kind = item.get("kind")
         val = str(item.get("value", ""))
@@ -631,10 +691,7 @@ class ConversationPanel(wx.Panel):
             self._mark_chat_as_read_from_separator()
         elif kind == "url":
             if val:
-                if is_telegram_url(val):
-                    self._bus.publish_soon(OpenUrlRequested(val))
-                else:
-                    wx.LaunchDefaultBrowser(val)
+                self._open_destination(val)
         elif kind == "open_mention":
             if val:
                 self._bus.publish_soon(OpenUrlRequested(f"https://t.me/{val}"))
@@ -1156,15 +1213,27 @@ class ConversationPanel(wx.Panel):
         """
         if event.chat_id != self._chat_id:
             return
-        for m in self._msg_list._model.messages:
-            if int(m.get("id", -1)) == event.old_message_id:
-                m.update(event.message)
-                self._msg_list._model.refresh_message_id(int(event.message.get("id", -1)))
-                break
+        self.replace_outgoing(event.old_message_id, event.message)
+
+    def replace_outgoing(self, old_id, message):
+        model = self._msg_list._model
+        mid = message.get("id")
+        if not mid or not old_id:
+            return
+        for idx, previous in enumerate(model.messages):
+            if previous.get("id") == old_id:
+                model.messages[idx] = message
+                model._text_cache.pop(old_id, None)
+                if old_id in self._selected_ids:
+                    self._selected_ids.remove(old_id)
+                    self._selected_ids.add(mid)
+                model.refresh_message_id(mid)
+                return
 
     def _on_message_send_failed(self, event: MessageSendFailed) -> None:
         if event.chat_id != self._chat_id:
             return
+        self.replace_outgoing(event.old_message_id, event.message)
         self._run_async(
             self._bus.publish(
                 SpeechAnnounceRequested(f"Message not sent: {event.error}", True)
@@ -1752,7 +1821,7 @@ class ConversationPanel(wx.Panel):
 
         # Delivery / Read Status for outgoing messages
         if msg.get("is_outgoing"):
-            sending = msg.get("sending_state", {}).get("@type")
+            sending = (msg.get("sending_state") or {}).get("@type")
             if sending == "messageSendingStatePending":
                 extras.append("Sending...")
             elif sending == "messageSendingStateFailed":
@@ -1868,8 +1937,9 @@ class ConversationPanel(wx.Panel):
     def _on_file_progress(self, event: FileDownloadProgress) -> None:
         self._msg_list._model.file_progress[event.file_id] = event
         for idx, m in enumerate(self._msg_list._model.messages):
-            f_obj, _ = self._extract_downloadable_file(m)
+            f_obj, name = self._extract_downloadable_file(m)
             if f_obj is not None and int(f_obj.get("id", 0)) == event.file_id:
+                self.download_names[event.file_id] = name
                 if event.is_downloading_completed:
                     f_obj.setdefault("local", {})["path"] = event.local_path
                     f_obj["local"]["is_downloading_completed"] = True
@@ -1879,6 +1949,9 @@ class ConversationPanel(wx.Panel):
 
     def _on_msg_list_key(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
+        if code in (wx.WXK_MENU, wx.WXK_WINDOWS_MENU) or (code == wx.WXK_F10 and event.ShiftDown()):
+            self._on_msg_context_menu(None)
+            return
         # GTK may retain a stale internal cursor after a programmatic reply jump.
         if wx.Platform == "__WXGTK__" and not event.HasAnyModifiers() and code in (wx.WXK_DOWN, wx.WXK_UP):
             row = self._msg_list.get_selected_index()
@@ -1984,13 +2057,12 @@ class ConversationPanel(wx.Panel):
         m_viewers = menu.Append(wx.ID_ANY, "&Who Read This...")
 
         react_menu = wx.Menu()
-        for emoji in ("👍", "❤️", "😂", "🔥", "👏"):
-            item = react_menu.Append(wx.ID_ANY, emoji)
-            self.Bind(
-                wx.EVT_MENU,
-                lambda _e, em=emoji: self._react_selected(em),
-                item,
-            )
+        chosen = self._chosen_reactions(msg)
+        quick = {"👍": "Thumbs up", "❤️": "Heart", "😂": "Laugh", "🔥": "Fire", "👏": "Applause"}
+        for emoji in dict.fromkeys([*quick, *chosen]):
+            label = "Remove " if emoji in chosen else "Add "
+            item = react_menu.Append(wx.ID_ANY, label + quick.get(emoji, "reaction") + " " + emoji)
+            react_menu.Bind(wx.EVT_MENU, lambda e, em=emoji: self._react_selected(em), item)
         m_more_react = react_menu.Append(wx.ID_ANY, "&More Reactions...")
         menu.AppendSubMenu(react_menu, "Re&act")
 
@@ -2009,38 +2081,50 @@ class ConversationPanel(wx.Panel):
         m_delete = menu.Append(wx.ID_ANY, "&Delete\tDel")
 
         if m_play is not None:
-            self.Bind(wx.EVT_MENU, lambda _e: self._toggle_play_selected(), m_play)
+            menu.Bind(wx.EVT_MENU, lambda _e: self._toggle_play_selected(), m_play)
         if m_bot_btns is not None:
-            self.Bind(wx.EVT_MENU, lambda _e: self._open_bot_buttons(), m_bot_btns)
+            menu.Bind(wx.EVT_MENU, lambda _e: self._open_bot_buttons(), m_bot_btns)
         if m_poll is not None:
-            self.Bind(wx.EVT_MENU, lambda _e: self._open_poll_selected(), m_poll)
+            menu.Bind(wx.EVT_MENU, lambda _e: self._open_poll_selected(), m_poll)
         if m_comments is not None:
-            self.Bind(wx.EVT_MENU, lambda _e: self._open_comments_selected(), m_comments)
+            menu.Bind(wx.EVT_MENU, lambda _e: self._open_comments_selected(), m_comments)
         if m_jump_reply is not None:
-            self.Bind(wx.EVT_MENU, lambda _e: self._jump_to_replied_message(), m_jump_reply)
-        self.Bind(wx.EVT_MENU, lambda _e: self._toggle_select_message(), m_select)
-        self.Bind(wx.EVT_MENU, lambda _e: self._reply_selected(), m_reply)
-        self.Bind(wx.EVT_MENU, lambda _e: self._quote_reply_selected(), m_quote_reply)
+            menu.Bind(wx.EVT_MENU, lambda _e: self._jump_to_replied_message(), m_jump_reply)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._toggle_select_message(), m_select)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._reply_selected(), m_reply)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._quote_reply_selected(), m_quote_reply)
         if m_edit is not None:
-            self.Bind(wx.EVT_MENU, lambda _e: self._edit_selected(), m_edit)
-        self.Bind(wx.EVT_MENU, lambda _e: self._copy_selected(), m_copy)
-        self.Bind(wx.EVT_MENU, lambda _e: self._copy_link_selected(), m_copy_link)
-        self.Bind(wx.EVT_MENU, lambda _e: self._forward_selected(), m_fwd)
-        self.Bind(wx.EVT_MENU, lambda _e: self._pin_selected(), m_pin)
-        self.Bind(wx.EVT_MENU, lambda _e: self._show_who_read(), m_viewers)
-        self.Bind(wx.EVT_MENU, lambda _e: self._more_reactions(), m_more_react)
+            menu.Bind(wx.EVT_MENU, lambda _e: self._edit_selected(), m_edit)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._copy_selected(), m_copy)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._copy_link_selected(), m_copy_link)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._forward_selected(), m_fwd)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._pin_selected(), m_pin)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._show_who_read(), m_viewers)
+        react_menu.Bind(wx.EVT_MENU, lambda _e: self._more_reactions(), m_more_react)
         if m_download is not None:
-            self.Bind(wx.EVT_MENU, lambda _e: self._download_selected(), m_download)
+            menu.Bind(wx.EVT_MENU, lambda _e: self._download_selected(), m_download)
         if m_open_ext is not None:
-            self.Bind(wx.EVT_MENU, lambda _e: self._open_in_system_viewer(), m_open_ext)
+            menu.Bind(wx.EVT_MENU, lambda _e: self._open_in_system_viewer(), m_open_ext)
         if m_save_as is not None:
-            self.Bind(wx.EVT_MENU, lambda _e: self._save_as_selected(), m_save_as)
+            menu.Bind(wx.EVT_MENU, lambda _e: self._save_as_selected(), m_save_as)
         if m_del_local is not None:
-            self.Bind(wx.EVT_MENU, lambda _e: self._delete_local_selected(), m_del_local)
-        self.Bind(wx.EVT_MENU, lambda _e: self._delete_selected(), m_delete)
+            menu.Bind(wx.EVT_MENU, lambda _e: self._delete_local_selected(), m_del_local)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._delete_selected(), m_delete)
 
-        self._msg_list.PopupMenu(menu)
-        menu.Destroy()
+        frame = wx.GetTopLevelParent(self)
+        if hasattr(frame, "integrated"):
+            menu.AppendSeparator()
+            for title, callback in [("Toggle star", lambda: frame._toggle_star(None)),
+                                    ("Remind me…", frame.integrated.remind),
+                                    ("Retry failed message", frame.integrated.retry)]:
+                if title.startswith("Retry") and not msg.get("sending_state"):
+                    continue
+                item = menu.Append(wx.ID_ANY, title)
+                menu.Bind(wx.EVT_MENU, lambda e, fn=callback: fn(), item)
+        try:
+            self._msg_list.PopupMenu(menu)
+        finally:
+            menu.Destroy()
 
     def _reply_selected(self) -> None:
         msg = self._msg_list.get_selected_message()
@@ -2254,14 +2338,23 @@ class ConversationPanel(wx.Panel):
             emojis = await self._msg_svc.get_available_reactions(chat_id, message_id)
             if emojis:
                 wx.CallAfter(self._show_reaction_picker, chat_id, message_id, emojis)
-        except Exception:
-            pass
+            else:
+                await self._bus.publish(SpeechAnnounceRequested("No emoji reactions available.", True))
+        except Exception as exc:
+            await self._bus.publish(SpeechAnnounceRequested(f"Cannot load reactions. {exc}", True))
 
     def _show_reaction_picker(self, chat_id: int, message_id: int, emojis: list[str]) -> None:
-        dlg = wx.SingleChoiceDialog(self, "Choose reaction:", "Reactions", emojis)
+        if not self or chat_id != self._chat_id:
+            return
+        msg = next((m for m in self._msg_list._model.messages if m["id"] == message_id), None)
+        if not msg:
+            return
+        chosen = self._chosen_reactions(msg)
+        labels = [("Remove " if e in chosen else "Add ") + e for e in emojis]
+        dlg = wx.SingleChoiceDialog(self, "Choose reaction:", "Reactions", labels)
         if dlg.ShowModal() == wx.ID_OK:
             em = emojis[dlg.GetSelection()]
-            self._run_async(self._msg_svc.add_reaction(chat_id, message_id, em))
+            self._run_async(self._change_reaction(chat_id, message_id, em, em in chosen))
         dlg.Destroy()
 
     def _open_in_system_viewer(self) -> None:
@@ -2398,17 +2491,33 @@ class ConversationPanel(wx.Panel):
         if msg is not None and self._chat_id is not None:
             self._run_async(self._msg_svc.pin_message(self._chat_id, int(msg["id"])))
 
+    @staticmethod
+    def _chosen_reactions(msg):
+        info = (msg.get("interaction_info") or {}).get("reactions") or {}
+        return [r["type"]["emoji"] for r in info.get("reactions", [])
+                if r.get("is_chosen") and r.get("type", {}).get("emoji")]
+
+    async def _change_reaction(self, chat_id, mid, emoji, remove):
+        try:
+            action = self._msg_svc.remove_reaction if remove else self._msg_svc.add_reaction
+            await action(chat_id, mid, emoji)
+            message = "Reaction removed" if remove else "Reaction added"
+        except Exception as exc:
+            message = f"Reaction failed. {exc}"
+        await self._bus.publish(SpeechAnnounceRequested(message, True))
+
     def _react_selected(self, emoji: str) -> None:
         msg = self._msg_list.get_selected_message()
         if msg is not None and self._chat_id is not None:
-            self._run_async(self._msg_svc.add_reaction(self._chat_id, int(msg["id"]), emoji))
+            self._run_async(self._change_reaction(self._chat_id, int(msg["id"]), emoji, emoji in self._chosen_reactions(msg)))
 
     def _download_selected(self) -> None:
         msg = self._msg_list.get_selected_message()
         if msg is None:
             return
-        f_obj, _ = self._extract_downloadable_file(msg)
+        f_obj, name = self._extract_downloadable_file(msg)
         if f_obj is not None:
+            self.download_names[int(f_obj["id"])] = name
             self._run_async(self._msg_svc.start_download_file(int(f_obj["id"])))
 
     def _delete_local_selected(self) -> None:
@@ -2441,11 +2550,21 @@ class ConversationPanel(wx.Panel):
         dlg.Destroy()
 
     async def _download_and_save(self, file_id: int, dest_path: str) -> None:
-        downloaded = await self._msg_svc.download_file(file_id)
+        try:
+            downloaded = await self._msg_svc.download_file(file_id)
+        except Exception as exc:
+            await self._bus.publish(SpeechAnnounceRequested(f"Download failed. {exc}", True))
+            return
         src = downloaded.get("local", {}).get("path", "")
-        if src and Path(src).is_file():
-            shutil.copy2(src, dest_path)
-            await self._bus.publish(SpeechAnnounceRequested("File saved", False))
+        if not downloaded.get("local", {}).get("is_downloading_completed") or not src or not Path(src).is_file():
+            await self._bus.publish(SpeechAnnounceRequested("Download incomplete. File was not saved.", True))
+            return
+        try:
+            await asyncio.to_thread(shutil.copy2, src, dest_path)
+        except OSError as exc:
+            await self._bus.publish(SpeechAnnounceRequested(f"Could not save file. {exc}", True))
+            return
+        await self._bus.publish(SpeechAnnounceRequested("File saved", False))
 
     def _delete_selected(self) -> None:
         msg = self._msg_list.get_selected_message()
@@ -2607,22 +2726,9 @@ class ConversationPanel(wx.Panel):
         if not text:
             wx.MessageBox("Type a message first to schedule or send silently.", "Schedule", wx.OK, self)
             return
-        dlg = ScheduleSendDialog(self)
-        if dlg.ShowModal() == wx.ID_OK:
-            reply_id = self._reply_to_id
-            self._cancel_reply()
-            self._input_ctrl.Clear()
-            self._run_async(
-                self._msg_svc.send_text(
-                    self._chat_id,
-                    text,
-                    reply_to_message_id=reply_id,
-                    message_thread_id=self._message_thread_id,
-                    schedule_date=dlg.schedule_timestamp,
-                    disable_notification=dlg.silent,
-                )
-            )
-        dlg.Destroy()
+        with ScheduleSendDialog(self) as dlg:
+            if dlg.ShowModal() == wx.ID_OK:
+                self._on_send(None, **dlg.options)
 
     def _on_view_scheduled_queue(self, _event: wx.CommandEvent) -> None:
         if self._chat_id is None:
@@ -2690,7 +2796,7 @@ class ConversationPanel(wx.Panel):
         dlg.ShowModal()
         dlg.Destroy()
 
-    def _on_send(self, _event: wx.CommandEvent | None, *, when_online=False) -> None:
+    def _on_send(self, _event: wx.CommandEvent | None, *, when_online=False, **options) -> None:
         if self._chat_id is None:
             return
         text = self._input_ctrl.GetValue().strip()
@@ -2704,7 +2810,7 @@ class ConversationPanel(wx.Panel):
         chat_id = self._chat_id
         self._cancel_reply()
         self._input_ctrl.Clear()
-        future = self._run_async(self._send_text_async(chat_id, text, reply_id, reply_quote, thread_id, when_online))
+        future = self._run_async(self._send_text_async(chat_id, text, reply_id, reply_quote, thread_id, when_online, **options))
         if future is not None:
             future.add_done_callback(lambda f: wx.CallAfter(self._send_finished, f, chat_id, thread_id, text, when_online))
 
@@ -2726,6 +2832,7 @@ class ConversationPanel(wx.Panel):
         reply_quote: str,
         thread_id: int,
         when_online: bool = False,
+        **options,
     ) -> None:
         send_text = text
         entities: list[dict[str, Any]] | None = None
@@ -2745,6 +2852,7 @@ class ConversationPanel(wx.Panel):
             message_thread_id=thread_id,
             entities=entities,
             when_online=when_online,
+            **options,
         )
 
     def _on_open_profile(self, _event: wx.CommandEvent) -> None:

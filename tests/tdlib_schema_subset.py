@@ -6,6 +6,11 @@ the whole 1.2 MB schema.
 """
 
 FUNCTIONS: dict[str, tuple[tuple[str, str], ...]] = {
+    "resendMessages": (("chat_id","int53"), ("message_ids","vector<int53>"), ("quote","inputTextQuote"), ("paid_message_star_count","int53")),
+    "cancelDownloadFile": (("file_id","int32"), ("only_if_pending","Bool")),
+    "inviteVideoChatParticipants": (("group_call_id","int32"), ("user_ids","vector<int53>")),
+    "loadGroupCallParticipants": (("group_call_id","int32"), ("limit","int32")),
+    "setGroupCallParticipantVolumeLevel": (("group_call_id","int32"), ("participant_id","MessageSender"), ("volume_level","int32")),
     "acceptCall": (('call_id', 'int32'), ('protocol', 'callProtocol')),
     "addChatMembers": (('chat_id', 'int53'), ('user_ids', 'vector<int53>')),
     "addChatToList": (('chat_id', 'int53'), ('chat_list', 'ChatList')),
@@ -267,6 +272,7 @@ OPTIONAL_FIELDS: dict[str, frozenset[str]] = {
 }
 
 CLASSES: dict[str, tuple[tuple[str, str], ...]] = {
+    "linkPreviewOptions": (("is_disabled","Bool"),("url","string"),("force_small_media","Bool"),("force_large_media","Bool"),("show_above_text","Bool")),
     "blockListMain": (),
     "blockListStories": (),
     "boolFalse": (),

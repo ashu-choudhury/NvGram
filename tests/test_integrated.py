@@ -229,3 +229,63 @@ def test_quick_reply_and_switching_drafts(main_window, monkeypatch):
     assert ui.panel._input_ctrl.GetValue() == "new draft"
     ui.panel._chat_svc.set_chat_draft.assert_called_with(42, "Hello", 0)
     assert not ui.panel._draft_timer.IsRunning()
+
+
+def test_calendar_and_preview(main_window):
+    from nvgram.ui.schedule_dialog import ScheduleSendDialog
+    with ScheduleSendDialog(main_window) as dlg:
+        dlg._presets.SetSelection(5)
+        dlg.date.SetValue(wx.DateTime.Now() + wx.DateSpan(days=1))
+        dlg.preview.SetSelection(4)
+        dlg.repeat.SetSelection(1)
+        dlg.EndModal = Mock()
+        dlg._on_ok(None)
+        assert dlg.options["preview"] == "large"
+        assert dlg.options["repeat_days"] == 1
+
+
+def test_message_menu_keys_and_reaction(main_window, monkeypatch):
+    panel = main_window._conv_panel
+    view = panel._msg_list
+    msg = {"id": 77, "content": {"@type":"messageText","text":{"text":"hello"}},
+           "interaction_info":{"reactions":{"reactions":[{"is_chosen":True,
+              "type":{"@type":"reactionTypeEmoji","emoji":"👍"}}]}}}
+    view.set_messages([msg], select_index=0)
+    def popup(menu):
+        labels = [i.GetItemLabelText() for i in menu.GetMenuItems()]
+        assert {"Reply","Copy Text","React"} <= set(labels)
+        sub = menu.FindItemByPosition(labels.index("React")).GetSubMenu()
+        assert sub.FindItemByPosition(0).GetItemLabelText().startswith("Remove")
+    monkeypatch.setattr(view, "PopupMenu", popup)
+    for key in (wx.WXK_MENU, wx.WXK_WINDOWS_MENU, wx.WXK_F10):
+        event = Mock()
+        event.GetKeyCode.return_value = key
+        event.ShiftDown.return_value = True
+        panel._on_msg_list_key(event)
+        event.Skip.assert_not_called()
+
+
+def test_tab_preview_then_open(main_window, monkeypatch):
+    panel = main_window._conv_panel
+    url = "https://example.org/article?x=1&y=two"
+    launch = Mock(return_value=True)
+    monkeypatch.setattr(wx, "LaunchDefaultBrowser", launch)
+    msg = {"id": 78, "content": {"@type": "messageText", "text":{"text":"Article"},
+           "link_preview":{"url":url, "title":"News"}}}
+    panel._msg_list.set_messages([msg], select_index=0)
+    panel._msg_list.SetFocus()
+    app = wx.App.Get()
+    app.Yield()
+    sim = wx.UIActionSimulator()
+    sim.Char(wx.WXK_TAB)
+    wx.MilliSleep(40)
+    app.Yield()
+    ctrl = wx.Window.FindFocus()
+    assert url in ctrl.GetName() and "News" in ctrl.GetName()
+    launch.assert_not_called()
+    sim.Char(wx.WXK_RETURN)
+    wx.MilliSleep(40)
+    app.Yield()
+    launch.assert_called_once_with(url)
+    panel._open_destination("file:///tmp/blocked")
+    assert launch.call_count == 1
