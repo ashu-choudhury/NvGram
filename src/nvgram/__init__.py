@@ -4,7 +4,7 @@ from __future__ import annotations
 
 __version__ = "2.0.2"
 EDITION = "Integrated"
-APP_TITLE = f"NVGram {EDITION} {__version__}"
+APP_TITLE = "NVGram"
 
 
 def _attach_system_wx() -> bool:

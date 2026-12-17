@@ -11,6 +11,10 @@ from nvgram.services import updater
 class UpdateUI:
     def __init__(self, frame, menu):
         self.frame = frame
+        if updater.is_flatpak():
+            self.check_item = None
+            self.auto = None
+            return
         self.check_item = menu.Append(wx.ID_ANY, "Check for &updates…")
         self.auto = menu.AppendCheckItem(wx.ID_ANY, "Check GitHub for updates at startup")
         self.auto.Check(frame._settings_svc.prefs.check_updates)

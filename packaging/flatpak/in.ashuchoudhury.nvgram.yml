@@ -1,6 +1,6 @@
 id: in.ashuchoudhury.nvgram
 runtime: org.gnome.Platform
-runtime-version: '47'
+runtime-version: '50'
 sdk: org.gnome.Sdk
 command: nvgram
 finish-args:
@@ -22,12 +22,40 @@ modules:
         url: https://github.com/xiph/speexdsp/archive/refs/tags/SpeexDSP-1.2.1.tar.gz
         sha256: d17ca363654556a4ff1d02cc13d9eb1fc5a8642c90b40bd54ce266c3807b91a7
 
+  - name: portaudio
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DPA_BUILD_SHARED=ON
+      - -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+    sources:
+      - type: archive
+        url: https://github.com/PortAudio/portaudio/archive/refs/tags/v19.7.0.tar.gz
+        sha256: 5af29ba58bbdbb7bbcefaaecc77ec8fc413f0db6f4c4e286c40c3e1b83174fa0
+
+  - name: wxpython
+    buildsystem: simple
+    build-commands:
+      - pip3 install --verbose --no-deps --exists-action=i --no-index --find-links="file://${PWD}" --prefix=${FLATPAK_DEST} --no-build-isolation wxpython-4.3.2.tar.gz
+    sources:
+      - type: file
+        url: https://files.pythonhosted.org/packages/0b/a7/da0cde189c0764e33ddb9f326005596956855de90d889a8025d517396ab6/wxpython-4.3.2.tar.gz
+        sha256: 5531baa9344488a15081a6b2eaeb67af047d12a814cf657c082360ccc37204fb
+        dest-filename: wxpython-4.3.2.tar.gz
+
+  - python3-deps.json
+
   - name: nvgram
     buildsystem: simple
     build-commands:
-      - pip3 install --verbose --exists-action=i --no-index --find-links="file://${PWD}" --prefix=${FLATPAK_DEST} --no-build-isolation .
+      - pip3 install --verbose --no-deps --no-index --find-links="file://${PWD}" --prefix=${FLATPAK_DEST} uv_build-0.13.10-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+      - pip3 install --verbose --no-deps --exists-action=i --no-index --find-links="file://${PWD}" --prefix=${FLATPAK_DEST} --no-build-isolation .
       - install -Dm644 packaging/flatpak/in.ashuchoudhury.nvgram.desktop ${FLATPAK_DEST}/share/applications/in.ashuchoudhury.nvgram.desktop
       - install -Dm644 packaging/flatpak/in.ashuchoudhury.nvgram.metainfo.xml ${FLATPAK_DEST}/share/metainfo/in.ashuchoudhury.nvgram.metainfo.xml
+      - install -Dm644 packaging/flatpak/in.ashuchoudhury.nvgram.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/in.ashuchoudhury.nvgram.svg
     sources:
+      - type: file
+        url: https://files.pythonhosted.org/packages/66/8c/11a5de9b9be1eca3b99004bfb89a5584816ffa596d399bf6fa0dc3ac6cd5/uv_build-0.13.10-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+        sha256: cb1d63c6b2320ff01f25132f2d8f853c477a16253fee376518ef930873d94986
+        dest-filename: uv_build-0.13.10-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
       - type: dir
         path: ../..

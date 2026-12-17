@@ -27,7 +27,7 @@ from nvgram.ui.message_formatting import format_message_body
 def test_version_and_metadata_match():
     project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
     assert project["version"] == __version__
-    assert APP_TITLE == "NVGram Integrated " + __version__
+    assert APP_TITLE == "NVGram"
 
 
 def release(version="2.0.3", **kwargs):

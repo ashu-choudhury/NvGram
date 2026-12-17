@@ -3,6 +3,9 @@
   <id>in.ashuchoudhury.nvgram</id>
   <name>NVGram</name>
   <summary>Accessible, keyboard-first Telegram desktop client</summary>
+  <developer id="in.ashuchoudhury">
+    <name>Ashu Choudhury</name>
+  </developer>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
   <description>
@@ -15,4 +18,11 @@
   <launchable type="desktop-id">in.ashuchoudhury.nvgram.desktop</launchable>
   <url type="homepage">https://github.com/ashu-choudhury/nvgram</url>
   <content_rating type="oars-1.1" />
+  <releases>
+    <release version="2.0.2" date="2026-12-18">
+      <description>
+        <p>Accessible Linux calls, background mode, D-Bus notifications, and Flatpak support.</p>
+      </description>
+    </release>
+  </releases>
 </component>

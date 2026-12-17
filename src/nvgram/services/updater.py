@@ -116,6 +116,12 @@ def stage(release: Release, root: Path) -> None:
         pointer.replace(root / "current")
 
 
+def is_flatpak() -> bool:
+    return Path("/.flatpak-info").is_file() or bool(os.environ.get("FLATPAK_ID"))
+
+
 def update_directory():
+    if is_flatpak():
+        return None
     launcher = os.environ.get("NVGRAM_LINUX_LAUNCHER")
     return Path(launcher).parent / ".venv-linux/updates" if launcher else None
