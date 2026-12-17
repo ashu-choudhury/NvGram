@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>in.ashuchoudhury.nvgram</id>
+  <name>NVGram</name>
+  <summary>Accessible, keyboard-first Telegram desktop client</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      NVGram is a lightweight, keyboard-first Telegram client built with Python,
+      TDLib, wxGTK, and ntgcalls, designed for screen readers (Orca/Linda) and
+      desktop accessibility.
+    </p>
+  </description>
+  <launchable type="desktop-id">in.ashuchoudhury.nvgram.desktop</launchable>
+  <url type="homepage">https://github.com/ashu-choudhury/nvgram</url>
+  <content_rating type="oars-1.1" />
+</component>

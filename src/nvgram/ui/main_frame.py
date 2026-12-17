@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -189,6 +191,9 @@ class MainFrame(wx.Frame):
 
         self._build_menu()
         self.CreateStatusBar(2).SetStatusWidths([-1, 195])
+        self._really_quit = False
+        self._tray_icon = self._init_tray_icon()
+        self._notifier = _DesktopNotifier(self, self._show_and_open_chat)
         self._last_connection = ""
         self._connection_changed(ConnectionStateChanged(client.connection_state))
 
@@ -338,7 +343,7 @@ class MainFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, self._on_manage_folders, folders_item)
         self.Bind(wx.EVT_MENU, self._on_open_settings, settings_item)
         self.Bind(wx.EVT_MENU, lambda _e: self._run_async(self._auth_svc.logout()), logout_item)
-        self.Bind(wx.EVT_MENU, lambda _e: self.Close(), exit_item)
+        self.Bind(wx.EVT_MENU, lambda _e: self.quit_app(), exit_item)
 
     def _show_shortcuts(self, event):
         with ShortcutHelp(self) as dlg:
@@ -460,7 +465,53 @@ class MainFrame(wx.Frame):
                     return
         event.Skip()
 
+    def _init_tray_icon(self) -> Any:
+        if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("NVGRAM_NO_TRAY"):
+            return None
+        try:
+            if wx.adv.TaskBarIcon.IsAvailable():
+                return _NVGramTrayIcon(self)
+        except Exception:
+            pass
+        return None
+
+    def show_from_background(self) -> None:
+        if not self:
+            return
+        self.Show()
+        self.Iconize(False)
+        self.Raise()
+        self._run_async(self._chat_svc.set_online(True))
+
+    def _show_and_open_chat(self, chat_id: int) -> None:
+        self.show_from_background()
+        if chat_id:
+            self.open_chat_by_id(chat_id)
+
+    def quit_app(self) -> None:
+        self._really_quit = True
+        self.Close()
+
     def _on_close(self, event: wx.CloseEvent) -> None:
+        if (
+            not self._really_quit
+            and event.CanVeto()
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+            and getattr(self._settings_svc.prefs, "run_in_background", True)
+        ):
+            event.Veto()
+            self.Hide()
+            self._run_async(self._chat_svc.set_online(False))
+            return
+        if self._tray_icon is not None:
+            try:
+                self._tray_icon.RemoveIcon()
+                self._tray_icon.Destroy()
+            except Exception:
+                pass
+            self._tray_icon = None
+        if getattr(self, "_notifier", None) is not None:
+            self._notifier.close()
         self.integrated.timer.Stop()
         if self._refresh_timer is not None and self._refresh_timer.IsRunning():
             self._refresh_timer.Stop()
@@ -705,7 +756,9 @@ class MainFrame(wx.Frame):
                     True,
                 )
             )
+            dlg.Iconize(False)
             dlg.Raise()
+            dlg.RequestUserAttention()
         elif event.state in ("callStateDiscarded", "callStateError"):
             reason = {"callDiscardReasonMissed":"Missed call", "callDiscardReasonDeclined":"Call declined",
                       "callDiscardReasonDisconnected":"Call disconnected", "callDiscardReasonHungUp":"Call ended"}.get(event.reason)
@@ -737,11 +790,7 @@ class MainFrame(wx.Frame):
             self._bus.publish_soon(SpeechAnnounceRequested(f"{title}. {body}", False))
         if reading:
             return
-        try:
-            notif = wx.adv.NotificationMessage(title=title, message=body, parent=self)
-            notif.Show(timeout=wx.adv.NotificationMessage.Timeout_Auto)
-        except Exception:
-            pass
+        self._notifier.notify(title, body, event.chat_id)
 
     def _refresh_chats(self) -> None:
         if not self:
@@ -1365,3 +1414,123 @@ class MainFrame(wx.Frame):
         dlg.Destroy()
         if was_private != self._settings_svc.prefs.private_previews:
             self._on_search_text(None)
+
+
+class _NVGramTrayIcon(wx.adv.TaskBarIcon):
+    """System tray / background status icon for NVGram."""
+
+    def __init__(self, frame: MainFrame) -> None:
+        super().__init__()
+        self._frame = frame
+        icon = wx.ArtProvider.GetIcon(wx.ART_INFORMATION, wx.ART_OTHER, (16, 16))
+        if icon.IsOk():
+            self.SetIcon(icon, APP_TITLE)
+        self.Bind(wx.adv.EVT_TASKBAR_LEFT_DCLICK, lambda _e: self._frame.show_from_background())
+
+    def CreatePopupMenu(self) -> wx.Menu:  # noqa: N802
+        menu = wx.Menu()
+        m_show = menu.Append(wx.ID_ANY, "&Show NVGram")
+        menu.AppendSeparator()
+        m_quit = menu.Append(wx.ID_EXIT, "&Quit NVGram")
+        self.Bind(wx.EVT_MENU, lambda _e: self._frame.show_from_background(), m_show)
+        self.Bind(wx.EVT_MENU, lambda _e: self._frame.quit_app(), m_quit)
+        return menu
+
+
+class _DesktopNotifier:
+    """Native desktop notifications (org.freedesktop.Notifications D-Bus on Linux, wx fallback)."""
+
+    def __init__(self, parent: wx.Window, on_open_chat: Callable[[int], None]) -> None:
+        self._parent = parent
+        self._on_open_chat = on_open_chat
+        self._proxy: Any = None
+        self._sig_id: int = 0
+        self._notif_chats: dict[int, int] = {}
+        if sys.platform == "linux" and not os.environ.get("PYTEST_CURRENT_TEST"):
+            self._init_dbus()
+
+    def _init_dbus(self) -> None:
+        try:
+            import gi
+
+            gi.require_version("Gio", "2.0")
+            from gi.repository import Gio, GLib
+
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            self._proxy = Gio.DBusProxy.new_sync(
+                bus,
+                Gio.DBusProxyFlags.NONE,
+                None,
+                "org.freedesktop.Notifications",
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+                None,
+            )
+            self._glib = GLib
+            self._sig_id = bus.signal_subscribe(
+                "org.freedesktop.Notifications",
+                "org.freedesktop.Notifications",
+                "ActionInvoked",
+                "/org/freedesktop/Notifications",
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_action_invoked,
+            )
+            self._dbus_conn = bus
+        except Exception:
+            self._proxy = None
+
+    def _on_action_invoked(
+        self, _conn: Any, _sender: str, _path: str, _iface: str, _signal: str, params: Any
+    ) -> None:
+        try:
+            notif_id, _action = params.unpack()
+            chat_id = self._notif_chats.pop(int(notif_id), 0)
+            if chat_id:
+                wx.CallAfter(self._on_open_chat, chat_id)
+        except Exception:
+            pass
+
+    def notify(self, title: str, body: str, chat_id: int) -> None:
+        if self._proxy is not None:
+            try:
+                res = self._proxy.call_sync(
+                    "Notify",
+                    self._glib.Variant(
+                        "(susssasa{sv}i)",
+                        (
+                            "NVGram",
+                            0,
+                            "in.ashuchoudhury.nvgram",
+                            title,
+                            body,
+                            ["default", "Open"],
+                            {"desktop-entry": self._glib.Variant("s", "in.ashuchoudhury.nvgram")},
+                            -1,
+                        ),
+                    ),
+                    0,
+                    -1,
+                    None,
+                )
+                nid = int(res.unpack()[0])
+                self._notif_chats[nid] = chat_id
+                if len(self._notif_chats) > 100:
+                    oldest = next(iter(self._notif_chats))
+                    self._notif_chats.pop(oldest, None)
+                return
+            except Exception:
+                pass
+        try:
+            notif = wx.adv.NotificationMessage(title=title, message=body, parent=self._parent)
+            notif.Show(timeout=wx.adv.NotificationMessage.Timeout_Auto)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if getattr(self, "_dbus_conn", None) is not None and self._sig_id:
+            try:
+                self._dbus_conn.signal_unsubscribe(self._sig_id)
+            except Exception:
+                pass
+            self._sig_id = 0

@@ -20,6 +20,7 @@ from nvgram.core.event_bus import EventBus
 from nvgram.core.events import (
     CallStateChanged,
     FileDownloadProgress,
+    MessageSendSucceeded,
     NewMessageReceived,
     PlaybackStateChanged,
 )
@@ -73,6 +74,7 @@ class AudioService:
 
         self._unsubs = [
             self._bus.subscribe(NewMessageReceived, self._on_new_message, weak=False),
+            self._bus.subscribe(MessageSendSucceeded, self._on_message_sent, weak=False),
             self._bus.subscribe(CallStateChanged, self._on_call_state, weak=False),
             self._bus.subscribe(FileDownloadProgress, self._on_file_progress, weak=False),
         ]
@@ -454,6 +456,7 @@ class AudioService:
             callback=callback,
         )
         self._recording_stream.start()
+        self.play_earcon("record_start")
 
     async def stop_recording(self) -> tuple[str, int]:
         """Stop recording and encode to OGG/Opus (or WAV fallback). Returns (path, duration_s)."""
@@ -616,6 +619,49 @@ class AudioService:
             await asyncio.to_thread(self._play_pcm_sync, pcm, 48000)
         else:
             await self.play_tone(freq_hz=880.0, duration_s=0.07)
+
+    async def _on_message_sent(self, _event: MessageSendSucceeded) -> None:
+        self.play_earcon("send")
+
+    def play_earcon(self, kind: str) -> None:
+        """Play a lightweight synthesized UI/action sound effect without blocking."""
+        if not self.earcons_enabled:
+            return
+        patterns = {
+            "send": ((520.0, 0.04), (780.0, 0.05)),
+            "record_start": ((880.0, 0.045),),
+            "record_discard": ((520.0, 0.045), (360.0, 0.055)),
+            "delete": ((340.0, 0.04), (240.0, 0.05)),
+        }
+        notes = patterns.get(kind)
+        if not notes:
+            return
+        threading.Thread(
+            target=self._play_notes_sync,
+            args=(notes,),
+            name=f"nvgram-earcon-{kind}",
+            daemon=True,
+        ).start()
+
+    @staticmethod
+    def _play_notes_sync(
+        notes: tuple[tuple[float, float], ...], sample_rate: int = 44100
+    ) -> None:
+        try:
+            samples: list[float] = []
+            for freq_hz, duration_s in notes:
+                n_samples = max(1, int(sample_rate * duration_s))
+                fade = min(n_samples, int(sample_rate * 0.008))
+                for i in range(n_samples):
+                    amp = 0.14
+                    if i < fade:
+                        amp *= i / fade
+                    elif i >= n_samples - fade:
+                        amp *= (n_samples - 1 - i) / fade
+                    samples.append(amp * math.sin(2.0 * math.pi * freq_hz * (i / sample_rate)))
+            sd.play(samples, samplerate=sample_rate, blocking=True)
+        except Exception:
+            logger.debug("Audio output unavailable for earcon", exc_info=True)
 
     async def _on_call_state(self, event: CallStateChanged) -> None:
         if event.state in ("callStateDiscarded", "callStateError"):

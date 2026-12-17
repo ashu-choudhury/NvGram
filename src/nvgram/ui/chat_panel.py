@@ -2745,6 +2745,7 @@ class ConversationPanel(wx.Panel):
             if dlg.ShowModal() == wx.ID_OK:
                 revoke = revoke_cb.GetValue() if revoke_cb is not None else False
                 self._selected_ids.clear()
+                self._audio_svc.play_earcon("delete")
                 self._run_async(self._msg_svc.delete_messages(self._chat_id, ids, revoke=revoke))
         finally:
             dlg.Destroy()

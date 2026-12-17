@@ -1,0 +1,33 @@
+id: in.ashuchoudhury.nvgram
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+command: nvgram
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.kde.StatusNotifierWatcher
+  - --talk-name=org.a11y.Bus
+  - --device=all
+modules:
+  - name: speexdsp
+    buildsystem: autotools
+    sources:
+      - type: archive
+        url: https://github.com/xiph/speexdsp/archive/refs/tags/SpeexDSP-1.2.1.tar.gz
+        sha256: d17ca363654556a4ff1d02cc13d9eb1fc5a8642c90b40bd54ce266c3807b91a7
+
+  - name: nvgram
+    buildsystem: simple
+    build-commands:
+      - pip3 install --verbose --exists-action=i --no-index --find-links="file://${PWD}" --prefix=${FLATPAK_DEST} --no-build-isolation .
+      - install -Dm644 packaging/flatpak/in.ashuchoudhury.nvgram.desktop ${FLATPAK_DEST}/share/applications/in.ashuchoudhury.nvgram.desktop
+      - install -Dm644 packaging/flatpak/in.ashuchoudhury.nvgram.metainfo.xml ${FLATPAK_DEST}/share/metainfo/in.ashuchoudhury.nvgram.metainfo.xml
+    sources:
+      - type: dir
+        path: ../..

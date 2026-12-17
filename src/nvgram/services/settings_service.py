@@ -28,6 +28,7 @@ class AppPreferences(msgspec.Struct):
     earcons_enabled: bool = True
     announce_incoming_messages: bool = True
     announce_typing: bool = False
+    run_in_background: bool = True
     language_code: str = "en"
 
 
