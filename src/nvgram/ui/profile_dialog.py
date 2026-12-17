@@ -77,6 +77,7 @@ class _MediaTabPanel(wx.Panel):
         bus: EventBus,
         msg_svc: MessageService,
         run_async: Callable[[Any], None],
+        on_jump_to_message: Callable[[int, int], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._filter_type = filter_type
@@ -84,6 +85,7 @@ class _MediaTabPanel(wx.Panel):
         self._bus = bus
         self._msg_svc = msg_svc
         self._run_async = run_async
+        self._on_jump_to_message = on_jump_to_message
         self._messages: list[dict[str, Any]] = []
         self._file_progress: dict[int, FileDownloadProgress] = {}
         self._loading = False
@@ -104,12 +106,18 @@ class _MediaTabPanel(wx.Panel):
 
         self._list = _LazyListCtrl(self, title)
         sizer.Add(self._list, 1, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
+        btn_row = wx.BoxSizer(wx.HORIZONTAL)
+        self._action_btn = wx.Button(self, label="Do&wnload")
+        self._action_btn.Disable()
+        self._action_btn.Bind(wx.EVT_BUTTON, lambda _e: self._on_primary_action())
+        btn_row.Add(self._action_btn, 0)
+        sizer.Add(btn_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
         self.SetSizer(sizer)
 
         self._search_ctrl.Bind(wx.EVT_TEXT_ENTER, self._on_search)
         search_btn.Bind(wx.EVT_BUTTON, self._on_search)
         self._list.Bind(dv.EVT_DATAVIEW_SELECTION_CHANGED, self._on_select)
-        self._list.Bind(dv.EVT_DATAVIEW_ITEM_ACTIVATED, lambda _e: self._download_selected())
+        self._list.Bind(dv.EVT_DATAVIEW_ITEM_ACTIVATED, lambda _e: self._on_primary_action())
         self._list.Bind(wx.EVT_KEY_DOWN, self._on_key)
         self._list.Bind(wx.EVT_CONTEXT_MENU, self._on_context_menu)
 
@@ -128,6 +136,7 @@ class _MediaTabPanel(wx.Panel):
         idx = self._list.selected_index()
         if idx >= len(self._messages) - 5 and not self._loading and not self._exhausted:
             self._run_async(self._fetch_next_page(reset=False))
+        self._update_action_button()
         event.Skip()
 
     async def _fetch_next_page(self, *, reset: bool) -> None:
@@ -167,6 +176,7 @@ class _MediaTabPanel(wx.Panel):
             self._list.model.set_labels(labels)
         else:
             self._list.model.append_labels(labels)
+        self._update_action_button()
 
     @staticmethod
     def _extract_file(msg: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
@@ -218,17 +228,78 @@ class _MediaTabPanel(wx.Panel):
         for idx, m in enumerate(self._messages):
             f_obj, _ = self._extract_file(m)
             if f_obj is not None and int(f_obj.get("id", 0)) == event.file_id:
+                local = f_obj.setdefault("local", {})
+                local["is_downloading_active"] = event.is_downloading_active
                 if event.is_downloading_completed:
-                    f_obj.setdefault("local", {})["path"] = event.local_path
-                    f_obj["local"]["is_downloading_completed"] = True
+                    local["path"] = event.local_path
+                    local["is_downloading_completed"] = True
                 self._list.model.labels[idx] = self._format_item(m)
                 self._list.model.RowChanged(idx)
+                if idx == self._list.selected_index():
+                    self._update_action_button()
                 break
+
+    def _file_state(self, msg: dict[str, Any]) -> tuple[str, int, str]:
+        f_obj, _ = self._extract_file(msg)
+        if f_obj is None:
+            return ("none", 0, "")
+        fid = int(f_obj.get("id", 0))
+        local = f_obj.get("local", {})
+        prog = self._file_progress.get(fid)
+        path = (prog.local_path if prog and prog.local_path else "") or str(local.get("path", ""))
+        completed = (prog is not None and prog.is_downloading_completed) or bool(local.get("is_downloading_completed"))
+        if completed and path and Path(path).is_file():
+            return ("open", fid, path)
+        active = (prog is not None and prog.is_downloading_active) or bool(local.get("is_downloading_active"))
+        if active:
+            return ("cancel", fid, "")
+        return ("download", fid, "")
+
+    def _update_action_button(self) -> None:
+        idx = self._list.selected_index()
+        if not (0 <= idx < len(self._messages)):
+            self._action_btn.SetLabel("Do&wnload")
+            self._action_btn.Disable()
+            return
+        state, _, _ = self._file_state(self._messages[idx])
+        if state == "open":
+            self._action_btn.SetLabel("&Open")
+            self._action_btn.Enable()
+        elif state == "cancel":
+            self._action_btn.SetLabel("&Cancel")
+            self._action_btn.Enable()
+        elif state == "download":
+            self._action_btn.SetLabel("Do&wnload")
+            self._action_btn.Enable()
+        else:
+            self._action_btn.SetLabel("Do&wnload")
+            self._action_btn.Disable()
+
+    def _on_primary_action(self) -> None:
+        idx = self._list.selected_index()
+        if not (0 <= idx < len(self._messages)):
+            return
+        state, fid, path = self._file_state(self._messages[idx])
+        if state == "open" and path:
+            wx.LaunchDefaultApplication(path)
+        elif state == "cancel" and fid:
+            self._file_progress.pop(fid, None)
+            f_obj, _ = self._extract_file(self._messages[idx])
+            if f_obj is not None:
+                f_obj.setdefault("local", {})["is_downloading_active"] = False
+            self._run_async(self._msg_svc.pause_download(fid))
+            self._update_action_button()
+        elif state == "download" and fid:
+            f_obj, _ = self._extract_file(self._messages[idx])
+            if f_obj is not None:
+                f_obj.setdefault("local", {})["is_downloading_active"] = True
+            self._run_async(self._msg_svc.start_download_file(fid))
+            self._update_action_button()
 
     def _on_key(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
-            self._download_selected()
+            self._on_primary_action()
         elif event.ControlDown() and code == ord("S"):
             self._save_as_selected()
         elif code == wx.WXK_DELETE:
@@ -240,18 +311,31 @@ class _MediaTabPanel(wx.Panel):
         idx = self._list.selected_index()
         if not (0 <= idx < len(self._messages)):
             return
-        f_obj, _ = self._extract_file(self._messages[idx])
-        if f_obj is None:
+        msg = self._messages[idx]
+        f_obj, _ = self._extract_file(msg)
+        if f_obj is None and self._on_jump_to_message is None:
             return
         menu = wx.Menu()
-        m_dl = menu.Append(wx.ID_ANY, "Do&wnload\tEnter")
-        m_save = menu.Append(wx.ID_ANY, "&Save As...\tCtrl+S")
-        m_del = menu.Append(wx.ID_ANY, "De&lete Local File\tDel")
-        self.Bind(wx.EVT_MENU, lambda _e: self._download_selected(), m_dl)
-        self.Bind(wx.EVT_MENU, lambda _e: self._save_as_selected(), m_save)
-        self.Bind(wx.EVT_MENU, lambda _e: self._delete_local_selected(), m_del)
+        m_jump = menu.Append(wx.ID_ANY, "&Jump to Message") if self._on_jump_to_message is not None else None
+        state, _, _ = self._file_state(msg)
+        primary_label = {"open": "&Open\tEnter", "cancel": "&Cancel Download\tEnter"}.get(state, "Do&wnload\tEnter")
+        m_dl = menu.Append(wx.ID_ANY, primary_label) if f_obj is not None else None
+        m_save = menu.Append(wx.ID_ANY, "&Save As...\tCtrl+S") if f_obj is not None else None
+        m_del = menu.Append(wx.ID_ANY, "De&lete Local File\tDel") if f_obj is not None else None
+        if m_jump is not None:
+            self.Bind(wx.EVT_MENU, lambda _e, mid=int(msg.get("id", 0)): self._jump_to(mid), m_jump)
+        if m_dl is not None:
+            self.Bind(wx.EVT_MENU, lambda _e: self._on_primary_action(), m_dl)
+        if m_save is not None:
+            self.Bind(wx.EVT_MENU, lambda _e: self._save_as_selected(), m_save)
+        if m_del is not None:
+            self.Bind(wx.EVT_MENU, lambda _e: self._delete_local_selected(), m_del)
         self._list.PopupMenu(menu)
         menu.Destroy()
+
+    def _jump_to(self, message_id: int) -> None:
+        if self._on_jump_to_message is not None and message_id > 0:
+            self._on_jump_to_message(self._chat_id, message_id)
 
     def _download_selected(self) -> None:
         idx = self._list.selected_index()
@@ -313,6 +397,7 @@ class ProfileDialog(wx.Dialog):
         secret_svc: SecretChatService,
         run_async: Callable[[Any], None],
         on_open_chat: Callable[[int], None] | None = None,
+        on_jump_to_message: Callable[[int, int], None] | None = None,
     ) -> None:
         chat = client.chats.get(chat_id, {})
         title = chat.get("title", f"Chat {chat_id}")
@@ -325,8 +410,11 @@ class ProfileDialog(wx.Dialog):
         self._secret_svc = secret_svc
         self._run_async = run_async
         self._on_open_chat = on_open_chat
+        self._on_jump_to_message = on_jump_to_message
         self._common_groups: list[dict[str, Any]] = []
         self._media_tabs: list[_MediaTabPanel] = []
+        self._member_uids: list[int] = []
+        self._member_statuses: list[dict[str, Any]] = []
         self._members_offset = 0
         self._members_loading = False
         self._members_exhausted = False
@@ -343,11 +431,11 @@ class ProfileDialog(wx.Dialog):
         info_sizer.Add(self._info_text, 1, wx.ALL | wx.EXPAND, 10)
 
         btn_row = wx.BoxSizer(wx.HORIZONTAL)
+        self._chat_btn = wx.Button(info_panel, label="&Chat")
         self._mute_btn = wx.Button(info_panel, label="Toggle &Mute")
-        self._secret_btn = wx.Button(info_panel, label="Start &Secret Chat")
         self._block_btn = wx.Button(info_panel, label="&Block User")
+        btn_row.Add(self._chat_btn, 0, wx.RIGHT, 8)
         btn_row.Add(self._mute_btn, 0, wx.RIGHT, 8)
-        btn_row.Add(self._secret_btn, 0, wx.RIGHT, 8)
         btn_row.Add(self._block_btn, 0)
         info_sizer.Add(btn_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
         info_panel.SetSizer(info_sizer)
@@ -355,6 +443,8 @@ class ProfileDialog(wx.Dialog):
 
         ctype = chat.get("type", {})
         ctype_name = ctype.get("@type", "")
+        self._chat_btn.Show(ctype_name == "chatTypePrivate" and self._on_open_chat is not None)
+        self._chat_btn.Bind(wx.EVT_BUTTON, self._on_open_this_chat)
 
         # Tab 2: Members (unlimited lazy DataViewCtrl for Groups / Supergroups)
         self._members_list: _LazyListCtrl | None = None
@@ -363,6 +453,9 @@ class ProfileDialog(wx.Dialog):
             members_panel = wx.Panel(notebook)
             m_sizer = wx.BoxSizer(wx.VERTICAL)
             self._members_list = _LazyListCtrl(members_panel, "Members")
+            self._members_list.Bind(dv.EVT_DATAVIEW_ITEM_ACTIVATED, lambda _e: self._open_member_info())
+            self._members_list.Bind(wx.EVT_CONTEXT_MENU, self._on_member_context_menu)
+            self._members_list.Bind(wx.EVT_KEY_DOWN, self._on_member_key)
             m_sizer.Add(self._members_list, 1, wx.ALL | wx.EXPAND, 8)
             members_panel.SetSizer(m_sizer)
             notebook.AddPage(members_panel, "Members")
@@ -378,7 +471,16 @@ class ProfileDialog(wx.Dialog):
             ("Photos", "searchMessagesFilterPhoto"),
             ("Links", "searchMessagesFilterUrl"),
         ):
-            tab = _MediaTabPanel(notebook, tab_title, f_type, chat_id, bus, msg_svc, run_async)
+            tab = _MediaTabPanel(
+                notebook,
+                tab_title,
+                f_type,
+                chat_id,
+                bus,
+                msg_svc,
+                run_async,
+                on_jump_to_message=self._jump_from_tab,
+            )
             self._media_tabs.append(tab)
             notebook.AddPage(tab, tab_title)
 
@@ -403,8 +505,8 @@ class ProfileDialog(wx.Dialog):
 
         close_btn.Bind(wx.EVT_BUTTON, lambda _e: self.Close())
         self.Bind(wx.EVT_CLOSE, self._on_close)
+        self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
         self._mute_btn.Bind(wx.EVT_BUTTON, self._on_toggle_mute)
-        self._secret_btn.Bind(wx.EVT_BUTTON, self._on_start_secret)
         self._block_btn.Bind(wx.EVT_BUTTON, self._on_block)
 
         self._user_id = int(ctype["user_id"]) if ctype_name == "chatTypePrivate" else None
@@ -412,12 +514,16 @@ class ProfileDialog(wx.Dialog):
         if self._user_id is not None:
             self._run_async(self._load_user_details(self._user_id))
         else:
-            self._secret_btn.Hide()
             self._block_btn.Hide()
             if self._supergroup_id is not None:
                 self._run_async(self._load_supergroup_info_and_members(self._supergroup_id))
             elif ctype_name == "chatTypeBasicGroup":
                 self._run_async(self._load_basic_group_details(int(ctype["basic_group_id"])))
+
+    def _jump_from_tab(self, chat_id: int, message_id: int) -> None:
+        if self._on_jump_to_message is not None:
+            self._on_jump_to_message(chat_id, message_id)
+        self.EndModal(wx.ID_OK)
 
     def _on_close(self, event: wx.CloseEvent) -> None:
         for tab in self._media_tabs:
@@ -499,8 +605,8 @@ class ProfileDialog(wx.Dialog):
             self._members_offset += len(members)
             if len(members) < 200:
                 self._members_exhausted = True
-            labels = self._format_members(members)
-            wx.CallAfter(self._append_members, labels)
+            labels, uids, statuses = self._format_members(members)
+            wx.CallAfter(self._append_members, labels, uids, statuses)
         finally:
             self._members_loading = False
 
@@ -508,7 +614,8 @@ class ProfileDialog(wx.Dialog):
         try:
             full = await self._chat_svc.get_basic_group_full_info(bg_id)
             wx.CallAfter(self._apply_group_info, full)
-            wx.CallAfter(self._append_members, self._format_members(full.get("members", [])))
+            labels, uids, statuses = self._format_members(full.get("members", []))
+            wx.CallAfter(self._append_members, labels, uids, statuses)
         except Exception:
             pass
 
@@ -518,8 +625,18 @@ class ProfileDialog(wx.Dialog):
         if count := full.get("member_count"):
             self._info_text.AppendText(f"\nTotal Members: {count}")
 
-    def _format_members(self, members: list[dict[str, Any]]) -> list[str]:
+    def _format_members(
+        self, members: list[dict[str, Any]]
+    ) -> tuple[list[str], list[int], list[dict[str, Any]]]:
         labels: list[str] = []
+        uids: list[int] = []
+        statuses: list[dict[str, Any]] = []
+        role_map = {
+            "chatMemberStatusCreator": "Owner",
+            "chatMemberStatusAdministrator": "Admin",
+            "chatMemberStatusRestricted": "Restricted",
+            "chatMemberStatusBanned": "Banned",
+        }
         for m in members:
             mid = m.get("member_id", {})
             if mid.get("@type") == "messageSenderUser":
@@ -527,12 +644,202 @@ class ProfileDialog(wx.Dialog):
                 user = self._client.users.get(uid, {})
                 name = user.get("first_name", f"User {uid}")
                 status = format_user_status(user.get("status"))
-                labels.append(f"{name} — {status}")
-        return labels
+                st = m.get("status") or {}
+                role = role_map.get(st.get("@type", ""), "")
+                label = f"{name} ({role}) — {status}" if role else f"{name} — {status}"
+                labels.append(label)
+                uids.append(uid)
+                statuses.append(st)
+        return labels, uids, statuses
 
-    def _append_members(self, labels: list[str]) -> None:
+    def _append_members(
+        self,
+        labels: list[str],
+        uids: list[int] | None = None,
+        statuses: list[dict[str, Any]] | None = None,
+    ) -> None:
         if self._members_list is not None and labels:
             self._members_list.model.append_labels(labels)
+            if uids:
+                self._member_uids.extend(uids)
+            if statuses:
+                self._member_statuses.extend(statuses)
+
+    def _selected_member_uid(self) -> int | None:
+        if self._members_list is None:
+            return None
+        idx = self._members_list.selected_index()
+        if 0 <= idx < len(self._member_uids):
+            return self._member_uids[idx]
+        return None
+
+    def _on_member_key(self, event: wx.KeyEvent) -> None:
+        code = event.GetKeyCode()
+        if code in (wx.WXK_MENU, wx.WXK_WINDOWS_MENU) or (code == wx.WXK_F10 and event.ShiftDown()):
+            self._on_member_context_menu(None)
+            return
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+            self._open_member_info()
+            return
+        event.Skip()
+
+    def _my_admin_rights(self) -> tuple[bool, bool, bool]:
+        """Return (is_owner, can_restrict, can_promote) for the current user in this chat."""
+        chat = self._client.chats.get(self._chat_id, {})
+        ctype = chat.get("type", {})
+        tname = ctype.get("@type", "")
+        st: dict[str, Any] = {}
+        if tname == "chatTypeSupergroup":
+            sg = self._client.supergroups.get(int(ctype.get("supergroup_id", 0)), {})
+            st = sg.get("status", {})
+        elif tname == "chatTypeBasicGroup":
+            bg = self._client.basic_groups.get(int(ctype.get("basic_group_id", 0)), {})
+            st = bg.get("status", {})
+        stype = st.get("@type", "")
+        if stype == "chatMemberStatusCreator":
+            return True, True, True
+        if stype == "chatMemberStatusAdministrator":
+            rights = st.get("rights") or {}
+            return False, bool(rights.get("can_restrict_members", False)), bool(rights.get("can_promote_members", False))
+        return False, False, False
+
+    def _on_member_context_menu(self, _event: wx.ContextMenuEvent | None) -> None:
+        uid = self._selected_member_uid()
+        if uid is None or self._members_list is None:
+            return
+        idx = self._members_list.selected_index()
+        target_st = self._member_statuses[idx] if 0 <= idx < len(self._member_statuses) else {}
+        target_type = target_st.get("@type", "")
+        my_id = getattr(self._client, "my_user_id", 0)
+        is_owner, can_restrict, can_promote = self._my_admin_rights()
+        modifiable = uid != my_id and target_type != "chatMemberStatusCreator"
+
+        menu = wx.Menu()
+        m_info = menu.Append(wx.ID_ANY, "&View Info\tEnter")
+        m_chat = menu.Append(wx.ID_ANY, "&Chat")
+        menu.Bind(wx.EVT_MENU, lambda _e: self._open_member_info(), m_info)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._open_member_chat(uid), m_chat)
+
+        if modifiable and can_promote and (is_owner or target_type != "chatMemberStatusAdministrator"):
+            menu.AppendSeparator()
+            if target_type == "chatMemberStatusAdministrator":
+                m_demote = menu.Append(wx.ID_ANY, "&Demote to Member")
+                menu.Bind(
+                    wx.EVT_MENU,
+                    lambda _e: self._set_member_status(uid, {"@type": "chatMemberStatusMember", "member_until_date": 0}),
+                    m_demote,
+                )
+            else:
+                m_promote = menu.Append(wx.ID_ANY, "&Promote to Admin")
+                admin_rights = {
+                    "@type": "chatAdministratorRights",
+                    "can_manage_chat": True,
+                    "can_change_info": False,
+                    "can_post_messages": True,
+                    "can_edit_messages": False,
+                    "can_delete_messages": True,
+                    "can_invite_users": True,
+                    "can_restrict_members": True,
+                    "can_pin_messages": True,
+                    "can_manage_topics": False,
+                    "can_promote_members": False,
+                    "can_manage_video_chats": True,
+                    "is_anonymous": False,
+                }
+                menu.Bind(
+                    wx.EVT_MENU,
+                    lambda _e, r=admin_rights: self._set_member_status(
+                        uid, {"@type": "chatMemberStatusAdministrator", "can_be_edited": True, "rights": r}
+                    ),
+                    m_promote,
+                )
+
+        if modifiable and can_restrict:
+            m_kick = menu.Append(wx.ID_ANY, "&Kick from Group")
+            m_ban = menu.Append(wx.ID_ANY, "&Ban from Group")
+            menu.Bind(
+                wx.EVT_MENU,
+                lambda _e: self._set_member_status(uid, {"@type": "chatMemberStatusLeft"}),
+                m_kick,
+            )
+            menu.Bind(
+                wx.EVT_MENU,
+                lambda _e: self._set_member_status(uid, {"@type": "chatMemberStatusBanned", "banned_until_date": 0}),
+                m_ban,
+            )
+
+        self._members_list.PopupMenu(menu)
+        menu.Destroy()
+
+    def _set_member_status(self, uid: int, status: dict[str, Any]) -> None:
+        async def _apply() -> None:
+            try:
+                await self._chat_svc.set_chat_member_status(self._chat_id, uid, status)
+                await self._bus.publish(SpeechAnnounceRequested("Member updated", True))
+            except Exception as exc:
+                await self._bus.publish(SpeechAnnounceRequested(f"Action failed: {exc}", True))
+
+        self._run_async(_apply())
+
+    def _open_member_info(self) -> None:
+        uid = self._selected_member_uid()
+        if uid is None:
+            return
+
+        async def _open() -> None:
+            chat = await self._chat_svc.open_or_create_private_chat(uid)
+            cid = int(chat.get("id", 0))
+            if cid:
+                wx.CallAfter(self._show_member_profile, cid)
+
+        self._run_async(_open())
+
+    def _show_member_profile(self, chat_id: int) -> None:
+        if not self:
+            return
+        dlg = ProfileDialog(
+            self,
+            chat_id,
+            self._bus,
+            self._client,
+            self._chat_svc,
+            self._msg_svc,
+            self._secret_svc,
+            self._run_async,
+            on_open_chat=self._on_open_chat,
+            on_jump_to_message=self._on_jump_to_message,
+        )
+        dlg.ShowModal()
+        dlg.Destroy()
+
+    def _open_member_chat(self, uid: int) -> None:
+        if self._on_open_chat is None:
+            return
+
+        async def _open() -> None:
+            chat = await self._chat_svc.open_or_create_private_chat(uid)
+            cid = int(chat.get("id", 0))
+            if cid:
+                wx.CallAfter(self._jump_and_close, cid)
+
+        self._run_async(_open())
+
+    def _jump_and_close(self, chat_id: int) -> None:
+        if self._on_open_chat is not None:
+            self._on_open_chat(chat_id)
+        if self:
+            self.EndModal(wx.ID_OK)
+
+    def _on_char_hook(self, event: wx.KeyEvent) -> None:
+        if event.GetKeyCode() == wx.WXK_ESCAPE:
+            self.EndModal(wx.ID_CANCEL)
+            return
+        event.Skip()
+
+    def _on_open_this_chat(self, _event: wx.CommandEvent) -> None:
+        if self._on_open_chat is not None:
+            self._on_open_chat(self._chat_id)
+            self.EndModal(wx.ID_OK)
 
     def _on_groups_key(self, event: wx.KeyEvent) -> None:
         if event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
@@ -583,8 +890,17 @@ class ProfileDialog(wx.Dialog):
         self.Close()
 
     def _on_start_secret(self, _event: wx.CommandEvent) -> None:
-        if self._user_id is not None:
-            self._run_async(self._secret_svc.create_secret_chat(self._user_id))
+        if self._user_id is None:
+            return
+
+        async def _start() -> None:
+            chat = await self._secret_svc.create_secret_chat(self._user_id)
+            cid = int(chat.get("id", 0)) if isinstance(chat, dict) else 0
+            if cid and self._on_open_chat is not None:
+                wx.CallAfter(self._jump_and_close, cid)
+
+        self._run_async(_start())
+        if self._on_open_chat is None:
             self.Close()
 
     def _on_block(self, _event: wx.CommandEvent) -> None:

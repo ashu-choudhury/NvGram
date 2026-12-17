@@ -768,25 +768,98 @@ class MainFrame(wx.Frame):
 
         for chat in chats:
             cid = int(chat["id"])
-            title = chat.get("title", f"Chat {cid}")
-            unread = int(chat.get("unread_count", 0))
-            marked_unread = bool(chat.get("is_marked_as_unread", False))
-            preview = self._format_last_message(chat.get("last_message"), chat=chat)
-            parts = [title]
-            if unread > 0:
-                parts.append(f"{unread} unread")
-            elif marked_unread:
-                parts.append("unread")
-            if preview and not self._settings_svc.prefs.private_previews:
-                parts.append(preview)
-            rows.append(_ChatRow(kind="chat", chat_id=cid, label=" — ".join(parts)))
+            rows.append(_ChatRow(kind="chat", chat_id=cid, label=self._format_chat_row_label(chat)))
 
         self._chat_list.set_rows(rows)
+
+    def _chat_kind_label(self, chat: dict[str, Any]) -> str:
+        ctype = chat.get("type", {})
+        tname = ctype.get("@type", "")
+        if tname == "chatTypeSupergroup":
+            sg = self._client.supergroups.get(int(ctype.get("supergroup_id", 0)), {})
+            return "Channel" if sg.get("is_channel") else "Group"
+        if tname == "chatTypeBasicGroup":
+            return "Group"
+        if tname == "chatTypeSecret":
+            return "Secret Chat"
+        if tname == "chatTypePrivate":
+            uid = int(ctype.get("user_id", 0))
+            if uid and uid == getattr(self._client, "my_user_id", 0):
+                return "Saved Messages"
+            user = self._client.users.get(uid, {})
+            if user.get("type", {}).get("@type") == "userTypeBot":
+                return "Bot"
+            return "Private"
+        return "Chat"
+
+    def _is_chat_pinned(self, chat: dict[str, Any]) -> bool:
+        for pos in chat.get("positions", ()):
+            cl = pos.get("list", {})
+            if cl.get("@type") == self._current_list and (
+                self._current_list != "chatListFolder"
+                or int(cl.get("chat_folder_id", 0)) == self._current_folder_id
+            ):
+                return bool(pos.get("is_pinned", False))
+        return False
+
+    @staticmethod
+    def _format_chat_time(ts: int) -> str:
+        if ts <= 0:
+            return ""
+        from datetime import datetime
+
+        dt = datetime.fromtimestamp(ts)
+        hour = dt.hour % 12 or 12
+        ampm = "AM" if dt.hour < 12 else "PM"
+        time_part = f"{hour}:{dt.minute:02d}\u202f{ampm}"
+        if dt.date() == datetime.now().date():
+            return f"at {time_part}"
+        return f"{dt.month}/{dt.day}/{dt.year % 100:02d} at {time_part}"
+
+    def _format_chat_row_label(self, chat: dict[str, Any]) -> str:
+        cid = int(chat["id"])
+        title = chat.get("title", f"Chat {cid}")
+        parts = [self._chat_kind_label(chat), title]
+        if self._is_chat_pinned(chat):
+            parts.append("Pinned")
+        if int((chat.get("notification_settings") or {}).get("mute_for", 0)) > 0:
+            parts.append("Muted")
+        unread = int(chat.get("unread_count", 0))
+        marked_unread = bool(chat.get("is_marked_as_unread", False))
+        if unread > 0:
+            parts.append(f"{unread} new message" if unread == 1 else f"{unread} new messages")
+        elif marked_unread:
+            parts.append("Unread")
+
+        last_msg = chat.get("last_message")
+        if isinstance(last_msg, dict):
+            if last_msg.get("is_outgoing"):
+                status = (
+                    "Seen"
+                    if int(last_msg.get("id", 0)) <= int(chat.get("last_read_outbox_message_id") or 0)
+                    else "Sent"
+                )
+            else:
+                status = (
+                    "Seen"
+                    if int(last_msg.get("id", 0)) <= int(chat.get("last_read_inbox_message_id") or 0)
+                    else "Received"
+                )
+            preview = ""
+            if not self._settings_svc.prefs.private_previews:
+                preview = self._format_last_message(last_msg, chat=chat)
+            if preview:
+                parts.append(preview)
+            parts.append(status)
+            ts = self._format_chat_time(int(last_msg.get("date", 0)))
+            if ts:
+                parts.append(ts)
+        return ", ".join(parts)
 
     def _format_last_message(
         self, msg: dict[str, Any] | None, *, chat: dict[str, Any] | None = None
     ) -> str:
-        return format_chat_last_message(msg, self._client, chat=chat, max_len=80)
+        return format_chat_last_message(msg, self._client, chat=chat, max_len=100)
 
     def _switch_chat_list(self, list_type: str, folder_id: int = 0) -> None:
         self._current_list = list_type
@@ -1085,7 +1158,6 @@ class MainFrame(wx.Frame):
         m_profile = menu.Append(wx.ID_ANY, "View P&rofile / Info")
         can_call = self._chat_svc.can_start_or_join_call(cid)
         m_vcall = menu.Append(wx.ID_ANY, "Audio &Call") if can_call else None
-        m_secret = menu.Append(wx.ID_ANY, "Start &Secret Chat") if is_private else None
 
         menu.Bind(wx.EVT_MENU, self._on_open_selected_chat, m_open)
         menu.Bind(wx.EVT_MENU, lambda _e: self._toggle_selected_archive(), m_archive)
@@ -1117,11 +1189,13 @@ class MainFrame(wx.Frame):
                 lambda _e: self._start_voice_call(cid, is_private, ctype),
                 m_vcall,
             )
-        if m_secret is not None:
+        if ctype.get("@type") == "chatTypeSecret":
+            m_close_sc = menu.Append(wx.ID_ANY, "Close &Secret Chat")
+            sc_id = int(ctype.get("secret_chat_id", 0))
             menu.Bind(
                 wx.EVT_MENU,
-                lambda _e: self._run_async(self._secret_svc.create_secret_chat(int(ctype["user_id"]))),
-                m_secret,
+                lambda _e, sid=sc_id: self._run_async(self._secret_svc.close_secret_chat(sid)),
+                m_close_sc,
             )
 
         self._chat_list.PopupMenu(menu)

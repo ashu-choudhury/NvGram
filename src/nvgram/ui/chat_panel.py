@@ -621,6 +621,42 @@ class ConversationPanel(wx.Panel):
             else None
         )
         items = extract_message_interactive_items(msg, reply_info=reply_info)
+        if msg and msg.get("@type") != "unread_separator":
+            f_obj, _ = self._extract_downloadable_file(msg)
+            if f_obj is not None:
+                fid = int(f_obj.get("id", 0))
+                local = f_obj.get("local", {})
+                prog = self._msg_list._model.file_progress.get(fid)
+                path = (prog.local_path if prog and prog.local_path else "") or str(local.get("path", ""))
+                completed = (prog is not None and prog.is_downloading_completed) or bool(local.get("is_downloading_completed"))
+                active = (prog is not None and prog.is_downloading_active) or bool(local.get("is_downloading_active"))
+                if completed and path and Path(path).is_file():
+                    items.append({"kind": "file_open", "label": "Open", "value": path})
+                elif active and fid:
+                    items.append({"kind": "file_cancel", "label": "Cancel download", "value": str(fid), "file_id": fid})
+                elif fid:
+                    items.append({"kind": "file_download", "label": "Download", "value": str(fid), "file_id": fid})
+            fwd = msg.get("forward_info")
+            if isinstance(fwd, dict):
+                origin = fwd.get("origin") or {}
+                otype = origin.get("@type", "")
+                if otype == "messageOriginChannel":
+                    fcid = int(origin.get("chat_id", 0))
+                    fmid = int(origin.get("message_id", 0))
+                    if fcid:
+                        ftitle = self._client.chats.get(fcid, {}).get("title", f"Channel {fcid}")
+                        items.append({"kind": "open_forward", "label": f"Forwarded from {ftitle}", "value": str(fcid), "chat_id": fcid, "message_id": fmid})
+                elif otype == "messageOriginChat":
+                    fcid = int(origin.get("sender_chat_id", 0))
+                    if fcid:
+                        ftitle = self._client.chats.get(fcid, {}).get("title", f"Chat {fcid}")
+                        items.append({"kind": "open_forward", "label": f"Forwarded from {ftitle}", "value": str(fcid), "chat_id": fcid, "message_id": 0})
+                elif otype == "messageOriginUser":
+                    fuid = int(origin.get("sender_user_id", 0))
+                    if fuid:
+                        u = self._client.users.get(fuid, {})
+                        fname = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip() or f"User {fuid}"
+                        items.append({"kind": "open_forward", "label": f"Forwarded from {fname}", "value": str(fuid), "user_id": fuid})
         items.sort(key=lambda it: it["kind"] != "url")
         if items == getattr(self, "_action_items", None) and self._msg_actions_panel.IsShown() == bool(items):
             return
@@ -631,7 +667,7 @@ class ConversationPanel(wx.Panel):
             self.Layout()
             return
         for item in items:
-            if item.get("kind") in ("jump_reply", "url"):
+            if item.get("kind") in ("jump_reply", "url", "open_forward"):
                 ctrl: wx.Control = wx.adv.HyperlinkCtrl(
                     self._msg_actions_panel,
                     label=wx.Control.Ellipsize(item["label"].replace("\n", " "), wx.ClientDC(self), wx.ELLIPSIZE_MIDDLE, 420).replace("&","&&"),
@@ -716,6 +752,27 @@ class ConversationPanel(wx.Panel):
                 self._run_async(
                     self._send_inline_callback(self._chat_id, int(item.get("message_id", 0)), val)
                 )
+        elif kind == "open_forward":
+            fcid = int(item.get("chat_id", 0))
+            fmid = int(item.get("message_id", 0))
+            fuid = int(item.get("user_id", 0))
+            if fcid and self._on_open_chat is not None:
+                self._on_open_chat(fcid, message_id=fmid)
+            elif fuid:
+                self._bus.publish_soon(OpenUrlRequested(f"tg://user?id={fuid}"))
+        elif kind == "file_download":
+            fid = int(item.get("file_id", 0))
+            if fid:
+                self._run_async(self._msg_svc.start_download_file(fid))
+        elif kind == "file_cancel":
+            fid = int(item.get("file_id", 0))
+            if fid:
+                self._msg_list._model.file_progress.pop(fid, None)
+                self._run_async(self._msg_svc.pause_download(fid))
+                self._on_message_selected(self._msg_list.get_selected_raw_message())
+        elif kind == "file_open":
+            if val and Path(val).is_file():
+                wx.LaunchDefaultApplication(val)
         elif kind == "copy":
             if val and wx.TheClipboard.Open():
                 wx.TheClipboard.SetData(wx.TextDataObject(val))
@@ -1118,6 +1175,12 @@ class ConversationPanel(wx.Panel):
             return
         sc_id = int(ctype.get("secret_chat_id", 0))
         sc = self._client.secret_chats.get(sc_id, {})
+        sc_state = (sc.get("state") or {}).get("@type", "")
+        state_label = {
+            "secretChatStatePending": "Pending (waiting for peer to come online)",
+            "secretChatStateReady": "Active (100% End-to-End Encrypted)",
+            "secretChatStateClosed": "Closed",
+        }.get(sc_state, "End-to-End Encrypted")
         key_hash = str(sc.get("key_hash", ""))
         fp = self._secret_svc.format_key_fingerprint(key_hash) if key_hash else "Pending key exchange..."
         ttl = int(chat.get("message_auto_delete_time", 0))
@@ -1129,17 +1192,22 @@ class ConversationPanel(wx.Panel):
             ("1 hour", 3600),
             ("1 day", 86400),
             ("1 week", 604800),
+            ("Close Secret Chat", -1),
         ]
         dlg = wx.SingleChoiceDialog(
             self,
-            f"🔒 100% End-to-End Encrypted\n\nKey Fingerprint:\n{fp}\n\n"
-            f"Current Self-Destruct Timer: {ttl}s\nSelect new timer (or Cancel to keep):",
-            "End-to-End Encryption & Self-Destruct Timer",
+            f"🔒 {state_label}\n\nKey Fingerprint:\n{fp}\n\n"
+            f"Current Self-Destruct Timer: {ttl}s\nSelect new timer or Close Secret Chat:",
+            "Secret Chat — Encryption & Timer",
             [opt[0] for opt in ttl_options],
         )
         if dlg.ShowModal() == wx.ID_OK:
-            new_ttl = ttl_options[dlg.GetSelection()][1]
-            self._run_async(self._secret_svc.set_auto_delete_time(self._chat_id, new_ttl))
+            choice = ttl_options[dlg.GetSelection()][1]
+            if choice == -1:
+                self._run_async(self._secret_svc.close_secret_chat(sc_id))
+                self._on_back()
+            else:
+                self._run_async(self._secret_svc.set_auto_delete_time(self._chat_id, choice))
         dlg.Destroy()
 
     def _on_chat_updated(self, event: ChatUpdated) -> None:
@@ -1804,7 +1872,7 @@ class ConversationPanel(wx.Panel):
             return "Separator: Unread Messages"
         sender_name = self._get_sender_name(msg)
 
-        body = format_message_body(msg)
+        body = format_message_body(msg, client=self._client)
 
         extras: list[str] = []
         # Reactions
@@ -1863,7 +1931,33 @@ class ConversationPanel(wx.Panel):
                 reply_tag = f"Reply to {reply_info['sender']}. "
             else:
                 reply_tag = "Reply. "
-        return f"{sender_name}: {reply_tag}{body}{suffix}{selection}"
+        fwd_tag = self._format_forward_tag(msg)
+        return f"{sender_name}: {fwd_tag}{reply_tag}{body}{suffix}{selection}"
+
+    def _format_forward_tag(self, msg: dict[str, Any]) -> str:
+        fwd = msg.get("forward_info")
+        if not isinstance(fwd, dict):
+            return ""
+        origin = fwd.get("origin") or {}
+        otype = origin.get("@type", "")
+        source = ""
+        if otype == "messageOriginUser":
+            uid = int(origin.get("sender_user_id", 0))
+            user = self._client.users.get(uid, {})
+            source = f"{user.get('first_name', '')} {user.get('last_name', '')}".strip() or f"User {uid}"
+        elif otype == "messageOriginChat":
+            cid = int(origin.get("sender_chat_id", 0))
+            source = self._client.chats.get(cid, {}).get("title", f"Chat {cid}")
+            if sig := str(origin.get("author_signature", "")).strip():
+                source = f"{source} ({sig})"
+        elif otype == "messageOriginChannel":
+            cid = int(origin.get("chat_id", 0))
+            source = self._client.chats.get(cid, {}).get("title", f"Channel {cid}")
+            if sig := str(origin.get("author_signature", "")).strip():
+                source = f"{source} ({sig})"
+        elif otype == "messageOriginHiddenUser":
+            source = str(origin.get("sender_name", "")).strip()
+        return f"Forwarded from {source}. " if source else "Forwarded. "
 
     @staticmethod
     def _format_duration(seconds: int) -> str:
@@ -1961,11 +2055,15 @@ class ConversationPanel(wx.Panel):
             f_obj, name = self._extract_downloadable_file(m)
             if f_obj is not None and int(f_obj.get("id", 0)) == event.file_id:
                 self.download_names[event.file_id] = name
+                local = f_obj.setdefault("local", {})
+                local["is_downloading_active"] = event.is_downloading_active
                 if event.is_downloading_completed:
-                    f_obj.setdefault("local", {})["path"] = event.local_path
-                    f_obj["local"]["is_downloading_completed"] = True
+                    local["path"] = event.local_path
+                    local["is_downloading_completed"] = True
                 self._msg_list._model._text_cache.pop(int(m["id"]), None)
                 self._msg_list._model.RowChanged(idx)
+                if idx == self._msg_list.get_selected_index():
+                    self._on_message_selected(m)
                 break
 
     def _on_msg_list_key(self, event: wx.KeyEvent) -> None:
@@ -2060,14 +2158,35 @@ class ConversationPanel(wx.Panel):
             else "&Select Message\tCtrl+Space",
         )
 
+        chat = self._client.chats.get(self._chat_id or 0, {})
+        ctype = chat.get("type", {})
+        is_channel = False
+        can_pin = bool(msg.get("can_be_pinned", True))
+        if ctype.get("@type") == "chatTypeSupergroup":
+            sg = self._client.supergroups.get(int(ctype.get("supergroup_id", 0)), {})
+            is_channel = bool(sg.get("is_channel", False))
+            st = sg.get("status", {})
+            st_type = st.get("@type", "")
+            if st_type == "chatMemberStatusCreator":
+                can_pin = can_pin and True
+            elif st_type == "chatMemberStatusAdministrator":
+                can_pin = can_pin and bool((st.get("rights") or {}).get("can_pin_messages", False))
+            else:
+                can_pin = can_pin and bool((chat.get("permissions") or {}).get("can_pin_messages", False))
+        can_edit = bool(msg.get("can_be_edited", False)) if "can_be_edited" in msg else bool(msg.get("is_outgoing", False))
+        can_delete = bool(msg.get("can_be_deleted_only_for_self", True)) or bool(
+            msg.get("can_be_deleted_for_all_users", False)
+        )
+        can_viewers = not is_channel and bool(msg.get("can_get_read_date", True))
+
         m_reply = menu.Append(wx.ID_ANY, "&Reply\tCtrl+R")
         m_quote_reply = menu.Append(wx.ID_ANY, "Reply with &Quote...")
-        m_edit = menu.Append(wx.ID_ANY, "&Edit\tCtrl+E") if msg.get("can_be_edited", True) else None
+        m_edit = menu.Append(wx.ID_ANY, "&Edit\tCtrl+E") if can_edit else None
         m_copy = menu.Append(wx.ID_ANY, "&Copy Text\tCtrl+C")
         m_copy_link = menu.Append(wx.ID_ANY, "Copy &Link")
         m_fwd = menu.Append(wx.ID_ANY, "&Forward...")
-        m_pin = menu.Append(wx.ID_ANY, "&Pin Message\tCtrl+P")
-        m_viewers = menu.Append(wx.ID_ANY, "&Who Read This...")
+        m_pin = menu.Append(wx.ID_ANY, "&Pin Message\tCtrl+P") if can_pin else None
+        m_viewers = menu.Append(wx.ID_ANY, "&Who Read This...") if can_viewers else None
 
         react_menu = wx.Menu()
         chosen = self._chosen_reactions(msg)
@@ -2091,7 +2210,7 @@ class ConversationPanel(wx.Panel):
             m_del_local = menu.Append(wx.ID_ANY, "De&lete Local File")
 
         menu.AppendSeparator()
-        m_delete = menu.Append(wx.ID_ANY, "&Delete\tDel")
+        m_delete = menu.Append(wx.ID_ANY, "&Delete\tDel") if can_delete else None
 
         if m_play is not None:
             menu.Bind(wx.EVT_MENU, lambda _e: self._toggle_play_selected(), m_play)
@@ -2111,8 +2230,10 @@ class ConversationPanel(wx.Panel):
         menu.Bind(wx.EVT_MENU, lambda _e: self._copy_selected(), m_copy)
         menu.Bind(wx.EVT_MENU, lambda _e: self._copy_link_selected(), m_copy_link)
         menu.Bind(wx.EVT_MENU, lambda _e: self._forward_selected(), m_fwd)
-        menu.Bind(wx.EVT_MENU, lambda _e: self._pin_selected(), m_pin)
-        menu.Bind(wx.EVT_MENU, lambda _e: self._show_who_read(), m_viewers)
+        if m_pin is not None:
+            menu.Bind(wx.EVT_MENU, lambda _e: self._pin_selected(), m_pin)
+        if m_viewers is not None:
+            menu.Bind(wx.EVT_MENU, lambda _e: self._show_who_read(), m_viewers)
         react_menu.Bind(wx.EVT_MENU, lambda _e: self._more_reactions(), m_more_react)
         if m_download is not None:
             menu.Bind(wx.EVT_MENU, lambda _e: self._download_selected(), m_download)
@@ -2122,7 +2243,8 @@ class ConversationPanel(wx.Panel):
             menu.Bind(wx.EVT_MENU, lambda _e: self._save_as_selected(), m_save_as)
         if m_del_local is not None:
             menu.Bind(wx.EVT_MENU, lambda _e: self._delete_local_selected(), m_del_local)
-        menu.Bind(wx.EVT_MENU, lambda _e: self._delete_selected(), m_delete)
+        if m_delete is not None:
+            menu.Bind(wx.EVT_MENU, lambda _e: self._delete_selected(), m_delete)
 
         frame = wx.GetTopLevelParent(self)
         if hasattr(frame, "integrated"):
@@ -2582,17 +2704,50 @@ class ConversationPanel(wx.Panel):
         if msg is None or self._chat_id is None:
             return
         ids = sorted(self._selected_ids) if self._selected_ids else [int(msg["id"])]
-        if (
-            wx.MessageBox(
-                f"Delete {len(ids)} message(s)?",
-                "Confirm Delete",
-                wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING,
-                self,
-            )
-            == wx.YES
-        ):
-            self._selected_ids.clear()
-            self._run_async(self._msg_svc.delete_messages(self._chat_id, ids, revoke=True))
+        by_id = {int(m.get("id", 0)): m for m in self._msg_list._model.messages}
+        target_msgs = [by_id[mid] for mid in ids if mid in by_id] or [msg]
+        can_revoke = all(bool(m.get("can_be_deleted_for_all_users", False)) for m in target_msgs)
+        can_self = all(
+            bool(m.get("can_be_deleted_only_for_self", True))
+            or bool(m.get("can_be_deleted_for_all_users", False))
+            for m in target_msgs
+        )
+        if not can_self and not can_revoke:
+            self._bus.publish_soon(SpeechAnnounceRequested("Cannot delete selected message(s).", True))
+            return
+
+        chat = self._client.chats.get(self._chat_id, {})
+        ctype = chat.get("type", {}).get("@type", "")
+        if ctype == "chatTypePrivate":
+            peer = chat.get("title") or "the other person"
+            revoke_label = f"Also delete for {peer}"
+        else:
+            revoke_label = "Delete for everyone"
+
+        dlg = wx.Dialog(self, title="Confirm Delete", size=(380, -1))
+        root = wx.BoxSizer(wx.VERTICAL)
+        prompt = f"Delete {len(ids)} message(s)?" if len(ids) > 1 else "Delete this message?"
+        root.Add(wx.StaticText(dlg, label=prompt), 0, wx.ALL | wx.EXPAND, 12)
+        revoke_cb: wx.CheckBox | None = None
+        if can_revoke:
+            revoke_cb = wx.CheckBox(dlg, label=revoke_label)
+            revoke_cb.SetValue(True)
+            root.Add(revoke_cb, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+        btns = dlg.CreateButtonSizer(wx.OK | wx.CANCEL)
+        if btns:
+            ok_btn = dlg.FindWindow(wx.ID_OK)
+            if ok_btn is not None:
+                ok_btn.SetLabel("&Delete")
+            root.Add(btns, 0, wx.ALL | wx.EXPAND, 10)
+        dlg.SetSizerAndFit(root)
+        dlg.CentreOnParent()
+        try:
+            if dlg.ShowModal() == wx.ID_OK:
+                revoke = revoke_cb.GetValue() if revoke_cb is not None else False
+                self._selected_ids.clear()
+                self._run_async(self._msg_svc.delete_messages(self._chat_id, ids, revoke=revoke))
+        finally:
+            dlg.Destroy()
 
     # --- Composer & Header Actions ---
 
@@ -2879,6 +3034,7 @@ class ConversationPanel(wx.Panel):
             self._secret_svc,
             self._run_async,
             on_open_chat=self._on_open_chat,
+            on_jump_to_message=lambda _cid, mid: self._jump_to_message_id(mid),
         )
         dlg.ShowModal()
         dlg.Destroy()

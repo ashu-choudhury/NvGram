@@ -646,3 +646,15 @@ class ChatService:
             if sg.get("is_channel"):
                 return False
         return bool(perms.get("can_manage_video_chats", False))
+
+    async def set_chat_member_status(
+        self, chat_id: int, user_id: int, status: dict[str, Any]
+    ) -> None:
+        await self._gateway.request(
+            {
+                "@type": "setChatMemberStatus",
+                "chat_id": chat_id,
+                "member_id": {"@type": "messageSenderUser", "user_id": user_id},
+                "status": status,
+            }
+        )

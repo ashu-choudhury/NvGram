@@ -74,7 +74,7 @@ class CreatePollDialog(wx.Dialog):
             idx = self._correct_spin.GetValue() - 1
             if 0 <= idx < len(opts):
                 correct_id = idx
-        self._run_async(
+        future = self._run_async(
             self._msg_svc.send_poll(
                 self._chat_id,
                 q,
@@ -84,7 +84,15 @@ class CreatePollDialog(wx.Dialog):
                 correct_option_id=correct_id,
             )
         )
+        if future is not None:
+            future.add_done_callback(lambda f: wx.CallAfter(self._on_send_done, f))
         self.EndModal(wx.ID_OK)
+
+    def _on_send_done(self, future: Any) -> None:
+        if future.cancelled():
+            return
+        if exc := future.exception():
+            wx.MessageBox(f"Could not create poll: {exc}", "Poll", wx.OK | wx.ICON_ERROR, self.GetParent())
 
 
 class ViewPollDialog(wx.Dialog):

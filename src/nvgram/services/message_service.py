@@ -312,13 +312,12 @@ class MessageService:
     ) -> dict[str, Any]:
         if correct_option_id is not None:
             poll_type: dict[str, Any] = {
-                "@type": "pollTypeQuiz",
+                "@type": "inputPollTypeQuiz",
                 "correct_option_ids": [int(correct_option_id)],
                 "explanation": {"@type": "formattedText", "text": explanation, "entities": []},
-                "explanation_media": None,
             }
         else:
-            poll_type = {"@type": "pollTypeRegular"}
+            poll_type = {"@type": "inputPollTypeRegular"}
         return await self._gateway.request(
             {
                 "@type": "sendMessage",
@@ -330,12 +329,10 @@ class MessageService:
                         {
                             "@type": "inputPollOption",
                             "text": {"@type": "formattedText", "text": opt, "entities": []},
-                            "media": None,
                         }
                         for opt in options
                     ],
                     "is_anonymous": is_anonymous,
-                    # Multiple answers moved from the poll type onto the poll itself.
                     "allows_multiple_answers": allows_multiple_answers,
                     "type": poll_type,
                 },

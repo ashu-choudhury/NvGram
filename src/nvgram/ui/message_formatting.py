@@ -45,7 +45,18 @@ def _humanize_type(ctype: str) -> str:
     return re.sub(r"(?<!^)([A-Z])", r" \1", name).strip()
 
 
-def format_message_body(msg: dict[str, Any]) -> str:
+def _resolve_user_name(user_id: int, client: Any) -> str:
+    if client is not None and hasattr(client, "users"):
+        user = client.users.get(user_id, {})
+        first = str(user.get("first_name", "")).strip()
+        last = str(user.get("last_name", "")).strip()
+        full = f"{first} {last}".strip()
+        if full:
+            return full
+    return f"User {user_id}"
+
+
+def format_message_body(msg: dict[str, Any], *, client: Any = None) -> str:
     """Format a TDLib message's main content cleanly with no square-bracket tags."""
     content = msg.get("content") or {}
     ctype = str(content.get("@type", ""))
@@ -124,9 +135,20 @@ def format_message_body(msg: dict[str, Any]) -> str:
         case "messagePinMessage":
             return "Pinned a message"
         case "messageChatAddMembers":
+            member_ids = [int(uid) for uid in content.get("member_user_ids", ())]
+            sender_uid = int((msg.get("sender_id") or {}).get("user_id", 0))
+            if member_ids and member_ids == [sender_uid]:
+                return "Joined the group"
+            if member_ids:
+                names = [_resolve_user_name(uid, client) for uid in member_ids]
+                return f"Added {', '.join(names)}"
             return "Added members"
         case "messageChatDeleteMember":
-            return "Member left"
+            uid = int(content.get("user_id", 0))
+            sender_uid = int((msg.get("sender_id") or {}).get("user_id", 0))
+            if not uid or uid == sender_uid:
+                return "Left the group"
+            return f"Removed {_resolve_user_name(uid, client)}"
         case "messageChatJoinByLink":
             return "Joined via invite link"
         case "messageChatChangeTitle":
