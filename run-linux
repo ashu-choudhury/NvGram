@@ -1,32 +1,78 @@
 #!/bin/sh
-# Use wxGTK built for the distribution Python, including a local installation if present.
+# Launch NVGram on Linux using the active environment (.venv-linux, .venv, or system Python)
+# and the OS's available wxPython/wxGTK installation when present.
 set -eu
 cd "$(dirname "$0")"
-envdir="$PWD/.venv-linux"
-if [ ! -x "$envdir/bin/python" ]; then
-    echo "Set up .venv-linux as described in README.md first." >&2
+
+envdir=""
+python_bin=""
+nvgram_bin=""
+
+if [ -x "$PWD/.venv-linux/bin/python" ]; then
+    envdir="$PWD/.venv-linux"
+    python_bin="$envdir/bin/python"
+    nvgram_bin="$envdir/bin/nvgram"
+elif [ -x "$PWD/.venv/bin/python" ]; then
+    envdir="$PWD/.venv"
+    python_bin="$envdir/bin/python"
+    nvgram_bin="$envdir/bin/nvgram"
+elif command -v python3 >/dev/null 2>&1; then
+    python_bin=$(command -v python3)
+    if command -v nvgram >/dev/null 2>&1; then
+        nvgram_bin=$(command -v nvgram)
+    fi
+else
+    echo "Python 3 is not installed." >&2
     exit 1
 fi
+
 export NVGRAM_LINUX_LAUNCHER="$PWD/run-linux"
-export PATH="$envdir/bin:$envdir/wx/usr/bin:$PATH"
-if [ -d "$envdir/wx/usr/lib" ]; then
-    arch=$("$envdir/bin/python" -c 'import sysconfig; print(sysconfig.get_config_var("MULTIARCH"))')
+if [ -n "$envdir" ]; then
+    export PATH="$envdir/bin:$envdir/wx/usr/bin:$PATH"
+fi
+
+if [ -n "$envdir" ] && [ -d "$envdir/wx/usr/lib" ]; then
+    arch=$("$python_bin" -c 'import sysconfig; print(sysconfig.get_config_var("MULTIARCH"))')
     export LD_LIBRARY_PATH="$envdir/wx/usr/lib/$arch${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     export PYTHONPATH="$envdir/wx/usr/lib/python3/dist-packages${PYTHONPATH:+:$PYTHONPATH}"
 fi
+
+# If wx is not yet importable in the selected Python, attach the OS's wx site-packages
+# when an OS python3 with matching major.minor ABI provides it.
+if ! "$python_bin" -c 'import wx' >/dev/null 2>&1; then
+    py_abi=$("$python_bin" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')
+    for candidate in /usr/bin/python3 /usr/local/bin/python3; do
+        if [ -x "$candidate" ]; then
+            cand_abi=$("$candidate" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")' 2>/dev/null || true)
+            if [ "$cand_abi" = "$py_abi" ]; then
+                wx_dir=$("$candidate" -c 'import os, wx; print(os.path.dirname(os.path.dirname(wx.__file__)))' 2>/dev/null || true)
+                if [ -n "$wx_dir" ] && [ -d "$wx_dir" ]; then
+                    export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$wx_dir"
+                    break
+                fi
+            fi
+        fi
+    done
+fi
+
 if [ "${1:-}" = "--rollback" ]; then
-    rm -f "$envdir/updates/current"
+    if [ -n "$envdir" ]; then
+        rm -f "$envdir/updates/current"
+    fi
     echo "Restored the bundled Integrated version. Restart NVGram."
     exit 0
 fi
-if [ -d "$envdir/updates/current/nvgram" ] && [ "${1:-}" != "--test" ]; then
+
+if [ -n "$envdir" ] && [ -d "$envdir/updates/current/nvgram" ] && [ "${1:-}" != "--test" ]; then
     active=$(readlink -f "$envdir/updates/current")
     export PYTHONPATH="$active${PYTHONPATH:+:$PYTHONPATH}"
 fi
+
 case "${1:-}" in
-    --version) exec "$envdir/bin/python" -c 'from nvgram import APP_TITLE; print(APP_TITLE)' ;;
-    --test) shift; exec "$envdir/bin/python" -m pytest "$@" ;;
-    --check) exec "$envdir/bin/python" -c '
+    --version) exec "$python_bin" -c 'from nvgram import APP_TITLE; print(APP_TITLE)' ;;
+    --test) shift; exec "$python_bin" -m pytest "$@" ;;
+    --preview) shift; exec "$python_bin" "$PWD/tools/ui_preview.py" "$@" ;;
+    --check) exec "$python_bin" -c '
 import shutil, wx
 from nvgram.app import NVGramApp
 from nvgram.media.denoise import NoiseFilter
@@ -39,5 +85,10 @@ print("FFmpeg", shutil.which("ffmpeg") or "unavailable")
 print("Linda/Orca service", "online" if reader._orca_proxy and reader._orca_proxy.get_name_owner() else "offline")
 reader.close()
 ' ;;
-    *) exec "$envdir/bin/nvgram" "$@" ;;
+    *)
+        if [ -n "$nvgram_bin" ] && [ -x "$nvgram_bin" ]; then
+            exec "$nvgram_bin" "$@"
+        fi
+        exec "$python_bin" -m nvgram "$@"
+        ;;
 esac

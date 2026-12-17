@@ -33,7 +33,7 @@ from nvgram.services.link_service import LinkResolution, LinkService
 from nvgram.services.message_service import SEARCH_TYPES, MessageService
 from nvgram.services.secret_chat_service import SecretChatService
 from nvgram.services.settings_service import SettingsService
-from nvgram.ui.call_dialog import CallDialog
+from nvgram.ui.call_dialog import AddPeopleToCallDialog, CallDialog
 from nvgram.ui.shortcut_help import ShortcutHelp
 from nvgram.ui.starred import StarredDialog
 from nvgram.ui.call_tools import CallAudioDialog, CallHistory
@@ -471,10 +471,15 @@ class MainFrame(wx.Frame):
         self._unsubs.clear()
         event.Skip()
 
+    def _update_title(self) -> None:
+        base = APP_TITLE + (" — Archived Chats" if self._current_list == "chatListArchive" else "")
+        state = getattr(self, "_last_connection", "")
+        self.SetTitle(f"{base} ({state})" if state else base)
+
     def _connection_changed(self, event):
         state = {
             "connectionStateReady": "Connected",
-            "connectionStateWaitingForNetwork": "Waiting for network",
+            "connectionStateWaitingForNetwork": "Offline",
             "connectionStateConnectingToProxy": "Connecting to proxy",
             "connectionStateConnecting": "Connecting",
             "connectionStateUpdating": "Syncing messages",
@@ -483,6 +488,7 @@ class MainFrame(wx.Frame):
         if self._last_connection and self._last_connection != state:
             self._bus.publish_soon(SpeechAnnounceRequested(state, False))
         self._last_connection = state
+        self._update_title()
 
     def _on_chat_updated(self, _event: ChatUpdated) -> None:
         if self._search_ctrl.GetValue().strip():
@@ -530,10 +536,63 @@ class MainFrame(wx.Frame):
 
     def _add_call(self, window):
         calls = self._call_svc.calls.copy()
-        uid = choose_caller(window, self._client, {c.user_id for c in calls.values()},
-                            "Add call — current call will be held", "Hold and call")
-        if uid and window and window._current_call_id() in self._call_svc.calls:
-            self._start_voice_call(uid, True, {"user_id": uid})
+        excluded = {c.user_id for c in calls.values()}
+        dlg = AddPeopleToCallDialog(
+            window,
+            self._client,
+            excluded_ids=excluded,
+            search_fn=lambda q: self._search_call_users(dlg, q),
+        )
+        try:
+            if dlg.ShowModal() == wx.ID_OK and dlg.selected_user_ids:
+                cid = window._current_call_id() if window else None
+                if cid in self._call_svc.calls:
+                    self._run_async(self._migrate_to_group_async(cid, dlg.selected_user_ids))
+        finally:
+            dlg.Destroy()
+
+    def _search_call_users(self, dlg: AddPeopleToCallDialog, query: str) -> None:
+        seq = dlg._search_seq
+        async def _run() -> None:
+            found: list[tuple[int, str]] = []
+            try:
+                res = await self._chat_svc.search_contacts(query.lstrip("@"), limit=20)
+                for uid in res:
+                    u = self._client.users.get(uid, {})
+                    name = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip() or f"User {uid}"
+                    found.append((int(uid), name))
+            except Exception:
+                pass
+            try:
+                chats = await self._chat_svc.search_public_chats(query.lstrip("@"))
+                for cid in chats:
+                    c = self._client.chats.get(cid, {})
+                    if c.get("type", {}).get("@type") == "chatTypePrivate":
+                        uid = int(c["type"]["user_id"])
+                        u = self._client.users.get(uid, {})
+                        name = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip() or c.get("title", f"User {uid}")
+                        uname = (u.get("usernames") or {}).get("active_usernames") or []
+                        found.append((uid, f"{name} (@{uname[0]})" if uname else name))
+            except Exception:
+                pass
+            if found:
+                wx.CallAfter(dlg.apply_remote_results, found, seq)
+        self._run_async(_run())
+
+    async def _migrate_to_group_async(self, call_id: int, invite_user_ids: list[int]) -> None:
+        try:
+            chat_id, gc_id = await self._call_svc.migrate_call_to_group(call_id, invite_user_ids)
+        except Exception as exc:
+            self._bus.publish_soon(SpeechAnnounceRequested(f"Could not add participant: {exc}", True))
+            return
+        wx.CallAfter(self._finish_call_migration, call_id, chat_id, gc_id)
+
+    def _finish_call_migration(self, call_id: int, chat_id: int, gc_id: int) -> None:
+        dlg = self._call_dialogs.pop(call_id, None)
+        if dlg is not None:
+            dlg._ended = True
+            dlg.Destroy()
+        self._show_group_call_dialog(chat_id, gc_id)
 
     def _start_voice_call(self, chat_id: int, is_private: bool, ctype: dict[str, Any]) -> None:
         """Start a 1-on-1 audio call, or create/join this chat's voice chat."""
@@ -733,8 +792,7 @@ class MainFrame(wx.Frame):
         self._current_list = list_type
         self._current_folder_id = folder_id
         self._back_main_btn.Show(list_type == "chatListArchive")
-        title = APP_TITLE + (" — Archived Chats" if list_type == "chatListArchive" else "")
-        self.SetTitle(title)
+        self._update_title()
         self._chats_panel.Layout()
         if list_type == "chatListFolder" and folder_id:
             self._run_async(self._chat_svc.load_chats("chatListFolder", limit=50, folder_id=folder_id))

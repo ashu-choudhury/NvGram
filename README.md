@@ -59,13 +59,26 @@ Press F1 in the main window for searchable shortcut help. Use Ctrl+Shift+B on a 
 git clone https://github.com/ashu-choudhury/nvgram.git
 cd nvgram
 
-# Linux Mint 22 / Ubuntu 24.04 with the distribution Python
+# Linux: install OS wxGTK / audio dependencies (example for Ubuntu/Mint; on Fedora use python3-wxpython4)
 sudo apt install python3-wxgtk4.0 python3-gi libportaudio2 ffmpeg libspeexdsp1
-uv venv --python /usr/bin/python3 --system-site-packages .venv-linux
-UV_PROJECT_ENVIRONMENT=.venv-linux uv sync --python /usr/bin/python3 --frozen
+uv sync
+# Or, if your OS does not provide wxPython: uv sync --extra wx
+
 ./run-linux --check
 ./run-linux --test -q
-./run-linux
+uv run nvgram
+```
+
+### Offline UI/UX Preview
+
+Launch any window or call interface without signing in to Telegram or placing a real call:
+
+```bash
+./run-linux --preview
+./run-linux --preview --view call --state connected
+./run-linux --preview --view group-call
+# Also works directly with uv:
+uv run python tools/ui_preview.py --view call --state ringing
 ```
 
 On first launch, enter your Telegram `API ID` and `API Hash` from [my.telegram.org](https://my.telegram.org) (stored securely in your OS keyring), then sign in with your phone number or QR code.

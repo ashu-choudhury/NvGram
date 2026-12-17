@@ -7,6 +7,32 @@ EDITION = "Integrated"
 APP_TITLE = f"NVGram {EDITION} {__version__}"
 
 
+def _attach_system_wx() -> bool:
+    """Append OS site-packages containing wx for the current Python ABI on Linux."""
+    import sys
+    from importlib.util import find_spec
+    from pathlib import Path
+
+    major, minor = sys.version_info[:2]
+    ver = f"python{major}.{minor}"
+    candidates: list[Path] = []
+    for prefix in dict.fromkeys([Path(sys.base_prefix), Path("/usr"), Path("/usr/local")]):
+        candidates.extend(
+            [
+                prefix / "lib64" / ver / "site-packages",
+                prefix / "lib" / ver / "site-packages",
+                prefix / "lib" / "python3" / "dist-packages",
+            ]
+        )
+
+    attached = False
+    for path in candidates:
+        if (path / "wx").is_dir() and str(path) not in sys.path:
+            sys.path.append(str(path))
+            attached = True
+    return attached and find_spec("wx") is not None
+
+
 def main() -> int:
     import sys
 
@@ -25,7 +51,7 @@ def main() -> int:
         from importlib.util import find_spec
         from pathlib import Path
 
-        if find_spec("wx") is None:
+        if find_spec("wx") is None and not _attach_system_wx():
             root = Path(__file__).resolve().parents[2]
             launcher = root / "run-linux"
             if (
@@ -35,8 +61,9 @@ def main() -> int:
             ):
                 os.execv(launcher, [str(launcher), *sys.argv[1:]])
             print(
-                "wxPython is missing. Follow the Linux setup in README.md "
-                "and run ./run-linux --check. uv sync alone skips wxGTK on Linux.",
+                "wxPython is missing. Install your distribution's wxPython/wxGTK package "
+                "(e.g. python3-wxpython4 on Fedora or python3-wxgtk4.0 on Debian/Ubuntu/Mint), "
+                "or install with `uv sync --extra wx` / `pip install 'nvgram[wx]'`.",
                 file=sys.stderr,
             )
             return 1

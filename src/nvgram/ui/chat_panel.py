@@ -657,10 +657,7 @@ class ConversationPanel(wx.Panel):
         self.Layout()
 
     def _link_key(self, event, item):
-        key = event.GetKeyCode()
-        if key in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER, wx.WXK_SPACE) and not event.HasAnyModifiers():
-            self._activate_interactive_item(item)
-        elif key == ord("C") and event.GetModifiers() == wx.MOD_CONTROL:
+        if event.GetKeyCode() == ord("C") and event.GetModifiers() == wx.MOD_CONTROL:
             self._put_clipboard_and_announce(item["value"], "Link address copied")
         else:
             event.Skip()
@@ -755,23 +752,15 @@ class ConversationPanel(wx.Panel):
     def open_chat(
         self, chat_id: int, *, message_thread_id: int = 0, message_id: int = 0
     ) -> None:
-        if (
+        same = (
             self._chat_id == chat_id
             and self._message_thread_id == message_thread_id
-            and message_id > 0
-            and len(self._msg_list._model.messages) > 0
-        ):
-            for idx, m in enumerate(self._msg_list._model.messages):
-                if int(m.get("id", -1)) == message_id:
-                    self._focus_message_row(idx)
-                    return
-        same = self._chat_id == chat_id and self._message_thread_id == message_thread_id
+            and message_id <= 0
+        )
         if self._chat_id is not None and not same:
             self.close_current_chat()
         if same:
-            if message_id:
-                self._run_async(self._load_chat(chat_id, target_message_id=message_id))
-            elif self._join_panel_btn.IsShownOnScreen():
+            if self._join_panel_btn.IsShownOnScreen():
                 self._join_panel_btn.SetFocus()
             elif self._input_ctrl.IsShownOnScreen():
                 self._input_ctrl.SetFocus()
@@ -1984,14 +1973,6 @@ class ConversationPanel(wx.Panel):
         if code in (wx.WXK_MENU, wx.WXK_WINDOWS_MENU) or (code == wx.WXK_F10 and event.ShiftDown()):
             self._on_msg_context_menu(None)
             return
-        # GTK may retain a stale internal cursor after a programmatic reply jump.
-        if wx.Platform == "__WXGTK__" and not event.HasAnyModifiers() and code in (wx.WXK_DOWN, wx.WXK_UP):
-            row = self._msg_list.get_selected_index()
-            target = row + (1 if code == wx.WXK_DOWN else -1)
-            if row >= 0 and 0 <= target < len(self._msg_list._model.messages):
-                self._msg_list.select_row(target)
-                self._msg_list._notify_selection()
-                return
         if code == wx.WXK_TAB and not event.ShiftDown() and not event.ControlDown():
             self._on_message_selected(self._msg_list.get_selected_raw_message())
             children = self._msg_actions_panel.GetChildren()
@@ -2255,17 +2236,15 @@ class ConversationPanel(wx.Panel):
             return
         if reply_chat_id in (0, self._chat_id):
             origin = self._msg_list.get_selected_message()
+            history = list(self.jump_history)
             if remember and origin and origin["id"] > 0 and origin["id"] != target_id:
-                self.jump_history = [*self.jump_history[-29:], origin["id"]]
-            for idx, m in enumerate(self._msg_list._model.messages):
-                if int(m.get("id", -1)) == target_id:
-                    self._focus_message_row(idx)
-                    return
+                history = [*history[-29:], origin["id"]]
             self.open_chat(
                 self._chat_id,
                 message_thread_id=self._message_thread_id,
                 message_id=target_id,
             )
+            self.jump_history = history
             return
         wx.CallAfter(self._msg_list.SetFocus)
         self._run_async(self._fetch_and_announce_reply(reply_chat_id, target_id))

@@ -18,6 +18,11 @@ dependencies = [
     "wxpython>=4.2.2; sys_platform != 'linux'",
 ]
 
+[project.optional-dependencies]
+wx = [
+    "wxpython>=4.2.2",
+]
+
 [project.scripts]
 nvgram = "nvgram:main"
 

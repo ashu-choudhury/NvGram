@@ -611,6 +611,18 @@ class CallService:
         await self._gateway.request({"@type": "inviteVideoChatParticipants",
                                      "group_call_id": group_call_id, "user_ids": [user_id]})
 
+    async def get_group_call_invite_link(self, group_call_id: int) -> str:
+        if group_call_id not in self.group_calls:
+            raise ValueError("Voice chat has ended")
+        res = await self._gateway.request(
+            {
+                "@type": "getVideoChatInviteLink",
+                "group_call_id": group_call_id,
+                "can_self_unmute": True,
+            }
+        )
+        return str(res.get("invite_link", ""))
+
     @asynccontextmanager
     async def _handoff(self, target=None):
         previous = self.active_call_id
@@ -793,6 +805,61 @@ class CallService:
         gc_id = await self.create_group_call(chat_id, title)
         await self.join_group_call(chat_id, gc_id)
         return gc_id
+
+    async def migrate_call_to_group(
+        self, call_id: int, invite_user_ids: int | list[int], title: str = "Group Call"
+    ) -> tuple[int, int]:
+        """Migrate an active 1-on-1 call into a standalone TDLib group call without creating a group chat."""
+        session = self.calls.get(call_id)
+        if session is None:
+            raise ValueError("Call is not active")
+        targets = [invite_user_ids] if isinstance(invite_user_ids, int) else list(invite_user_ids)
+        peer_uid = session.user_id
+        local_key = -call_id if call_id > 0 else call_id - 1
+        webrtc = self._ensure_webrtc()
+        payload_json = await webrtc.create_call(local_key)
+        audio_source_id = int(json.loads(payload_json)["ssrc"])
+        await self._apply_audio_devices(webrtc, local_key)
+
+        res = await self._gateway.request(
+            {
+                "@type": "createGroupCall",
+                "join_parameters": {
+                    "@type": "groupCallJoinParameters",
+                    "audio_source_id": audio_source_id,
+                    "payload": payload_json,
+                    "is_muted": session.is_muted,
+                    "is_my_video_enabled": False,
+                },
+            }
+        )
+        gc_id = int(res.get("group_call_id") or res.get("id") or 0)
+        join_response = str(res.get("join_response_payload") or res.get("text") or "")
+        if not gc_id or not join_response:
+            raise ValueError("Could not start standalone group call")
+
+        self.group_calls[gc_id] = GroupCallSession(
+            group_call_id=gc_id,
+            chat_id=local_key,
+            is_muted=session.is_muted,
+        )
+        try:
+            await webrtc.connect(local_key, join_response, False)
+        except Exception:
+            await self._teardown_group_call(gc_id)
+            raise
+
+        for uid in dict.fromkeys([peer_uid, *targets]):
+            await self._gateway.request(
+                {
+                    "@type": "inviteGroupCallParticipant",
+                    "group_call_id": gc_id,
+                    "user_id": uid,
+                    "is_video": False,
+                }
+            )
+        await self.hang_up(call_id)
+        return local_key, gc_id
 
     async def join_group_call(self, chat_id: int, group_call_id: int) -> None:
         """Join an active group voice chat via TDLib + ntgcalls WebRTC."""
