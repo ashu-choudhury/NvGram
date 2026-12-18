@@ -38,13 +38,14 @@ class GlobalMediaBar(wx.Panel):
         self._on_layout_changed = on_layout_changed
         self._dragging_seek = False
         self._current_title = "NVGram Audio"
+        self._last_title_text = ""
 
         self.SetName("Global Media Player")
 
         outer = wx.BoxSizer(wx.HORIZONTAL)
 
         self._title_lbl = wx.StaticText(self, label="Audio: 00:00 / 00:00")
-        self._title_lbl.SetMinSize((210, -1))
+        self._title_lbl.SetMinSize((200, -1))
         outer.Add(self._title_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.LEFT | wx.RIGHT, 8)
 
         self._prev_btn = wx.Button(self, label="&Prev", size=(64, -1))
@@ -58,32 +59,40 @@ class GlobalMediaBar(wx.Panel):
         outer.Add(self._play_pause_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
         outer.Add(self._next_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
 
-        self._seek_slider = wx.Slider(self, value=0, minValue=0, maxValue=100, size=(150, -1))
-        self._seek_slider.SetName("Playback position percent")
-        self._jump_50_btn = wx.Button(self, label="50%", size=(48, -1))
-        self._jump_50_btn.SetName("Jump to 50 percent")
-        self._jump_90_btn = wx.Button(self, label="90%", size=(48, -1))
-        self._jump_90_btn.SetName("Jump to 90 percent")
+        seek_lbl = wx.StaticText(self, label="Position:")
+        self._seek_slider = wx.Slider(
+            self,
+            value=0,
+            minValue=0,
+            maxValue=100,
+            size=(170, -1),
+            style=wx.SL_HORIZONTAL | wx.SL_VALUE_LABEL,
+        )
+        self._seek_slider.SetName("Position percentage")
+        self._seek_slider.SetLineSize(5)
+        self._seek_slider.SetPageSize(10)
 
-        outer.Add(self._seek_slider, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
-        outer.Add(self._jump_50_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 2)
-        outer.Add(self._jump_90_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        outer.Add(seek_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
+        outer.Add(self._seek_slider, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
 
         raw_vol = getattr(audio_svc, "volume", 1.0)
         init_vol = float(raw_vol) if isinstance(raw_vol, (int, float)) else 1.0
         raw_spd = getattr(audio_svc, "playback_speed", 1.0)
         init_spd = float(raw_spd) if isinstance(raw_spd, (int, float)) else 1.0
 
-        vol_lbl = wx.StaticText(self, label="Vol:")
+        vol_lbl = wx.StaticText(self, label="Volume:")
         self._vol_slider = wx.Slider(
             self,
             value=max(0, min(100, int(round(init_vol * 100)))),
             minValue=0,
             maxValue=100,
-            size=(95, -1),
+            size=(110, -1),
+            style=wx.SL_HORIZONTAL | wx.SL_VALUE_LABEL,
         )
-        self._vol_slider.SetName("Playback volume percent")
-        outer.Add(vol_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 2)
+        self._vol_slider.SetName("Volume percentage")
+        self._vol_slider.SetLineSize(5)
+        self._vol_slider.SetPageSize(10)
+        outer.Add(vol_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
         outer.Add(self._vol_slider, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
 
         self._speed_btn = wx.Button(self, label=f"{init_spd}x", size=(56, -1))
@@ -98,8 +107,6 @@ class GlobalMediaBar(wx.Panel):
         self._prev_btn.Bind(wx.EVT_BUTTON, lambda _e: self._on_previous())
         self._play_pause_btn.Bind(wx.EVT_BUTTON, self._on_toggle_play_pause)
         self._next_btn.Bind(wx.EVT_BUTTON, lambda _e: self._on_next())
-        self._jump_50_btn.Bind(wx.EVT_BUTTON, lambda _e: self.seek_percent(50))
-        self._jump_90_btn.Bind(wx.EVT_BUTTON, lambda _e: self.seek_percent(90))
         self._seek_slider.Bind(wx.EVT_SCROLL_THUMBTRACK, self._on_seek_track)
         self._seek_slider.Bind(wx.EVT_SCROLL_THUMBRELEASE, self._on_seek_release)
         self._seek_slider.Bind(wx.EVT_SLIDER, self._on_seek_slider)
@@ -130,7 +137,8 @@ class GlobalMediaBar(wx.Panel):
         _, dur = self._audio_svc.get_position_and_duration()
         if dur > 0:
             self._audio_svc.seek_to((pct / 100.0) * dur)
-        self._seek_slider.SetValue(pct)
+        if self._seek_slider.GetValue() != pct:
+            self._seek_slider.SetValue(pct)
         self._refresh_progress()
 
     def _on_volume_slider(self, _event: wx.CommandEvent) -> None:
@@ -147,8 +155,11 @@ class GlobalMediaBar(wx.Panel):
     def _refresh_progress(self) -> None:
         pos, dur = self._audio_svc.get_position_and_duration()
         time_str = f"{_fmt_time(pos)} / {_fmt_time(dur)}" if dur > 0 else _fmt_time(pos)
-        self._title_lbl.SetLabel(f"{self._current_title} ({time_str})")
-        if not self._dragging_seek and dur > 0:
+        label_text = f"{self._current_title} ({time_str})"
+        if label_text != self._last_title_text:
+            self._last_title_text = label_text
+            self._title_lbl.SetLabel(label_text)
+        if not self._dragging_seek and not self._seek_slider.HasFocus() and dur > 0:
             pct = max(0, min(100, int(round((pos / dur) * 100))))
             if self._seek_slider.GetValue() != pct:
                 self._seek_slider.SetValue(pct)
@@ -158,7 +169,7 @@ class GlobalMediaBar(wx.Panel):
             self._current_title = event.title
         self._speed_btn.SetLabel(f"{event.speed}x")
         vol_pct = max(0, min(100, int(round(event.volume * 100))))
-        if self._vol_slider.GetValue() != vol_pct:
+        if not self._vol_slider.HasFocus() and self._vol_slider.GetValue() != vol_pct:
             self._vol_slider.SetValue(vol_pct)
 
         if event.state == "playing":
@@ -168,7 +179,7 @@ class GlobalMediaBar(wx.Panel):
                 self.Show()
                 self._on_layout_changed()
             if not self._timer.IsRunning():
-                self._timer.Start(400)
+                self._timer.Start(500)
             self._refresh_progress()
         elif event.state == "paused":
             self._play_pause_btn.SetLabel("&Play")

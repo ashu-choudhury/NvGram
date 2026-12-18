@@ -1375,13 +1375,13 @@ class ConversationPanel(wx.Panel):
 
     def _on_playback_state(self, event: PlaybackStateChanged) -> None:
         prev_id = self._msg_list._model.playing_message_id
-        self._msg_list._model.playing_message_id = (
-            event.message_id if event.state == "playing" else None
-        )
-        if prev_id is not None:
-            self._msg_list._model.refresh_message_id(prev_id)
-        if event.message_id != prev_id:
-            self._msg_list._model.refresh_message_id(event.message_id)
+        new_id = event.message_id if event.state == "playing" else None
+        self._msg_list._model.playing_message_id = new_id
+        if new_id != prev_id:
+            if prev_id is not None:
+                self._msg_list._model.refresh_message_id(prev_id)
+            if event.message_id != prev_id:
+                self._msg_list._model.refresh_message_id(event.message_id)
 
         if event.natural_end and event.state == "stopped":
             self._auto_advance_playback(event.message_id)
@@ -2182,9 +2182,11 @@ class ConversationPanel(wx.Panel):
             event.Skip()
             return
         if code == wx.WXK_SPACE and event.ControlDown():
-            self._toggle_select_message()
+            if not event.IsAutoRepeat():
+                self._toggle_select_message()
         elif code == wx.WXK_SPACE:
-            self._toggle_play_selected()
+            if not event.IsAutoRepeat():
+                self._toggle_play_selected()
         elif code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
             raw_msg = self._msg_list.get_selected_raw_message()
             if raw_msg and raw_msg.get("@type") == "unread_separator":

@@ -246,6 +246,8 @@ def test_global_media_bar_controls_and_visibility():
     bar.seek_percent(50)
     bar.seek_percent(90)
     assert seeked == [50.0, 90.0]
+    assert bar._seek_slider.GetName() == "Position percentage"
+    assert bar._vol_slider.GetName() == "Volume percentage"
 
     bar.handle_playback_state(PlaybackStateChanged(10, "paused", title="Track 1"))
     assert bar._play_pause_btn.GetLabel() == "&Play"
@@ -255,3 +257,53 @@ def test_global_media_bar_controls_and_visibility():
 
     frame.Destroy()
     audio.close()
+
+
+def test_global_call_bar_incoming_active_and_group():
+    wx = pytest.importorskip("wx")
+    from types import SimpleNamespace
+    from nvgram.media.call_service import CallSession, GroupCallSession
+    from nvgram.ui.call_bar import GlobalCallBar
+
+    app = wx.App.Get() or wx.App(False)
+    frame = wx.Frame(None)
+    calls_dict = {}
+    gcs_dict = {}
+    call_svc = SimpleNamespace(calls=calls_dict, group_calls=gcs_dict, active_call_id=None)
+    client = SimpleNamespace(users={42: {"first_name": "Alice", "last_name": ""}})
+
+    bar = GlobalCallBar(
+        frame,
+        call_svc=call_svc,  # type: ignore[arg-type]
+        client=client,
+        on_answer=lambda _cid: None,
+        on_decline=lambda _cid: None,
+        on_open_call=lambda _cid, _gc: None,
+        on_toggle_mute=lambda _cid, _gc: None,
+        on_hang_up=lambda _cid, _gc: None,
+        on_layout_changed=lambda: None,
+    )
+    assert not bar.IsShown()
+
+    calls_dict[1] = CallSession(call_id=1, user_id=42, is_video=False, is_outgoing=False, state="callStatePending")
+    bar.refresh()
+    assert bar.IsShown()
+    assert "Incoming call from Alice" in bar._status_lbl.GetLabel()
+    assert bar._answer_btn.IsShown()
+    assert bar._decline_btn.IsShown()
+
+    calls_dict[1].state = "callStateReady"
+    bar.refresh()
+    assert "In call with Alice" in bar._status_lbl.GetLabel()
+    assert not bar._answer_btn.IsShown()
+    assert bar._mute_btn.IsShown()
+
+    calls_dict.clear()
+    gcs_dict[99] = GroupCallSession(group_call_id=99, chat_id=-1)
+    bar.refresh()
+    assert "Group Call" in bar._status_lbl.GetLabel()
+
+    gcs_dict.clear()
+    bar.refresh()
+    assert not bar.IsShown()
+    frame.Destroy()

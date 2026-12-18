@@ -22,6 +22,7 @@ from nvgram.core.events import (
     ChatFoldersUpdated,
     ChatUpdated,
     ConnectionStateChanged,
+    GroupCallUpdated,
     NewMessageReceived,
     OpenUrlRequested,
     PlaybackStateChanged,
@@ -36,6 +37,7 @@ from nvgram.services.link_service import LinkResolution, LinkService
 from nvgram.services.message_service import SEARCH_TYPES, MessageService
 from nvgram.services.secret_chat_service import SecretChatService
 from nvgram.services.settings_service import SettingsService
+from nvgram.ui.call_bar import GlobalCallBar
 from nvgram.ui.call_dialog import AddPeopleToCallDialog, CallDialog
 from nvgram.ui.shortcut_help import ShortcutHelp
 from nvgram.ui.starred import StarredDialog
@@ -266,6 +268,17 @@ class MainFrame(wx.Frame):
         self._root_sizer.Add(self._chats_panel, 1, wx.EXPAND)
         self._root_sizer.Add(self._conv_panel, 2, wx.EXPAND)
 
+        self._call_bar = GlobalCallBar(
+            self._container,
+            call_svc=self._call_svc,
+            client=self._client,
+            on_answer=lambda cid: self._run_async(self._call_svc.accept_call(cid)),
+            on_decline=lambda cid: self._run_async(self._call_svc.hang_up(cid)),
+            on_open_call=self._on_call_bar_open,
+            on_toggle_mute=self._on_call_bar_mute,
+            on_hang_up=self._on_call_bar_hangup,
+            on_layout_changed=self._on_media_bar_layout,
+        )
         self._media_bar = GlobalMediaBar(
             self._container,
             audio_svc=self._audio_svc,
@@ -274,6 +287,7 @@ class MainFrame(wx.Frame):
             on_layout_changed=self._on_media_bar_layout,
         )
         self._outer_sizer = wx.BoxSizer(wx.VERTICAL)
+        self._outer_sizer.Add(self._call_bar, 0, wx.EXPAND)
         self._outer_sizer.Add(self._media_bar, 0, wx.EXPAND)
         self._outer_sizer.Add(self._root_sizer, 1, wx.EXPAND)
         self._container.SetSizer(self._outer_sizer)
@@ -296,6 +310,7 @@ class MainFrame(wx.Frame):
             self._bus.subscribe_ui(ConnectionStateChanged, self._connection_changed),
             self._bus.subscribe_ui(ChatFoldersUpdated, self._on_folders_updated),
             self._bus.subscribe_ui(CallStateChanged, self._on_call_state),
+            self._bus.subscribe_ui(GroupCallUpdated, lambda _e: self._call_bar.refresh()),
             self._bus.subscribe_ui(NewMessageReceived, self._on_new_message_notify),
             self._bus.subscribe_ui(OpenUrlRequested, self._on_open_url_requested),
             self._bus.subscribe_ui(PlaybackStateChanged, self._media_bar.handle_playback_state),
@@ -451,6 +466,31 @@ class MainFrame(wx.Frame):
 
     def _on_media_bar_layout(self) -> None:
         self._container.Layout()
+
+    def _on_call_bar_open(self, call_id: int | None, gc_id: int | None) -> None:
+        if call_id is not None and call_id in self._call_dialogs:
+            dlg = self._call_dialogs[call_id]
+            dlg.Show()
+            dlg.Raise()
+        elif gc_id is not None and gc_id in self._group_call_dialogs:
+            dlg = self._group_call_dialogs[gc_id]
+            dlg.Show()
+            dlg.Raise()
+
+    def _on_call_bar_mute(self, call_id: int | None, gc_id: int | None) -> None:
+        if call_id is not None and call_id in self._call_svc.calls:
+            sess = self._call_svc.calls[call_id]
+            self._call_svc.set_muted(call_id, not sess.is_muted)
+            self._call_bar.refresh()
+        elif gc_id is not None and gc_id in self._call_svc.group_calls:
+            sess = self._call_svc.group_calls[gc_id]
+            self._run_async(self._call_svc.set_group_muted(gc_id, not sess.is_muted))
+
+    def _on_call_bar_hangup(self, call_id: int | None, gc_id: int | None) -> None:
+        if call_id is not None:
+            self._run_async(self._call_svc.hang_up(call_id))
+        elif gc_id is not None:
+            self._run_async(self._call_svc.leave_group_call(gc_id))
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
@@ -772,6 +812,7 @@ class MainFrame(wx.Frame):
             previous.SetFocus()
 
     def _on_call_state(self, event: CallStateChanged) -> None:
+        self._call_bar.refresh()
         if event.state == "callStatePending":
             # TDLib re-sends callStatePending as is_created/is_received flip, so
             # key the window by call id to avoid stacking duplicate dialogs.
