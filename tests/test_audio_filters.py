@@ -209,7 +209,7 @@ async def test_native_player_volume_seek_and_mpris_controls(tmp_path):
 
 
 def test_global_media_bar_controls_and_visibility():
-    import wx
+    wx = pytest.importorskip("wx")
     from nvgram.core.event_bus import EventBus
     from nvgram.core.events import PlaybackStateChanged
     from nvgram.media.audio_service import AudioService

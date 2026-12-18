@@ -52,12 +52,14 @@ jobs:
           p = pathlib.Path("packaging/flatpak/in.ashuchoudhury.nvgram.yml")
           txt = p.read_text()
           anchor = "  - name: nvgram-env\n    buildsystem: simple\n"
+          api_id = os.environ["NVGRAM_API_ID"]
+          api_hash = os.environ["NVGRAM_API_HASH"]
           inject = (
               anchor
               + "    build-options:\n"
               + "      env:\n"
-              + f"        NVGRAM_API_ID: \"{os.environ[\"NVGRAM_API_ID\"]}\"\n"
-              + f"        NVGRAM_API_HASH: \"{os.environ[\"NVGRAM_API_HASH\"]}\"\n"
+              + f"        NVGRAM_API_ID: \"{api_id}\"\n"
+              + f"        NVGRAM_API_HASH: \"{api_hash}\"\n"
           )
           if anchor not in txt:
               raise SystemExit("Expected nvgram-env module not found in manifest")
