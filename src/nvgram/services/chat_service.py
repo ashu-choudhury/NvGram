@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from nvgram.core.event_bus import EventBus
-from nvgram.core.tdlib_gateway import TDLibGateway
+from nvgram.core.tdlib_gateway import TDLibError, TDLibGateway
 from nvgram.services.client_service import ClientService
 
 
@@ -36,6 +36,22 @@ class ChatService:
                 "limit": limit,
             }
         )
+
+    async def load_all_chats(
+        self,
+        list_type: str = "chatListMain",
+        folder_id: int = 0,
+        batch_size: int = 100,
+        max_batches: int = 100,
+    ) -> None:
+        """Load every chat in *list_type* until TDLib reports 404 (end of list)."""
+        for _ in range(max_batches):
+            try:
+                await self.load_chats(list_type=list_type, limit=batch_size, folder_id=folder_id)
+            except TDLibError as err:
+                if err.code == 404:
+                    break
+                raise
 
     async def open_chat(self, chat_id: int) -> None:
         await self._gateway.request({"@type": "openChat", "chat_id": chat_id})

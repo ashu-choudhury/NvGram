@@ -301,6 +301,14 @@ class MainFrame(wx.Frame):
             await self._chat_svc.load_chats("chatListArchive", limit=50)
         except Exception:
             pass
+        try:
+            await self._chat_svc.load_all_chats("chatListMain")
+        except Exception:
+            pass
+        try:
+            await self._chat_svc.load_all_chats("chatListArchive")
+        except Exception:
+            pass
 
     def _build_menu(self) -> None:
         menubar = wx.MenuBar()
@@ -917,7 +925,7 @@ class MainFrame(wx.Frame):
         self._update_title()
         self._chats_panel.Layout()
         if list_type == "chatListFolder" and folder_id:
-            self._run_async(self._chat_svc.load_chats("chatListFolder", limit=50, folder_id=folder_id))
+            self._run_async(self._chat_svc.load_all_chats("chatListFolder", folder_id=folder_id))
         if self._search_ctrl.GetValue().strip():
             self._clear_search()
         else:
@@ -1100,6 +1108,9 @@ class MainFrame(wx.Frame):
             self._clear_search()
         elif code == wx.WXK_ESCAPE and self._current_list == "chatListArchive":
             self._switch_chat_list("chatListMain")
+        elif code == wx.WXK_END and not self._search_ctrl.GetValue().strip():
+            self._run_async(self._jump_chat_list_to_end(self._current_list, self._current_folder_id))
+            event.Skip()
         elif event.GetModifiers() == (wx.MOD_CONTROL | wx.MOD_SHIFT) and code == ord("U"):
             cid = self._selected_chat_id()
             if cid is not None:
@@ -1110,6 +1121,18 @@ class MainFrame(wx.Frame):
             self._toggle_selected_pin()
         else:
             event.Skip()
+
+    async def _jump_chat_list_to_end(self, list_type: str, folder_id: int) -> None:
+        try:
+            await self._chat_svc.load_all_chats(list_type=list_type, folder_id=folder_id)
+        except Exception:
+            return
+        wx.CallAfter(self._select_last_chat_row)
+
+    def _select_last_chat_row(self) -> None:
+        count = self._chat_list._model.GetCount()
+        if count > 0:
+            self._chat_list.select_row(count - 1)
 
     def _selected_chat_id(self) -> int | None:
         row = self._chat_list.get_row(self._chat_list.get_selected_index())
