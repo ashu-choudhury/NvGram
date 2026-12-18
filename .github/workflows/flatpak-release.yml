@@ -53,7 +53,7 @@ jobs:
             build-dir \
             packaging/flatpak/in.ashuchoudhury.nvgram.yml
 
-      - name: Export .flatpak bundle (${{ matrix.arch }})
+      - name: Export .flatpak bundle & Linux tarball (${{ matrix.arch }})
         run: |
           flatpak build-bundle \
             flatpak-repo \
@@ -61,11 +61,18 @@ jobs:
             in.ashuchoudhury.nvgram \
             master
 
-      - name: Upload Flatpak bundle artifact
+          mkdir -p staging/nvgram/lib
+          cp -a build-dir/files/libexec/nvgram/. staging/nvgram/
+          cp -a build-dir/files/lib/libportaudio.so* build-dir/files/lib/libspeexdsp.so* staging/nvgram/lib/ || true
+          tar -C staging -czf "nvgram-linux-${{ matrix.arch }}.tar.gz" nvgram
+
+      - name: Upload Flatpak bundle & tarball artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: nvgram-${{ matrix.arch }}-flatpak
-          path: nvgram-${{ matrix.arch }}.flatpak
+          name: nvgram-${{ matrix.arch }}-dist
+          path: |
+            nvgram-${{ matrix.arch }}.flatpak
+            nvgram-linux-${{ matrix.arch }}.tar.gz
 
       - name: Upload OSTree repo artifact (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
@@ -73,11 +80,13 @@ jobs:
           name: flatpak-repo-${{ matrix.arch }}
           path: flatpak-repo
 
-      - name: Attach bundle to GitHub Release
+      - name: Attach bundle & tarball to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: nvgram-${{ matrix.arch }}.flatpak
+          files: |
+            nvgram-${{ matrix.arch }}.flatpak
+            nvgram-linux-${{ matrix.arch }}.tar.gz
 
   publish-pages:
     needs: build-flatpak
@@ -124,7 +133,8 @@ jobs:
           mkdir -p site/repo
           ostree init --mode=archive --repo=site/repo
           for r in arch-repos/flatpak-repo-*; do
-            ostree pull-local --repo=site/repo "$r"
+            REFS=$(ostree --repo="$r" refs)
+            ostree pull-local --repo=site/repo "$r" ${REFS}
           done
           GPG_ARGS="--gpg-sign=${KEY_ID}"
           if [ -n "${GPG_PASSPHRASE:-}" ]; then
@@ -173,3 +183,13 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+  notify-flatpark:
+    needs: build-flatpak
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: flatpark/publish-action@v1
+        with:
+          app-id: in.ashuchoudhury.nvgram
