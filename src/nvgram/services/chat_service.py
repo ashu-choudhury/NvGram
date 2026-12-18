@@ -537,19 +537,45 @@ class ChatService:
 
     async def set_chat_notification_settings(self, chat_id: int, mute_for: int) -> None:
         """Mute (seconds > 0) or unmute (0) a specific chat."""
+        existing = dict((self._client.chats.get(chat_id) or {}).get("notification_settings") or {})
+        settings = {
+            "@type": "chatNotificationSettings",
+            "use_default_mute_for": False,
+            "mute_for": int(mute_for),
+            "use_default_sound": bool(existing.get("use_default_sound", True)),
+            "sound_id": int(existing.get("sound_id", 0) or 0),
+            "use_default_show_preview": bool(existing.get("use_default_show_preview", True)),
+            "show_preview": bool(existing.get("show_preview", False)),
+            "use_default_mute_stories": bool(existing.get("use_default_mute_stories", True)),
+            "mute_stories": bool(existing.get("mute_stories", False)),
+            "use_default_story_sound": bool(existing.get("use_default_story_sound", True)),
+            "story_sound_id": int(existing.get("story_sound_id", 0) or 0),
+            "use_default_show_story_poster": bool(
+                existing.get("use_default_show_story_poster", True)
+            ),
+            "show_story_poster": bool(existing.get("show_story_poster", False)),
+            "use_default_disable_pinned_message_notifications": bool(
+                existing.get("use_default_disable_pinned_message_notifications", True)
+            ),
+            "disable_pinned_message_notifications": bool(
+                existing.get("disable_pinned_message_notifications", False)
+            ),
+            "use_default_disable_mention_notifications": bool(
+                existing.get("use_default_disable_mention_notifications", True)
+            ),
+            "disable_mention_notifications": bool(
+                existing.get("disable_mention_notifications", False)
+            ),
+        }
         await self._gateway.request(
             {
                 "@type": "setChatNotificationSettings",
                 "chat_id": chat_id,
-                "notification_settings": {
-                    "@type": "chatNotificationSettings",
-                    "use_default_mute_for": False,
-                    "mute_for": mute_for,
-                    "use_default_sound": True,
-                    "use_default_show_preview": True,
-                },
+                "notification_settings": settings,
             }
         )
+        if chat_id in self._client.chats:
+            self._client.chats[chat_id]["notification_settings"] = settings
 
     async def get_basic_group_full_info(self, basic_group_id: int) -> dict[str, Any]:
         return await self._gateway.request(

@@ -882,12 +882,19 @@ class ProfileDialog(wx.Dialog):
         menu.Destroy()
 
     def _on_toggle_mute(self, _event: wx.CommandEvent) -> None:
-        chat = self._client.chats.get(self._chat_id, {})
-        muted = int(chat.get("notification_settings", {}).get("mute_for", 0)) > 0
-        self._run_async(
-            self._chat_svc.set_chat_notification_settings(self._chat_id, 0 if muted else 2147483647)
-        )
+        self._run_async(self._toggle_mute_async())
         self.Close()
+
+    async def _toggle_mute_async(self) -> None:
+        chat_id = self._chat_id
+        if chat_id is None and self._user_id is not None:
+            chat = await self._chat_svc.open_or_create_private_chat(self._user_id)
+            chat_id = int(chat.get("id", 0)) or None
+        if chat_id is None:
+            return
+        chat = self._client.chats.get(chat_id, {})
+        muted = int(chat.get("notification_settings", {}).get("mute_for", 0)) > 0
+        await self._chat_svc.set_chat_notification_settings(chat_id, 0 if muted else 2147483647)
 
     def _on_start_secret(self, _event: wx.CommandEvent) -> None:
         if self._user_id is None:

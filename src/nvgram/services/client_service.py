@@ -166,6 +166,13 @@ class ClientService:
                 self.online_counts[chat_id] = count
                 await self._bus.publish(ChatOnlineCountChanged(chat_id=chat_id, online_count=count))
 
+            case "updateChatNotificationSettings":
+                chat_id = int(data["chat_id"])
+                settings = dict(data.get("notification_settings") or {})
+                if chat_id in self.chats:
+                    self.chats[chat_id]["notification_settings"] = settings
+                    await self._bus.publish(ChatUpdated(chat_id=chat_id, chat=self.chats[chat_id]))
+
             case "updateChatAction":
                 chat_id = int(data["chat_id"])
                 sender = data.get("sender_id", {})
