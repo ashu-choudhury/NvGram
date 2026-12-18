@@ -174,6 +174,11 @@ class AuthService:
         except TDLibError as err:
             await self._bus.publish(AuthErrorEvent(code=err.code, message=err.message))
 
+    async def cancel_qr_login(self) -> None:
+        """Return from QR login to phone number entry."""
+        if self._stage == AuthStage.WAIT_QR_CONFIRMATION:
+            await self._transition(AuthStage.WAIT_PHONE_NUMBER)
+
     async def logout(self) -> None:
         """Log out from the current Telegram session."""
         try:
