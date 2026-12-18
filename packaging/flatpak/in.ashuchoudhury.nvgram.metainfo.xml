@@ -10,10 +10,18 @@
   <project_license>MIT</project_license>
   <description>
     <p>
-      NVGram is a lightweight, keyboard-first Telegram client built with Python,
-      TDLib, wxGTK, and ntgcalls, designed for screen readers (Orca/Linda) and
-      desktop accessibility.
+      NVGram is a fast, accessible, keyboard-first Telegram desktop client built with
+      TDLib, wxGTK, and ntgcalls. Designed from the ground up for screen readers
+      (Orca and Linda via AT-SPI and D-Bus), it delivers full Telegram messaging and
+      voice calling without visual clutter.
     </p>
+    <ul>
+      <li>Keyboard-first navigation: folders (Ctrl+1..9), inline live search (Ctrl+K), and Tab navigation to links, mentions, commands, and bot buttons.</li>
+      <li>Full messaging &amp; media: text, voice notes, documents, polls/quizzes, reactions, replies, scheduled messages, and resumable audio playback.</li>
+      <li>Groups, channels &amp; forum topics: moderation tools, pinned messages, channel comments, and invite links.</li>
+      <li>Voice calls &amp; group voice chats: E2EE 1-on-1 calls with verification emojis, group voice chats with raise-hand and participant controls, and SpeexDSP noise reduction.</li>
+      <li>Deep Linux desktop integration: background mode, D-Bus notifications, action earcon sounds, and tg:// protocol links.</li>
+    </ul>
   </description>
   <launchable type="desktop-id">in.ashuchoudhury.nvgram.desktop</launchable>
   <url type="homepage">https://github.com/ashu-choudhury/NvGram</url>
