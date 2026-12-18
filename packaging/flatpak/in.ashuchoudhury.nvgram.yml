@@ -9,15 +9,16 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --socket=pulseaudio
+  - --device=dri
   - --talk-name=org.freedesktop.Notifications
   - --talk-name=org.freedesktop.secrets
   - --talk-name=org.kde.StatusNotifierWatcher
   - --talk-name=org.a11y.Bus
   - --talk-name=org.gnome.Orca.Service
   - --own-name=org.mpris.MediaPlayer2.nvgram
-  - --filesystem=xdg-config/mimeapps.list:rw
   - --env=GTK3_MODULES=
-  - --device=all
+  - --env=NVGRAM_API_ID=23541077
+  - --env=NVGRAM_API_HASH=5d672b8dd21f9f64b8b33c1eac24d157
 modules:
   - name: speexdsp
     buildsystem: autotools
@@ -84,20 +85,7 @@ modules:
         url: https://files.pythonhosted.org/packages/c4/96/99f5184985141c2b024bfa61335e9142ae444555224f303186e59b7bb438/pyinstaller-6.22.3-py3-none-manylinux2014_aarch64.whl
         sha256: 312da84b4b31ab9750066a823734c11b7c68757fdd67c9f038bf19c330a954e4
         dest-filename: pyinstaller-6.22.3-py3-none-manylinux2014_aarch64.whl
-      - type: dir
-        path: ../..
-
-  - name: nvgram-env
-    buildsystem: simple
-    build-commands:
-      - |
-        if [ -n "${NVGRAM_API_ID:-}" ] && [ -n "${NVGRAM_API_HASH:-}" ]; then
-          rm -f ${FLATPAK_DEST}/bin/nvgram
-          cat > ${FLATPAK_DEST}/bin/nvgram <<EOF
-        #!/bin/sh
-        export NVGRAM_API_ID="${NVGRAM_API_ID}"
-        export NVGRAM_API_HASH="${NVGRAM_API_HASH}"
-        exec /app/libexec/nvgram/nvgram "\$@"
-        EOF
-          chmod +x ${FLATPAK_DEST}/bin/nvgram
-        fi
+      - type: git
+        url: https://github.com/ashu-choudhury/NvGram.git
+        tag: v2.0.3
+        commit: 84debd741604c8e569678b4ffc4d24e0d669d6c2
