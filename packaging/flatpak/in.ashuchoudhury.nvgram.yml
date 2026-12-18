@@ -52,7 +52,7 @@ modules:
     buildsystem: simple
     build-commands:
       - pip3 install --no-deps --no-index --find-links="file://${PWD}" --no-build-isolation --target="${PWD}/.pyinstaller-tools" altgraph-0.17.5-py2.py3-none-any.whl packaging-26.4-py3-none-any.whl pyinstaller_hooks_contrib-2026.11-py3-none-any.whl pyinstaller-6.22.3-*.whl
-      - PATH="${PWD}/.pyinstaller-tools/bin:${PATH}" PYTHONPATH="${PWD}/.pyinstaller-tools:${PWD}/src:${PYTHONPATH:-}" python3 -m PyInstaller --log-level DEBUG --noconfirm --clean --onedir --name nvgram --paths src --add-data "${PWD}/src/nvgram/assets:nvgram/assets" --collect-all tdjson --collect-all ntgcalls --collect-data pycountry --exclude-module pytest --distpath "${PWD}/.pyinstaller-dist" --workpath "${PWD}/.pyinstaller-work" --specpath "${PWD}/.pyinstaller-work" src/nvgram/__main__.py
+      - PATH="${PWD}/.pyinstaller-tools/bin:${PATH}" PYTHONPATH="${PWD}/.pyinstaller-tools:${PWD}/src:${PYTHONPATH:-}" LD_LIBRARY_PATH="/usr/lib/$(uname -m)-linux-gnu:/app/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" python3 -m PyInstaller --log-level DEBUG --noconfirm --clean --onedir --name nvgram --paths src --add-data "${PWD}/src/nvgram/assets:nvgram/assets" --collect-all tdjson --collect-all ntgcalls --collect-data pycountry --exclude-module pytest --distpath "${PWD}/.pyinstaller-dist" --workpath "${PWD}/.pyinstaller-work" --specpath "${PWD}/.pyinstaller-work" src/nvgram/__main__.py
       - mkdir -p ${FLATPAK_DEST}/libexec ${FLATPAK_DEST}/bin
       - cp -a "${PWD}/.pyinstaller-dist/nvgram" ${FLATPAK_DEST}/libexec/nvgram
       - ln -sf ../libexec/nvgram/nvgram ${FLATPAK_DEST}/bin/nvgram
