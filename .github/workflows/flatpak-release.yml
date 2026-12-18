@@ -8,6 +8,8 @@ on:
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
 
 jobs:
   build-flatpak:
@@ -42,30 +44,7 @@ jobs:
           flatpak install --user -y flathub org.gnome.Platform//50 org.gnome.Sdk//50
 
       - name: Build Flatpak repository (${{ matrix.arch }})
-        env:
-          NVGRAM_API_ID: ${{ secrets.NVGRAM_API_ID }}
-          NVGRAM_API_HASH: ${{ secrets.NVGRAM_API_HASH }}
         run: |
-          if [ -n "${NVGRAM_API_ID:-}" ] && [ -n "${NVGRAM_API_HASH:-}" ]; then
-            python3 -c '
-          import os, pathlib
-          p = pathlib.Path("packaging/flatpak/in.ashuchoudhury.nvgram.yml")
-          txt = p.read_text()
-          anchor = "  - name: nvgram-env\n    buildsystem: simple\n"
-          api_id = os.environ["NVGRAM_API_ID"]
-          api_hash = os.environ["NVGRAM_API_HASH"]
-          inject = (
-              anchor
-              + "    build-options:\n"
-              + "      env:\n"
-              + f"        NVGRAM_API_ID: \"{api_id}\"\n"
-              + f"        NVGRAM_API_HASH: \"{api_hash}\"\n"
-          )
-          if anchor not in txt:
-              raise SystemExit("Expected nvgram-env module not found in manifest")
-          p.write_text(txt.replace(anchor, inject, 1))
-          '
-          fi
           flatpak-builder \
             --user \
             --force-clean \
@@ -88,8 +67,109 @@ jobs:
           name: nvgram-${{ matrix.arch }}-flatpak
           path: nvgram-${{ matrix.arch }}.flatpak
 
+      - name: Upload OSTree repo artifact (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-repo-${{ matrix.arch }}
+          path: flatpak-repo
+
       - name: Attach bundle to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: nvgram-${{ matrix.arch }}.flatpak
+
+  publish-pages:
+    needs: build-flatpak
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Install Flatpak & OSTree tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak ostree gnupg
+
+      - name: Download arch OSTree repos
+        uses: actions/download-artifact@v4
+        with:
+          pattern: flatpak-repo-*
+          path: arch-repos
+
+      - name: Import GPG signing key
+        id: gpg
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.FLATPAK_GPG_PASSPHRASE }}
+        run: |
+          if [ -z "${GPG_PRIVATE_KEY:-}" ]; then
+            echo "::error::Missing repository secret FLATPAK_GPG_PRIVATE_KEY"
+            exit 1
+          fi
+          mkdir -p ~/.gnupg && chmod 700 ~/.gnupg
+          printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --import
+          KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ {print $5; exit}')
+          echo "key_id=${KEY_ID}" >> "$GITHUB_OUTPUT"
+          if [ -n "${GPG_PASSPHRASE:-}" ]; then
+            echo "allow-loopback-pinentry" >> ~/.gnupg/gpg-agent.conf
+            gpgconf --kill gpg-agent || true
+          fi
+
+      - name: Merge OSTree repos & sign
+        env:
+          KEY_ID: ${{ steps.gpg.outputs.key_id }}
+          GPG_PASSPHRASE: ${{ secrets.FLATPAK_GPG_PASSPHRASE }}
+        run: |
+          mkdir -p site/repo
+          ostree init --mode=archive --repo=site/repo
+          for r in arch-repos/flatpak-repo-*; do
+            ostree pull-local --repo=site/repo "$r"
+          done
+          GPG_ARGS="--gpg-sign=${KEY_ID}"
+          if [ -n "${GPG_PASSPHRASE:-}" ]; then
+            GPG_ARGS="${GPG_ARGS} --gpg-homedir=${HOME}/.gnupg"
+          fi
+          flatpak build-update-repo \
+            ${GPG_ARGS} \
+            --generate-static-deltas \
+            --title="NVGram Flatpak Repository" \
+            site/repo
+
+          GPG_B64=$(gpg --export "${KEY_ID}" | base64 -w0)
+          BASE_URL="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
+          python3 - <<PY
+          import pathlib, textwrap
+          base_url = "${BASE_URL}"
+          repo_full = "${{ github.repository }}"
+          gpg_b64 = "${GPG_B64}"
+          pathlib.Path("site/nvgram.flatpakrepo").write_text(textwrap.dedent(f"""\
+              [Flatpak Repo]
+              Title=NVGram
+              Url={base_url}/repo
+              Homepage=https://github.com/{repo_full}
+              Comment=Accessible, keyboard-first Telegram desktop client
+              GPGKey={gpg_b64}
+          """))
+          pathlib.Path("site/index.html").write_text(textwrap.dedent(f"""\
+              <!doctype html>
+              <html lang="en">
+              <head><meta charset="utf-8"><title>NVGram Flatpak Repository</title></head>
+              <body>
+                <h1>NVGram Flatpak Repository</h1>
+                <p><a href="nvgram.flatpakrepo">Download nvgram.flatpakrepo</a> (open in Bazaar / GNOME Software / Discover)</p>
+                <pre>flatpak remote-add --if-not-exists nvgram {base_url}/nvgram.flatpakrepo
+              flatpak install -y nvgram in.ashuchoudhury.nvgram</pre>
+              </body>
+              </html>
+          """))
+          PY
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
