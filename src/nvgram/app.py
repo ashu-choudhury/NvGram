@@ -144,20 +144,37 @@ class NVGramApp:
                 self._login_frame.Show()
 
     def _start_asyncio_thread(self) -> threading.Thread:
-        def runner() -> None:
-            if sys.platform != "win32":
-                import uvloop
+        def _log_task_exc(task: asyncio.Task[Any]) -> None:
+            if not task.cancelled():
+                exc = task.exception()
+                if exc is not None:
+                    logging.getLogger(__name__).error(
+                        "Background task %s failed", task.get_name(), exc_info=exc
+                    )
 
-                loop = uvloop.new_event_loop()
-            else:
-                loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            self._loop = loop
-            self.bus.set_event_loop(loop)
-            self._loop_ready.set()
-            loop.create_task(self.gateway.start())
-            loop.create_task(self._bridge.start_server(self._on_ipc_urls, self._on_call_action))
-            loop.run_forever()
+        def runner() -> None:
+            try:
+                if sys.platform != "win32":
+                    import uvloop
+
+                    loop = uvloop.new_event_loop()
+                else:
+                    loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                self._loop = loop
+                self.bus.set_event_loop(loop)
+                self._loop_ready.set()
+                t1 = loop.create_task(self.gateway.start(), name="gateway-start")
+                t1.add_done_callback(_log_task_exc)
+                t2 = loop.create_task(
+                    self._bridge.start_server(self._on_ipc_urls, self._on_call_action),
+                    name="ipc-bridge",
+                )
+                t2.add_done_callback(_log_task_exc)
+                loop.run_forever()
+            except Exception:
+                logging.getLogger(__name__).exception("Asyncio runner thread crashed")
+                self._loop_ready.set()
 
         t = threading.Thread(target=runner, name="nvgram-asyncio", daemon=True)
         t.start()

@@ -89,6 +89,9 @@ class AuthService:
         code_type: str = "",
         qr_link: str = "",
     ) -> None:
+        import logging
+
+        logging.getLogger(__name__).info("AuthService transition -> %s", stage.value)
         self._stage = stage
         await self._bus.publish(
             AuthStateChanged(stage=stage, hint=hint, code_type=code_type, qr_link=qr_link)

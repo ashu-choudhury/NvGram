@@ -94,6 +94,9 @@ class LoginFrame(wx.Frame):
             self._bus.subscribe_ui(AuthErrorEvent, self._on_auth_error),
         ]
         self.Bind(wx.EVT_CLOSE, self._on_close)
+        # Re-read auth.stage after subscribing so transitions that occurred while
+        # widgets were being constructed are never missed.
+        self._stage = self._auth.stage
         self._apply_stage(AuthStateChanged(stage=self._stage))
 
     def _on_close(self, event: wx.CloseEvent) -> None:
