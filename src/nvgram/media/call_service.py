@@ -834,7 +834,9 @@ class CallService:
             }
         )
         gc_id = int(res.get("group_call_id") or res.get("id") or 0)
-        join_response = str(res.get("join_response_payload") or res.get("text") or "")
+        join_response = str(
+            res.get("join_payload") or res.get("join_response_payload") or res.get("text") or ""
+        )
         if not gc_id or not join_response:
             raise ValueError("Could not start standalone group call")
 
