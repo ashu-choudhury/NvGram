@@ -25,6 +25,20 @@
     <category>Chat</category>
   </categories>
   <content_rating type="oars-1.1" />
+  <screenshots>
+    <screenshot type="default">
+      <caption>Main window with accessible chat list and keyboard navigation</caption>
+      <image>https://raw.githubusercontent.com/ashu-choudhury/NvGram/master/packaging/screenshots/main-window.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>End-to-end encrypted private audio call with verification emojis</caption>
+      <image>https://raw.githubusercontent.com/ashu-choudhury/NvGram/master/packaging/screenshots/audio-call.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Group voice chat with participant states and raise-hand controls</caption>
+      <image>https://raw.githubusercontent.com/ashu-choudhury/NvGram/master/packaging/screenshots/group-voice-chat.png</image>
+    </screenshot>
+  </screenshots>
   <releases>
     <release version="2.0.2" date="2026-12-18">
       <description>
