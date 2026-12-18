@@ -202,6 +202,8 @@ class LoginFrame(wx.Frame):
         event.Skip()
 
     def _on_auth_state(self, event: AuthStateChanged) -> None:
+        if not self or event.stage == AuthStage.READY:
+            return
         self._apply_stage(event)
 
     def _on_auth_error(self, event: AuthErrorEvent) -> None:
@@ -210,6 +212,7 @@ class LoginFrame(wx.Frame):
         self._run_async(self._bus.publish(SpeechAnnounceRequested(f"Error: {event.message}", True)))
 
     def _apply_stage(self, event: AuthStateChanged) -> None:
+        prev_stage = self._stage
         self._stage = event.stage
         self._next_btn.Enable(True)
         self._status_label.SetLabel("")
@@ -282,9 +285,10 @@ class LoginFrame(wx.Frame):
 
         self.Layout()
         self.Fit()
-        self._run_async(
-            self._bus.publish(SpeechAnnounceRequested(self._heading.GetLabel(), False))
-        )
+        if prev_stage != event.stage or event.stage != AuthStage.WAIT_QR_CONFIRMATION:
+            self._run_async(
+                self._bus.publish(SpeechAnnounceRequested(self._heading.GetLabel(), False))
+            )
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
         if event.GetKeyCode() == wx.WXK_ESCAPE and self._stage == AuthStage.WAIT_QR_CONFIRMATION:
