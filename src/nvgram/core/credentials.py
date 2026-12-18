@@ -140,14 +140,44 @@ class CredentialStore:
             self._legacy_plain_path.unlink(missing_ok=True)
             return None
 
+    @staticmethod
+    def _from_env() -> ApiCredentials | None:
+        raw_id = os.environ.get("NVGRAM_API_ID", "").strip()
+        raw_hash = os.environ.get("NVGRAM_API_HASH", "").strip()
+        if not raw_id or not raw_hash:
+            return None
+        try:
+            api_id = int(raw_id)
+        except ValueError:
+            return None
+        if api_id <= 0:
+            return None
+        return ApiCredentials(api_id=api_id, api_hash=raw_hash)
+
+    @staticmethod
+    def _from_embedded() -> ApiCredentials | None:
+        try:
+            from nvgram.core._embedded_creds import get_embedded_credentials
+
+            pair = get_embedded_credentials()
+            if pair is not None:
+                return ApiCredentials(api_id=pair[0], api_hash=pair[1])
+        except Exception:
+            pass
+        return None
+
     def get_credentials(self) -> ApiCredentials | None:
-        """Load API ID and API Hash from OS vault or AES-256-GCM encrypted store."""
+        """Load API ID and API Hash from OS vault, encrypted store, env, or build-time embed."""
         if vault := self._get_native_vault():
             if creds := vault.get():
                 return creds
         if creds := self._decrypt_load():
             return creds
-        return self._migrate_legacy_plaintext()
+        if creds := self._migrate_legacy_plaintext():
+            return creds
+        if creds := self._from_env():
+            return creds
+        return self._from_embedded()
 
     def save_credentials(self, creds: ApiCredentials) -> None:
         """Persist API ID and API Hash securely in OS vault or AES-256-GCM store."""

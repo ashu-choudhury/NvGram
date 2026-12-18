@@ -12,3 +12,4 @@ wheels/
 .venv-linux/
 build-dir/
 .flatpak-builder/
+src/nvgram/core/_embedded_creds.py
