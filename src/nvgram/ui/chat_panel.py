@@ -457,6 +457,9 @@ class ConversationPanel(wx.Panel):
         self._reactions_btn.Hide()
         self._manage_btn = wx.Button(self, label="Mana&ge")
         self._manage_btn.Hide()
+        self._latest_btn = wx.Button(self, label="&Recent")
+        self._latest_btn.SetName("Go to most recent message")
+        self._latest_btn.SetToolTip("Go to most recent message")
         self._search_btn = wx.Button(self, label="Sea&rch")
         self._voice_call_btn = wx.Button(self, label="&Call")
 
@@ -473,6 +476,7 @@ class ConversationPanel(wx.Panel):
         header.Add(self._mentions_btn, 0, wx.RIGHT, 6)
         header.Add(self._reactions_btn, 0, wx.RIGHT, 6)
         header.Add(self._manage_btn, 0, wx.RIGHT, 6)
+        header.Add(self._latest_btn, 0, wx.RIGHT, 6)
         header.Add(self._search_btn, 0, wx.RIGHT, 6)
         header.Add(self._voice_call_btn, 0)
         root.Add(header, 0, wx.ALL | wx.EXPAND, 8)
@@ -554,6 +558,7 @@ class ConversationPanel(wx.Panel):
         self._mentions_btn.Bind(wx.EVT_BUTTON, self._on_jump_unread_mention)
         self._reactions_btn.Bind(wx.EVT_BUTTON, self._on_jump_unread_reaction)
         self._manage_btn.Bind(wx.EVT_BUTTON, self._on_manage_group)
+        self._latest_btn.Bind(wx.EVT_BUTTON, self._on_go_to_most_recent)
         self._search_btn.Bind(wx.EVT_BUTTON, self._on_search_chat)
         self._voice_call_btn.Bind(wx.EVT_BUTTON, lambda _e: self._start_call())
         self._attach_btn.Bind(wx.EVT_BUTTON, self._on_attach_file)
@@ -930,23 +935,7 @@ class ConversationPanel(wx.Panel):
             batch = await self._gateway_history_around(chat_id, last_read_id)
             collected.extend(batch)
         elif not collected:
-            from_id = 0
-            for _ in range(5):
-                batch = await self._msg_svc.get_chat_history(
-                    chat_id, from_message_id=from_id, limit=30
-                )
-                if not batch:
-                    break
-                added = 0
-                for m in batch:
-                    mid = int(m["id"])
-                    if mid not in seen_ids:
-                        seen_ids.add(mid)
-                        collected.append(m)
-                        added += 1
-                if len(collected) >= 30 or added == 0:
-                    break
-                from_id = int(batch[-1]["id"])
+            collected = await self._fetch_latest_messages(chat_id)
 
         ordered = sorted(collected, key=lambda m: int(m["id"]))
         select_idx: int | None = None
@@ -997,6 +986,42 @@ class ConversationPanel(wx.Panel):
         self.Layout()
         if focus_message_list and select_idx is not None and 0 <= select_idx < len(ordered):
             self._focus_message_row(select_idx)
+
+    async def _fetch_latest_messages(self, chat_id: int) -> list[dict[str, Any]]:
+        """Fetch up to 30 of the most recent messages in *chat_id*."""
+        collected: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        from_id = 0
+        for _ in range(5):
+            batch = await self._msg_svc.get_chat_history(
+                chat_id, from_message_id=from_id, limit=30
+            )
+            if not batch:
+                break
+            added = 0
+            for m in batch:
+                mid = int(m["id"])
+                if mid not in seen_ids:
+                    seen_ids.add(mid)
+                    collected.append(m)
+                    added += 1
+            if len(collected) >= 30 or added == 0:
+                break
+            from_id = int(batch[-1]["id"])
+        return collected
+
+    def _on_go_to_most_recent(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is None:
+            return
+        chat_id = self._chat_id
+        self._run_async(self._jump_to_most_recent(chat_id))
+
+    async def _jump_to_most_recent(self, chat_id: int) -> None:
+        """Reload the latest messages and focus the most recent message."""
+        latest = await self._fetch_latest_messages(chat_id)
+        ordered = sorted(latest, key=lambda m: int(m["id"]))
+        select_idx = len(ordered) - 1 if ordered else None
+        wx.CallAfter(self._apply_initial_messages, chat_id, ordered, select_idx, True)
 
     async def _gateway_history_around(self, chat_id: int, last_read_id: int) -> list[dict[str, Any]]:
         seen: dict[int, dict[str, Any]] = {}
@@ -1120,6 +1145,7 @@ class ConversationPanel(wx.Panel):
         self._mentions_btn.Show(unread_mentions > 0 and not hide_group_body)
         self._reactions_btn.SetLabel(f"♥ &Reactions ({unread_reactions})")
         self._reactions_btn.Show(unread_reactions > 0 and not hide_group_body)
+        self._latest_btn.Show(not hide_group_body)
         self._search_btn.Show(not hide_group_body)
         self._manage_btn.Show(is_group and not hide_group_body)
         self._voice_call_btn.Show(
