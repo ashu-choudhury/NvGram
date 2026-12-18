@@ -154,20 +154,8 @@ class CredentialStore:
             return None
         return ApiCredentials(api_id=api_id, api_hash=raw_hash)
 
-    @staticmethod
-    def _from_embedded() -> ApiCredentials | None:
-        try:
-            from nvgram.core._embedded_creds import get_embedded_credentials
-
-            pair = get_embedded_credentials()
-            if pair is not None:
-                return ApiCredentials(api_id=pair[0], api_hash=pair[1])
-        except Exception:
-            pass
-        return None
-
     def get_credentials(self) -> ApiCredentials | None:
-        """Load API ID and API Hash from OS vault, encrypted store, env, or build-time embed."""
+        """Load API ID and API Hash from OS vault, encrypted store, or env vars."""
         if vault := self._get_native_vault():
             if creds := vault.get():
                 return creds
@@ -175,9 +163,7 @@ class CredentialStore:
             return creds
         if creds := self._migrate_legacy_plaintext():
             return creds
-        if creds := self._from_env():
-            return creds
-        return self._from_embedded()
+        return self._from_env()
 
     def save_credentials(self, creds: ApiCredentials) -> None:
         """Persist API ID and API Hash securely in OS vault or AES-256-GCM store."""
