@@ -13,6 +13,7 @@ finish-args:
   - --talk-name=org.freedesktop.secrets
   - --talk-name=org.kde.StatusNotifierWatcher
   - --talk-name=org.a11y.Bus
+  - --talk-name=org.gnome.Orca.Service
   - --device=all
 modules:
   - name: speexdsp
@@ -47,30 +48,30 @@ modules:
   - name: nvgram
     buildsystem: simple
     build-commands:
-      - pip3 install --no-deps --no-index --find-links="file://${PWD}" --no-build-isolation --target="${PWD}/.nuitka-tools" ordered_set-4.1.0-py3-none-any.whl zstandard-0.26.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl patchelf-0.19.3.0-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.musllinux_1_1_x86_64.whl nuitka-4.4.4.tar.gz
-      - PATH="${PWD}/.nuitka-tools/bin:${PATH}" PYTHONPATH="${PWD}/.nuitka-tools:${PWD}/src:${PYTHONPATH:-}" python3 -m nuitka --standalone --assume-yes-for-downloads --gi-version=Gtk=3.0 --include-package=nvgram --include-package-data=nvgram --include-package=gi --nofollow-import-to=pytest --output-dir="${PWD}/.nuitka-out" --output-filename=nvgram.bin src/nvgram/__main__.py
+      - pip3 install --no-deps --no-index --find-links="file://${PWD}" --no-build-isolation --target="${PWD}/.pyinstaller-tools" altgraph-0.17.5-py2.py3-none-any.whl packaging-26.4-py3-none-any.whl pyinstaller_hooks_contrib-2026.11-py3-none-any.whl pyinstaller-6.22.3-py3-none-manylinux2014_x86_64.whl
+      - PATH="${PWD}/.pyinstaller-tools/bin:${PATH}" PYTHONPATH="${PWD}/.pyinstaller-tools:${PWD}/src:${PYTHONPATH:-}" python3 -m PyInstaller --log-level DEBUG --noconfirm --clean --onedir --name nvgram --paths src --add-data "${PWD}/src/nvgram/assets:nvgram/assets" --collect-all tdjson --collect-all ntgcalls --exclude-module pytest --distpath "${PWD}/.pyinstaller-dist" --workpath "${PWD}/.pyinstaller-work" --specpath "${PWD}/.pyinstaller-work" src/nvgram/__main__.py
       - mkdir -p ${FLATPAK_DEST}/libexec ${FLATPAK_DEST}/bin
-      - cp -a "${PWD}/.nuitka-out/__main__.dist" ${FLATPAK_DEST}/libexec/nvgram
-      - ln -sf ../libexec/nvgram/nvgram.bin ${FLATPAK_DEST}/bin/nvgram
+      - cp -a "${PWD}/.pyinstaller-dist/nvgram" ${FLATPAK_DEST}/libexec/nvgram
+      - ln -sf ../libexec/nvgram/nvgram ${FLATPAK_DEST}/bin/nvgram
       - install -Dm644 packaging/flatpak/in.ashuchoudhury.nvgram.desktop ${FLATPAK_DEST}/share/applications/in.ashuchoudhury.nvgram.desktop
       - install -Dm644 packaging/flatpak/in.ashuchoudhury.nvgram.metainfo.xml ${FLATPAK_DEST}/share/metainfo/in.ashuchoudhury.nvgram.metainfo.xml
       - install -Dm644 packaging/flatpak/in.ashuchoudhury.nvgram.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/in.ashuchoudhury.nvgram.svg
     sources:
       - type: file
-        url: https://files.pythonhosted.org/packages/33/55/af02708f230eb77084a299d7b08175cff006dea4f2721074b92cdb0296c0/ordered_set-4.1.0-py3-none-any.whl
-        sha256: 046e1132c71fcf3330438a539928932caf51ddbc582496833e23de611de14562
-        dest-filename: ordered_set-4.1.0-py3-none-any.whl
+        url: https://files.pythonhosted.org/packages/a9/ba/000a1996d4308bc65120167c21241a3b205464a2e0b58deda26ae8ac21d1/altgraph-0.17.5-py2.py3-none-any.whl
+        sha256: f3a22400bce1b0c701683820ac4f3b159cd301acab067c51c653e06961600597
+        dest-filename: altgraph-0.17.5-py2.py3-none-any.whl
       - type: file
-        url: https://files.pythonhosted.org/packages/ed/7b/9b38d63008808d7745531bb43633f2310bcfc19c4693b57743f5461f864b/zstandard-0.26.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
-        sha256: 11a4300b83d33dc531e33f2680750ed336af385c0b8a28152aa8b05cdfd92e82
-        dest-filename: zstandard-0.26.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+        url: https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl
+        sha256: 81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
+        dest-filename: packaging-26.4-py3-none-any.whl
       - type: file
-        url: https://files.pythonhosted.org/packages/f2/00/b1b9661c006976e88b393032a6b6e8a21ec564222eefb7cf8b875fc63c28/nuitka-4.4.4.tar.gz
-        sha256: 9bd3f93943d96f2688a25a23879560c4aa0b95c9c4b8033f88f718669273c4e5
-        dest-filename: nuitka-4.4.4.tar.gz
+        url: https://files.pythonhosted.org/packages/7d/4b/999373355238e75063445b3ac917c03047a4e9ced0e9d470180553a0c250/pyinstaller_hooks_contrib-2026.11-py3-none-any.whl
+        sha256: 20709535dc4e30d19b1767097ce622f40e12c3112b88d084a1289d01f1183f1b
+        dest-filename: pyinstaller_hooks_contrib-2026.11-py3-none-any.whl
       - type: file
-        url: https://files.pythonhosted.org/packages/b3/d8/b261671a4064a145ae8129c5585ac79d121d852055043d03b66ee0aa4653/patchelf-0.19.3.0-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.musllinux_1_1_x86_64.whl
-        sha256: 1668a30fcc414debbb1604cd0a361b2f28a33a0ff6e74a74bc71766ee746e21f
-        dest-filename: patchelf-0.19.3.0-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.musllinux_1_1_x86_64.whl
+        url: https://files.pythonhosted.org/packages/7b/b6/dd21d61fc5e25377be24eabf13e99e4e46548a5abe2bf7b15d8b3d9cc74a/pyinstaller-6.22.3-py3-none-manylinux2014_x86_64.whl
+        sha256: 451a4ae14b719365bf1a2f0a99dae7b3463060061c3a394c70d5264cfb439528
+        dest-filename: pyinstaller-6.22.3-py3-none-manylinux2014_x86_64.whl
       - type: dir
         path: ../..
