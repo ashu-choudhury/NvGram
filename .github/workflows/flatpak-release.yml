@@ -23,6 +23,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Cache Flatpak builder state (${{ matrix.arch }})
+        uses: actions/cache@v4
+        with:
+          path: |
+            .flatpak-builder/cache
+            .flatpak-builder/downloads
+            .flatpak-builder/ccache
+          key: flatpak-${{ matrix.arch }}-${{ hashFiles('packaging/flatpak/in.ashuchoudhury.nvgram.yml', 'packaging/flatpak/python3-deps.json') }}
+          restore-keys: |
+            flatpak-${{ matrix.arch }}-
+
       - name: Install Flatpak and flatpak-builder
         run: |
           sudo apt-get update
@@ -40,12 +51,17 @@ jobs:
           import os, pathlib
           p = pathlib.Path("packaging/flatpak/in.ashuchoudhury.nvgram.yml")
           txt = p.read_text()
-          txt = txt.replace(
-              "  - --env=GTK3_MODULES=\n",
-              f"  - --env=GTK3_MODULES=\n  - --env=NVGRAM_API_ID={os.environ[\"NVGRAM_API_ID\"]}\n  - --env=NVGRAM_API_HASH={os.environ[\"NVGRAM_API_HASH\"]}\n",
-              1,
+          anchor = "  - name: nvgram-env\n    buildsystem: simple\n"
+          inject = (
+              anchor
+              + "    build-options:\n"
+              + "      env:\n"
+              + f"        NVGRAM_API_ID: \"{os.environ[\"NVGRAM_API_ID\"]}\"\n"
+              + f"        NVGRAM_API_HASH: \"{os.environ[\"NVGRAM_API_HASH\"]}\"\n"
           )
-          p.write_text(txt)
+          if anchor not in txt:
+              raise SystemExit("Expected nvgram-env module not found in manifest")
+          p.write_text(txt.replace(anchor, inject, 1))
           '
           fi
           flatpak-builder \

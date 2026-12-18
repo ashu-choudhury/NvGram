@@ -10,8 +10,12 @@ import pytest
 
 from nvgram.core.event_bus import EventBus
 from nvgram.core.protocol import (
+    FLATPAK_DESKTOP_ID,
     SingleInstanceBridge,
+    _get_mimeapps_default,
+    _set_mimeapps_default,
     extract_urls_from_argv,
+    is_tg_protocol_registered,
     register_tg_protocol,
 )
 from nvgram.services.link_service import (
@@ -253,3 +257,90 @@ async def test_linux_call_shortcuts_use_private_socket(tmp_path):
         assert await asyncio.wait_for(actions.get(), 2) == "mute"
     finally:
         await bridge.stop()
+
+
+def test_is_tg_protocol_registered_checks_exec_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux-only desktop file test")
+    monkeypatch.setattr("nvgram.core.protocol.shutil.which", lambda _name: None)
+    monkeypatch.setattr("nvgram.core.protocol.is_flatpak", lambda: False)
+
+    missing_exe = tmp_path / "missing-nvgram"
+    register_tg_protocol(command=str(missing_exe), desktop_dir=tmp_path)
+    assert is_tg_protocol_registered(desktop_dir=tmp_path) is False
+
+    valid_exe = tmp_path / "nvgram-bin"
+    valid_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    register_tg_protocol(command=str(valid_exe), desktop_dir=tmp_path)
+    assert is_tg_protocol_registered(desktop_dir=tmp_path) is True
+
+
+def test_flatpak_protocol_registration_updates_host_mimeapps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux-only Flatpak test")
+    mimeapps = tmp_path / "mimeapps.list"
+    mimeapps.write_text(
+        "[Default Applications]\n"
+        "text/plain=gedit.desktop\n"
+        "x-scheme-handler/tg=org.telegram.desktop.desktop\n\n"
+        "[Added Associations]\n"
+        "text/plain=gedit.desktop;\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("nvgram.core.protocol.is_flatpak", lambda: True)
+    monkeypatch.setattr("nvgram.core.protocol._host_mimeapps_path", lambda: mimeapps)
+
+    assert is_tg_protocol_registered() is False
+    ok, msg = register_tg_protocol()
+    assert ok is True
+    assert FLATPAK_DESKTOP_ID in msg
+    assert is_tg_protocol_registered() is True
+    assert _get_mimeapps_default(mimeapps) == FLATPAK_DESKTOP_ID
+    text = mimeapps.read_text(encoding="utf-8")
+    assert "text/plain=gedit.desktop" in text
+    assert "[Added Associations]" in text
+
+
+def test_set_mimeapps_default_creates_section_if_missing(tmp_path: Path) -> None:
+    mimeapps = tmp_path / "mimeapps.list"
+    assert _set_mimeapps_default(mimeapps, "nvgram.desktop") is True
+    assert _get_mimeapps_default(mimeapps) == "nvgram.desktop"
+
+
+@pytest.mark.asyncio
+async def test_single_instance_bridge_peer_socket_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux-only socket test")
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="nvg-") as short_dir:
+        base = Path(short_dir)
+        monkeypatch.setattr(Path, "home", lambda: base)
+        native_dir = base / ".local" / "share" / "nvgram"
+        flatpak_dir = base / ".var" / "app" / "in.ashuchoudhury.nvgram" / "data" / "nvgram"
+
+        flatpak_bridge = SingleInstanceBridge(flatpak_dir)
+        native_bridge = SingleInstanceBridge(native_dir)
+        received: list[tuple[list[str], bool]] = []
+        done = asyncio.Event()
+
+        def _on_msg(urls: list[str], focus: bool) -> None:
+            received.append((urls, focus))
+            done.set()
+
+        await flatpak_bridge.start_server(_on_msg)
+        try:
+            sent = await asyncio.to_thread(
+                native_bridge.try_send, ["tg://resolve?domain=nvgram"]
+            )
+            assert sent is True
+            await asyncio.wait_for(done.wait(), timeout=2.0)
+            assert received == [(["tg://resolve?domain=nvgram"], True)]
+        finally:
+            await flatpak_bridge.stop()

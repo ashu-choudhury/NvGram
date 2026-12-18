@@ -12,4 +12,6 @@ wheels/
 .venv-linux/
 build-dir/
 .flatpak-builder/
+flatpak-repo/
+packaging/flatpak/.build-*.yml
 .env

@@ -193,9 +193,7 @@ class NVGramApp:
     def _handle_incoming_urls(self, urls: list[str], focus: bool) -> None:
         if self._main_frame is not None:
             if focus:
-                self._main_frame.Show()
-                self._main_frame.Iconize(False)
-                self._main_frame.Raise()
+                self._main_frame.show_from_background()
             for url in urls:
                 self._main_frame.open_telegram_url(url)
         else:

@@ -802,3 +802,40 @@ async def test_group_invite_and_volume(harness):
     frame = SimpleNamespace(ssrc=0xffffffff, data=array("h",[20000,-20000]).tobytes())
     svc._on_webrtc_frames(GROUP_CHAT_ID, "PLAYBACK", "MIC", [frame])
     assert array("h",io.play_buf).tolist() == [32767,-32768]
+
+
+@pytest.mark.asyncio
+async def test_standalone_group_call_migration_passes_invite_link_and_uses_get_group_call(harness):
+    svc = harness.svc
+    cid = await svc.start_call(PEER_USER_ID)
+    await harness.call_ready(call_id=cid)
+
+    harness.transport.overrides["createGroupCall"] = {
+        "@type": "groupCallInfo",
+        "group_call_id": 777,
+        "join_payload": '{"transport":{}}',
+    }
+    harness.transport.overrides["getGroupCall"] = {
+        "@type": "groupCall",
+        "id": 777,
+        "invite_link": "https://t.me/+GroupCallInvite123",
+    }
+
+    local_key, gc_id = await svc.migrate_call_to_group(cid, [999])
+    assert gc_id == 777
+    assert svc.group_calls[gc_id].is_standalone is True
+
+    # discardCall must carry the group call invite_link so official Telegram upgrades seamlessly
+    discard_req = harness.transport.only("discardCall")
+    assert discard_req["call_id"] == cid
+    assert discard_req["invite_link"] == "https://t.me/+GroupCallInvite123"
+
+    # Subsequent get_group_call_invite_link and invite_voice_chat must work on standalone calls
+    assert await svc.get_group_call_invite_link(gc_id) == "https://t.me/+GroupCallInvite123"
+    await svc.invite_voice_chat(gc_id, 1001)
+    invited_uids = [
+        r["user_id"]
+        for r in harness.transport.sent
+        if r.get("@type") == "inviteGroupCallParticipant"
+    ]
+    assert invited_uids == [PEER_USER_ID, 999, 1001]

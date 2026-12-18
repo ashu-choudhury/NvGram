@@ -60,3 +60,198 @@ async def test_connection_sound_not_repeated_by_media_updates():
     await audio._on_call_state(ready)
     audio.play_sound.assert_awaited_once_with("call_connect.mp3")
     audio.close()
+
+
+def test_chunked_pcm_read_seek_and_instant_pause_resume():
+    from types import SimpleNamespace
+    from nvgram.core.event_bus import EventBus
+    from nvgram.media.audio_service import AudioService
+
+    audio = AudioService(EventBus(), earcons_enabled=False)
+    # Append multiple chunks (simulating progressive ffmpeg reads)
+    c1 = b"\x01\x00" * 24000  # 1.0s at 48kHz s16le
+    c2 = b"\x02\x00" * 24000  # 1.0s
+    c3 = b"\x03\x00" * 24000  # 1.0s
+    audio._append_pcm_chunk(c1)
+    audio._append_pcm_chunk(c2)
+    audio._append_pcm_chunk(c3)
+    audio._decode_finished = True
+    audio._play_msg_id = 77
+
+    # Mock an active PortAudio stream to verify pause/resume keeps it open
+    closed = []
+    fake_stream = SimpleNamespace(active=True, stop=lambda: None, close=lambda: closed.append(True))
+    audio._play_stream = fake_stream
+    audio._play_state = "playing"
+
+    assert audio.loaded_message_id == 77
+    assert audio.toggle_loaded_playback() == "paused"
+    assert audio.loaded_message_id == 77
+    assert audio.playing_message_id is None
+    assert closed == []  # Stream stayed open across pause
+
+    assert audio.toggle_loaded_playback() == "playing"
+    assert audio.playing_message_id == 77
+    assert closed == []
+
+    # Sequential read across chunk boundary (c1 -> c2)
+    out = bytearray(100000)
+    with audio._play_lock:
+        written, finished = audio._read_pcm_into(memoryview(out), 100000)
+    assert written == 100000
+    assert finished is False
+    assert bytes(out[:4]) == b"\x01\x00\x01\x00"
+    assert bytes(out[48000:48004]) == b"\x02\x00\x02\x00"
+    assert bytes(out[96000:96004]) == b"\x03\x00\x03\x00"
+
+    # Seek backward 0.5s and verify exact chunk cursor
+    assert audio.seek_relative(-0.5) is True
+    assert audio._play_offset == 100000 - 48000
+    out2 = bytearray(4)
+    with audio._play_lock:
+        audio._read_pcm_into(memoryview(out2), 4)
+    assert bytes(out2) == b"\x02\x00\x02\x00"
+    audio.stop_playback()
+    assert closed == [True]
+    audio.close()
+
+
+@pytest.mark.asyncio
+async def test_native_player_volume_seek_and_mpris_controls(tmp_path):
+    from nvgram.core.event_bus import EventBus
+    from nvgram.media.audio_service import AudioService
+
+    class _FakeNative:
+        def __init__(self):
+            self.on_eos = None
+            self.on_error = None
+            self.state = "stopped"
+            self.volume = 1.0
+            self.speed = 1.0
+            self.pos = 0.0
+            self.dur = 100.0
+            self.loaded = ""
+
+        def load(self, path, *, volume=1.0, speed=1.0):
+            self.loaded = path
+            self.volume = volume
+            self.speed = speed
+            self.pos = 0.0
+
+        def play(self):
+            self.state = "playing"
+
+        def pause(self):
+            self.state = "paused"
+
+        def stop(self):
+            self.state = "stopped"
+
+        def seek(self, position_sec):
+            self.pos = position_sec
+            return True
+
+        def set_speed(self, speed):
+            self.speed = speed
+
+        def set_volume(self, volume):
+            self.volume = volume
+
+        def get_position(self):
+            return self.pos
+
+        def get_duration(self):
+            return self.dur
+
+        def close(self):
+            self.state = "closed"
+
+    media_file = tmp_path / "song.mp3"
+    media_file.write_bytes(b"ID3" + b"\x00" * 100)
+
+    audio = AudioService(EventBus(), earcons_enabled=False)
+    fake = _FakeNative()
+    audio._native_player = fake
+
+    nav_events = []
+    audio.bind_media_controls(
+        on_next=lambda: nav_events.append("next"),
+        on_previous=lambda: nav_events.append("prev"),
+    )
+
+    state = await audio.toggle_streaming_playback(
+        42, 0, initial_path=str(media_file), is_completed=True, title="Test Song", artist="Artist"
+    )
+    assert state == "playing"
+    assert fake.state == "playing"
+
+    # Volume & seek
+    assert audio.set_volume(0.6) == pytest.approx(0.6)
+    assert fake.volume == pytest.approx(0.6)
+    assert audio.seek_to(50.0) is True
+    assert fake.pos == pytest.approx(50.0)
+    assert audio.seek_relative(10.0) is True
+    assert fake.pos == pytest.approx(60.0)
+
+    # MPRIS method dispatch (simulating Bluetooth headset / desktop widget)
+    assert audio._mpris is not None
+    audio._mpris._handle_method("org.mpris.MediaPlayer2.Player", "PlayPause", ())
+    assert audio._play_state == "paused"
+    assert fake.state == "paused"
+    audio._mpris._handle_method("org.mpris.MediaPlayer2.Player", "Play", ())
+    assert audio._play_state == "playing"
+    assert fake.state == "playing"
+    audio._mpris._handle_method("org.mpris.MediaPlayer2.Player", "Next", ())
+    audio._mpris._handle_method("org.mpris.MediaPlayer2.Player", "Previous", ())
+    assert nav_events == ["next", "prev"]
+
+    audio.close()
+
+
+def test_global_media_bar_controls_and_visibility():
+    import wx
+    from nvgram.core.event_bus import EventBus
+    from nvgram.core.events import PlaybackStateChanged
+    from nvgram.media.audio_service import AudioService
+    from nvgram.ui.media_bar import GlobalMediaBar
+
+    app = wx.App.Get() or wx.App(False)
+    frame = wx.Frame(None)
+    audio = AudioService(EventBus(), earcons_enabled=False)
+    audio._play_msg_id = 10
+    audio._play_state = "playing"
+    audio._play_duration_hint = 100.0
+    audio.get_position_and_duration = lambda: (25.0, 100.0)  # type: ignore[method-assign]
+    seeked = []
+    audio.seek_to = lambda sec: seeked.append(sec) or True  # type: ignore[method-assign]
+
+    layout_calls = []
+    bar = GlobalMediaBar(
+        frame,
+        audio_svc=audio,
+        on_previous=lambda: None,
+        on_next=lambda: None,
+        on_layout_changed=lambda: layout_calls.append(True),
+    )
+    assert not bar.IsShown()
+
+    bar.handle_playback_state(
+        PlaybackStateChanged(10, "playing", title="Track 1", duration_sec=100.0, position_sec=25.0, volume=0.8)
+    )
+    assert bar.IsShown()
+    assert bar._play_pause_btn.GetLabel() == "&Pause"
+    assert bar._seek_slider.GetValue() == 25
+    assert bar._vol_slider.GetValue() == 80
+
+    bar.seek_percent(50)
+    bar.seek_percent(90)
+    assert seeked == [50.0, 90.0]
+
+    bar.handle_playback_state(PlaybackStateChanged(10, "paused", title="Track 1"))
+    assert bar._play_pause_btn.GetLabel() == "&Play"
+
+    bar.handle_playback_state(PlaybackStateChanged(10, "stopped"))
+    assert not bar.IsShown()
+
+    frame.Destroy()
+    audio.close()

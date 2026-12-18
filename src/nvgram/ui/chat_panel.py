@@ -2028,6 +2028,60 @@ class ConversationPanel(wx.Panel):
                 return anim.get("animation"), anim.get("file_name") or "animation.mp4"
         return None, ""
 
+    def _extract_media_metadata(self, msg: dict[str, Any]) -> tuple[str, str, float]:
+        """Return (title, artist, duration_sec) for a playable message."""
+        content = msg.get("content", {})
+        ctype = content.get("@type", "")
+        sender = self._sender_name(msg)
+        if ctype == "messageAudio":
+            a = content.get("audio", {})
+            title = str(a.get("title") or a.get("file_name") or "Audio")
+            artist = str(a.get("performer") or sender)
+            dur = float(a.get("duration") or 0.0)
+            return title, artist, dur
+        if ctype == "messageVoiceNote":
+            v = content.get("voice_note", {})
+            return f"Voice from {sender}", sender, float(v.get("duration") or 0.0)
+        if ctype == "messageVideoNote":
+            v = content.get("video_note", {})
+            return f"Video note from {sender}", sender, float(v.get("duration") or 0.0)
+        if ctype == "messageVideo":
+            v = content.get("video", {})
+            return str(v.get("file_name") or f"Video from {sender}"), sender, float(v.get("duration") or 0.0)
+        return "NVGram Audio", sender, 0.0
+
+    def play_adjacent_media(self, delta: int) -> bool:
+        """Play the previous (delta=-1) or next (delta=+1) playable message in the chat."""
+        messages = self._msg_list._model.messages
+        if not messages:
+            return False
+        cur_id = self._audio_svc.loaded_message_id
+        cur_idx = -1
+        for idx, m in enumerate(messages):
+            if m.get("@type") != "unread_separator" and int(m.get("id", 0)) == cur_id:
+                cur_idx = idx
+                break
+        if cur_idx < 0:
+            cur_idx = self._msg_list.get_selected_index()
+        step = 1 if delta >= 0 else -1
+        idx = cur_idx + step
+        while 0 <= idx < len(messages):
+            m = messages[idx]
+            if m.get("@type") != "unread_separator":
+                f_obj, _ = self._extract_playable_file(m)
+                if f_obj is not None:
+                    self._msg_list.select_index(idx)
+                    mid = int(m["id"])
+                    title, artist, dur = self._extract_media_metadata(m)
+                    self._run_async(
+                        self._download_and_toggle_play(
+                            mid, f_obj, title=title, artist=artist, duration_hint=dur
+                        )
+                    )
+                    return True
+            idx += step
+        return False
+
     def _toggle_play_selected(self) -> None:
         msg = self._msg_list.get_selected_message()
         if msg is None:
@@ -2036,20 +2090,39 @@ class ConversationPanel(wx.Panel):
         if file_obj is None:
             return
         mid = int(msg["id"])
+        if self._audio_svc.loaded_message_id == mid and self._audio_svc.toggle_loaded_playback() is not None:
+            return
+        title, artist, dur = self._extract_media_metadata(msg)
         if self._chat_id is not None and mid > 0:
             self._run_async(self._chat_svc.mark_all_as_read(self._chat_id, [mid]))
-        self._run_async(self._download_and_toggle_play(mid, file_obj))
+        self._run_async(
+            self._download_and_toggle_play(mid, file_obj, title=title, artist=artist, duration_hint=dur)
+        )
 
-    async def _download_and_toggle_play(self, message_id: int, file_obj: dict[str, Any]) -> None:
+    async def _download_and_toggle_play(
+        self,
+        message_id: int,
+        file_obj: dict[str, Any],
+        *,
+        title: str = "",
+        artist: str = "",
+        duration_hint: float = 0.0,
+    ) -> None:
         file_id = int(file_obj.get("id", 0))
         local = file_obj.get("local", {})
         path = str(local.get("path", ""))
         is_completed = bool(local.get("is_downloading_completed")) and bool(path) and Path(path).is_file()
 
         # If this message is already loaded (playing or paused), toggle without re-downloading.
-        if self._audio_svc.playing_message_id == message_id:
+        if self._audio_svc.loaded_message_id == message_id:
             await self._audio_svc.toggle_streaming_playback(
-                message_id, file_id, initial_path=path, is_completed=is_completed
+                message_id,
+                file_id,
+                initial_path=path,
+                is_completed=is_completed,
+                title=title,
+                artist=artist,
+                duration_hint=duration_hint,
             )
             return
 
@@ -2069,6 +2142,9 @@ class ConversationPanel(wx.Panel):
                 file_id,
                 initial_path=path,
                 is_completed=is_completed,
+                title=title,
+                artist=artist,
+                duration_hint=duration_hint,
             )
         except Exception as err:
             await self._bus.publish(SpeechAnnounceRequested(f"Playback error: {err}", True))

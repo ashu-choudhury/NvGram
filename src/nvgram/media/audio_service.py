@@ -11,6 +11,8 @@ import tempfile
 import threading
 import time
 import wave
+from bisect import bisect_right
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,8 @@ from nvgram.core.events import (
     NewMessageReceived,
     PlaybackStateChanged,
 )
+from nvgram.media.mpris import MPRISService
+from nvgram.media.native_player import NativePlayerBackend, create_native_player
 
 logger = logging.getLogger(__name__)
 
@@ -53,15 +57,32 @@ class AudioService:
         # Playback state (supports pause, exact-frame resume, and progressive streaming)
         self._play_lock = threading.Lock()
         self._play_stream: sd.RawOutputStream | None = None
-        self._play_pcm: bytearray = bytearray()
+        self._play_chunks: list[bytes] = []
+        self._chunk_starts: list[int] = []
+        self._play_total_bytes: int = 0
         self._play_offset: int = 0
+        self._cur_chunk_idx: int = 0
+        self._cur_chunk_off: int = 0
         self._play_msg_id: int | None = None
         self._play_state: str = "stopped"  # "playing" | "paused" | "stopped"
         self._decode_finished: bool = True
+        self._decode_ready_event = threading.Event()
         self._stream_stop_event = threading.Event()
         self._decode_proc: subprocess.Popen[bytes] | None = None
         self._file_progress: dict[int, FileDownloadProgress] = {}
         self.playback_speed: float = 1.0
+        self.volume: float = 1.0
+        self._play_title: str = ""
+        self._play_artist: str = ""
+        self._play_duration_hint: float = 0.0
+        self._play_file_id: int = 0
+        self._play_file_path: str = ""
+        self._native_player: NativePlayerBackend | None = None
+        self._mpris: MPRISService | None = None
+        self._on_media_next: Callable[[], None] | None = None
+        self._on_media_prev: Callable[[], None] | None = None
+        self._on_media_raise: Callable[[], None] | None = None
+        self._on_media_quit: Callable[[], None] | None = None
 
         # Ringing loop state
         self._ready_calls: set[int] = set()
@@ -87,12 +108,135 @@ class AudioService:
         return self._recording_stream is not None
 
     @property
+    def _play_pcm(self) -> bytearray:
+        """Compatibility view of decoded PCM chunks as a single bytearray."""
+        with self._play_lock:
+            return bytearray(b"".join(self._play_chunks))
+
+    @_play_pcm.setter
+    def _play_pcm(self, value: bytes | bytearray) -> None:
+        raw = bytes(value)
+        with self._play_lock:
+            self._play_chunks = [raw] if raw else []
+            self._chunk_starts = [0] if raw else []
+            self._play_total_bytes = len(raw)
+            self._play_offset = 0
+            self._cur_chunk_idx = 0
+            self._cur_chunk_off = 0
+
+    @property
     def playing_message_id(self) -> int | None:
         return self._play_msg_id if self._play_state == "playing" else None
+
+    @property
+    def loaded_message_id(self) -> int | None:
+        """Return the message ID currently loaded for playback (playing or paused)."""
+        return self._play_msg_id if self._play_state in ("playing", "paused") else None
+
+    def bind_media_controls(
+        self,
+        *,
+        on_next: Callable[[], None] | None = None,
+        on_previous: Callable[[], None] | None = None,
+        on_raise: Callable[[], None] | None = None,
+        on_quit: Callable[[], None] | None = None,
+    ) -> None:
+        """Attach UI/OS media-key callbacks and register OS media session (MPRIS2 on Linux)."""
+        self._on_media_next = on_next
+        self._on_media_prev = on_previous
+        self._on_media_raise = on_raise
+        self._on_media_quit = on_quit
+        if self._mpris is None:
+            self._mpris = MPRISService(
+                on_play=self.resume_playback,
+                on_pause=self.pause_playback,
+                on_play_pause=lambda: self.toggle_loaded_playback(),
+                on_stop=self.stop_playback,
+                on_next=lambda: self._on_media_next() if self._on_media_next else None,
+                on_previous=lambda: self._on_media_prev() if self._on_media_prev else None,
+                on_seek_relative=lambda sec: self.seek_relative(sec),
+                on_set_position=lambda pos: self.seek_to(pos),
+                on_set_volume=lambda vol: self.set_volume(vol),
+                on_set_rate=lambda spd: self.set_playback_speed(spd),
+                on_raise=on_raise,
+                on_quit=on_quit,
+                get_state=self._mpris_state_snapshot,
+            )
+
+    def _mpris_state_snapshot(self) -> dict[str, Any]:
+        pos, dur = self.get_position_and_duration()
+        status_map = {"playing": "Playing", "paused": "Paused", "stopped": "Stopped"}
+        return {
+            "status": status_map.get(self._play_state, "Stopped"),
+            "message_id": self._play_msg_id or 0,
+            "title": self._play_title or "NVGram Audio",
+            "artist": self._play_artist,
+            "duration": dur,
+            "position": pos,
+            "volume": self.volume,
+            "speed": self.playback_speed,
+        }
+
+    def _emit_playback_state(
+        self,
+        msg_id: int,
+        state: str,
+        *,
+        natural_end: bool = False,
+        include_metadata: bool = False,
+    ) -> None:
+        pos, dur = self.get_position_and_duration()
+        try:
+            self._bus.publish_soon(
+                PlaybackStateChanged(
+                    msg_id,
+                    state,
+                    natural_end=natural_end,
+                    title=self._play_title,
+                    artist=self._play_artist,
+                    duration_sec=dur,
+                    position_sec=pos,
+                    volume=self.volume,
+                    speed=self.playback_speed,
+                )
+            )
+        except RuntimeError:
+            pass
+        if self._mpris is not None:
+            self._mpris.notify_changed(include_metadata=include_metadata)
+
+    def pause_playback(self) -> None:
+        if self._play_state == "playing":
+            self._pause_playback()
+
+    def resume_playback(self) -> None:
+        if self._play_state == "paused":
+            self._resume_playback()
+
+    def toggle_loaded_playback(self) -> str | None:
+        """Synchronously pause or resume the already-loaded message without async overhead."""
+        if self._play_msg_id is None or self._play_state == "stopped":
+            return None
+        if self._play_state == "playing":
+            self._pause_playback()
+            return "paused"
+        if self._play_state == "paused":
+            self._resume_playback()
+            return "playing"
+        return None
 
     def close(self) -> None:
         self.stop_ringing()
         self.stop_playback()
+        if self._native_player is not None:
+            try:
+                self._native_player.close()
+            except Exception:
+                pass
+            self._native_player = None
+        if self._mpris is not None:
+            self._mpris.close()
+            self._mpris = None
         if self._recording_stream is not None:
             try:
                 self._recording_stream.stop()
@@ -122,15 +266,15 @@ class AudioService:
         *,
         initial_path: str = "",
         is_completed: bool = False,
+        title: str = "",
+        artist: str = "",
+        duration_hint: float = 0.0,
     ) -> str:
         """Play media progressively while TDLib downloads it in the background."""
         if self._play_msg_id == message_id:
-            if self._play_state == "playing":
-                self._pause_playback()
-                return "paused"
-            if self._play_state == "paused":
-                self._resume_playback()
-                return "playing"
+            toggled = self.toggle_loaded_playback()
+            if toggled is not None:
+                return toggled
 
         self.stop_playback()
 
@@ -147,41 +291,128 @@ class AudioService:
                     if prog.is_downloading_completed:
                         completed = True
                         break
-                    if path and Path(path).is_file() and Path(path).stat().st_size >= 8192:
+                    if path and Path(path).is_file() and Path(path).stat().st_size >= 16384:
                         break
-                elif path and Path(path).is_file() and Path(path).stat().st_size >= 8192:
+                elif path and Path(path).is_file() and Path(path).stat().st_size >= 16384:
                     break
                 await asyncio.sleep(0.03)
 
         if not path or not Path(path).is_file():
             raise RuntimeError("Media file is not yet available on disk")
 
+        self._play_title = title or Path(path).name or "NVGram Audio"
+        self._play_artist = artist
+        self._play_duration_hint = max(0.0, float(duration_hint))
+        self._play_file_id = file_id
+        self._play_file_path = path
+
+        # Prefer OS-native media backend (GStreamer playbin on Linux, MCI on Windows)
+        if self._native_player is None:
+            self._native_player = create_native_player()
+        if self._native_player is not None:
+            player = self._native_player
+
+            def _on_native_eos() -> None:
+                cur_id = self._play_msg_id
+                if cur_id != message_id:
+                    return
+                prog = self._file_progress.get(self._play_file_id)
+                if self._play_file_id and prog and not prog.is_downloading_completed:
+                    # Progressive download hasn't finished yet; wait briefly and resume from current pos
+                    pos = player.get_position()
+                    for _ in range(40):
+                        time.sleep(0.05)
+                        if self._play_msg_id != message_id:
+                            return
+                        p2 = self._file_progress.get(self._play_file_id)
+                        if p2 and p2.is_downloading_completed:
+                            break
+                    if self._play_msg_id == message_id:
+                        player.load(self._play_file_path, volume=self.volume, speed=self.playback_speed)
+                        player.seek(pos)
+                        player.play()
+                        return
+                with self._play_lock:
+                    self._play_state = "stopped"
+                self._emit_playback_state(message_id, "stopped", natural_end=True)
+
+            def _on_native_error(err_msg: str) -> None:
+                logger.warning("Native player error: %s", err_msg)
+                if self._play_msg_id == message_id:
+                    with self._play_lock:
+                        self._play_state = "stopped"
+                    self._emit_playback_state(message_id, "stopped", natural_end=False)
+
+            player.on_eos = _on_native_eos
+            player.on_error = _on_native_error
+            with self._play_lock:
+                self._play_msg_id = message_id
+                self._play_state = "playing"
+            player.load(path, volume=self.volume, speed=self.playback_speed)
+            player.play()
+            self._emit_playback_state(message_id, "playing", include_metadata=True)
+            return "playing"
+
         self._stream_stop_event = threading.Event()
+        self._decode_ready_event = threading.Event()
         with self._play_lock:
-            self._play_pcm = bytearray()
+            self._play_chunks = []
+            self._chunk_starts = []
+            self._play_total_bytes = 0
             self._play_offset = 0
+            self._cur_chunk_idx = 0
+            self._cur_chunk_off = 0
             self._play_msg_id = message_id
             self._decode_finished = False
 
         self._start_progressive_decode(path, file_id=file_id, is_completed=completed)
 
-        # Wait just long enough for the first audio frames to decode (~0.1-1.5s)
-        decode_deadline = time.monotonic() + 2.0
-        while time.monotonic() < decode_deadline:
-            with self._play_lock:
-                ready = len(self._play_pcm) >= 4096 or self._decode_finished
-            if ready:
-                break
-            await asyncio.sleep(0.02)
+        # Wake immediately once the first audio frames (~4 KB) are decoded.
+        await asyncio.to_thread(self._decode_ready_event.wait, 2.0)
 
         with self._play_lock:
-            has_audio = len(self._play_pcm) > 0
+            has_audio = self._play_total_bytes > 0
         if not has_audio:
             self.stop_playback()
             raise RuntimeError("Could not decode audio stream")
 
         self._resume_playback()
         return "playing"
+
+    def _append_pcm_chunk(self, chunk: bytes) -> None:
+        """Append an even-byte-aligned PCM chunk to the playback buffer."""
+        if not chunk:
+            return
+        with self._play_lock:
+            self._chunk_starts.append(self._play_total_bytes)
+            self._play_chunks.append(chunk)
+            self._play_total_bytes += len(chunk)
+            if self._play_total_bytes >= 4096:
+                self._decode_ready_event.set()
+
+    def _read_pcm_into(self, outdata: memoryview, needed: int) -> tuple[int, bool]:
+        """Copy up to *needed* bytes sequentially into *outdata* under _play_lock."""
+        written = 0
+        n_chunks = len(self._play_chunks)
+        while written < needed and self._cur_chunk_idx < n_chunks:
+            chunk = self._play_chunks[self._cur_chunk_idx]
+            avail = len(chunk) - self._cur_chunk_off
+            if avail <= 0:
+                self._cur_chunk_idx += 1
+                self._cur_chunk_off = 0
+                continue
+            take = min(needed - written, avail)
+            outdata[written : written + take] = chunk[
+                self._cur_chunk_off : self._cur_chunk_off + take
+            ]
+            written += take
+            self._cur_chunk_off += take
+            self._play_offset += take
+            if self._cur_chunk_off >= len(chunk):
+                self._cur_chunk_idx += 1
+                self._cur_chunk_off = 0
+        finished = self._decode_finished and (self._play_offset >= self._play_total_bytes)
+        return written, finished
 
     def _start_progressive_decode(
         self, file_path: str, *, file_id: int, is_completed: bool
@@ -193,11 +424,13 @@ class AudioService:
                     if file_path.lower().endswith(".wav"):
                         with wave.open(file_path, "rb") as wf:
                             data = wf.readframes(wf.getnframes())
-                        with self._play_lock:
-                            self._play_pcm.extend(data)
+                        if len(data) % 2:
+                            data = data[:-1]
+                        self._append_pcm_chunk(data)
                 finally:
                     with self._play_lock:
                         self._decode_finished = True
+                    self._decode_ready_event.set()
 
             threading.Thread(target=_wav_worker, name="nvgram-wav-dec", daemon=True).start()
             return
@@ -223,6 +456,7 @@ class AudioService:
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
+                bufsize=65536,
             )
         else:
             proc = subprocess.Popen(
@@ -245,6 +479,7 @@ class AudioService:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
+                bufsize=65536,
             )
 
             def _feeder() -> None:
@@ -284,18 +519,26 @@ class AudioService:
 
         def _reader() -> None:
             assert proc.stdout is not None
+            remainder = b""
             try:
                 while not stop_ev.is_set():
-                    chunk = proc.stdout.read(8192)
+                    chunk = proc.stdout.read(16384)
                     if not chunk:
                         break
-                    with self._play_lock:
-                        self._play_pcm.extend(chunk)
+                    if remainder:
+                        chunk = remainder + chunk
+                        remainder = b""
+                    if len(chunk) % 2:
+                        remainder = chunk[-1:]
+                        chunk = chunk[:-1]
+                    if chunk:
+                        self._append_pcm_chunk(chunk)
             except Exception:
                 pass
             finally:
                 with self._play_lock:
                     self._decode_finished = True
+                self._decode_ready_event.set()
                 try:
                     proc.stdout.close()
                 except Exception:
@@ -304,75 +547,175 @@ class AudioService:
         threading.Thread(target=_reader, name="nvgram-media-read", daemon=True).start()
 
     def _pause_playback(self) -> None:
+        with self._play_lock:
+            if self._play_state != "playing":
+                return
+            self._play_state = "paused"
+            msg_id = self._play_msg_id
+        if self._native_player is not None:
+            self._native_player.pause()
+        if msg_id is not None:
+            self._emit_playback_state(msg_id, "paused")
+
+    def _close_play_stream(self) -> None:
         stream = self._play_stream
         self._play_stream = None
-        self._play_state = "paused"
         if stream is not None:
             try:
                 stream.stop()
                 stream.close()
             except Exception:
                 pass
-        if self._play_msg_id is not None:
-            self._bus.publish_soon(PlaybackStateChanged(self._play_msg_id, "paused"))
 
     def _resume_playback(self) -> None:
-        if not self._play_pcm or self._play_msg_id is None:
-            return
         msg_id = self._play_msg_id
+        if msg_id is None:
+            return
+
+        if self._native_player is not None and self._play_file_path:
+            with self._play_lock:
+                self._play_state = "playing"
+            self._native_player.play()
+            self._emit_playback_state(msg_id, "playing")
+            return
+
+        if self._play_total_bytes <= 0:
+            return
+
+        # Fast path: keep the existing PortAudio stream open across pause/resume (<1ms).
+        if self._play_stream is not None:
+            try:
+                if self._play_stream.active:
+                    with self._play_lock:
+                        self._play_state = "playing"
+                    self._emit_playback_state(msg_id, "playing")
+                    return
+            except Exception:
+                pass
+            self._close_play_stream()
 
         def callback(outdata: bytearray, frames: int, _t: Any, _status: Any) -> None:
             needed = frames * 2  # mono int16 = 2 bytes/frame
+            mv = memoryview(outdata)
             with self._play_lock:
-                chunk = bytes(self._play_pcm[self._play_offset : self._play_offset + needed])
-                self._play_offset += len(chunk)
-                finished = self._decode_finished and (self._play_offset >= len(self._play_pcm))
-            if len(chunk) < needed:
-                outdata[: len(chunk)] = chunk
-                outdata[len(chunk) :] = b"\x00" * (needed - len(chunk))
-            else:
-                outdata[:] = chunk
+                if self._play_state != "playing":
+                    mv[:needed] = b"\x00" * needed
+                    return
+                written, finished = self._read_pcm_into(mv, needed)
+            if written < needed:
+                mv[written:needed] = b"\x00" * (needed - written)
             if finished:
-                self._play_state = "stopped"
-                self._bus.publish_soon(PlaybackStateChanged(msg_id, "stopped", natural_end=True))
+                with self._play_lock:
+                    self._play_state = "stopped"
+                self._emit_playback_state(msg_id, "stopped", natural_end=True)
                 raise sd.CallbackStop()
 
-        self._play_state = "playing"
+        with self._play_lock:
+            self._play_state = "playing"
         self._play_stream = sd.RawOutputStream(
             samplerate=int(48000 * self.playback_speed),
             channels=1,
             dtype="int16",
+            blocksize=1024,
+            latency=0.08,
             callback=callback,
         )
         self._play_stream.start()
-        self._bus.publish_soon(PlaybackStateChanged(msg_id, "playing"))
+        self._emit_playback_state(msg_id, "playing")
+
+    def get_position_and_duration(self) -> tuple[float, float]:
+        """Return (position_seconds, duration_seconds) for the active media item."""
+        if self._native_player is not None and self._play_msg_id is not None and self._play_state != "stopped":
+            pos = self._native_player.get_position()
+            dur = self._native_player.get_duration() or self._play_duration_hint
+            return pos, dur
+        with self._play_lock:
+            pos = self._play_offset / (48000 * 2)
+            dur = (self._play_total_bytes / (48000 * 2)) or self._play_duration_hint
+            return pos, dur
+
+    def set_volume(self, volume: float) -> float:
+        """Set playback volume in [0.0, 1.0]."""
+        self.volume = max(0.0, min(1.0, float(volume)))
+        if self._native_player is not None:
+            self._native_player.set_volume(self.volume)
+        if self._mpris is not None:
+            self._mpris.notify_changed()
+        return self.volume
+
+    def seek_to(self, position_sec: float) -> bool:
+        """Seek to an absolute timestamp in seconds."""
+        if self._play_msg_id is None:
+            return False
+        target = max(0.0, float(position_sec))
+        if self._native_player is not None and self._play_file_path:
+            ok = self._native_player.seek(target)
+            if ok and self._mpris is not None:
+                self._mpris.notify_changed()
+            return ok
+        with self._play_lock:
+            if not self._play_chunks:
+                return False
+            new_off = max(0, min(self._play_total_bytes - 2, int(target * 48000) * 2))
+            new_off -= new_off % 2
+            self._play_offset = new_off
+            idx = max(0, bisect_right(self._chunk_starts, new_off) - 1)
+            self._cur_chunk_idx = idx
+            self._cur_chunk_off = new_off - self._chunk_starts[idx]
+        return True
 
     def seek_relative(self, seconds: float) -> bool:
-        """Seek forward or backward in the currently loaded audio buffer."""
-        if not self._play_pcm or self._play_msg_id is None:
+        """Seek forward or backward in the currently loaded audio."""
+        if self._play_msg_id is None:
+            return False
+        if self._native_player is not None and self._play_file_path:
+            pos, dur = self.get_position_and_duration()
+            target = max(0.0, pos + seconds)
+            if dur > 0:
+                target = min(dur, target)
+            return self.seek_to(target)
+        if self._play_total_bytes <= 0:
             return False
         delta = int(seconds * 48000) * 2
         with self._play_lock:
-            new_off = max(0, min(len(self._play_pcm) - 2, self._play_offset + delta))
-            self._play_offset = new_off - (new_off % 2)
+            if not self._play_chunks:
+                return False
+            new_off = max(0, min(self._play_total_bytes - 2, self._play_offset + delta))
+            new_off -= new_off % 2
+            self._play_offset = new_off
+            idx = max(0, bisect_right(self._chunk_starts, new_off) - 1)
+            self._cur_chunk_idx = idx
+            self._cur_chunk_off = new_off - self._chunk_starts[idx]
         return True
+
+    def set_playback_speed(self, speed: float) -> float:
+        """Set playback speed (clamped to 0.5x..2.0x)."""
+        self.playback_speed = max(0.5, min(2.0, float(speed)))
+        if self._native_player is not None and self._play_state != "stopped":
+            self._native_player.set_speed(self.playback_speed)
+            if self._mpris is not None:
+                self._mpris.notify_changed()
+            return self.playback_speed
+        was_playing = self._play_state == "playing"
+        self._close_play_stream()
+        if was_playing:
+            self._resume_playback()
+        return self.playback_speed
 
     def cycle_playback_speed(self) -> float:
         """Cycle playback speed through 1.0x -> 1.25x -> 1.5x -> 2.0x -> 1.0x."""
         speeds = (1.0, 1.25, 1.5, 2.0)
         try:
             idx = speeds.index(self.playback_speed)
-            self.playback_speed = speeds[(idx + 1) % len(speeds)]
+            next_spd = speeds[(idx + 1) % len(speeds)]
         except ValueError:
-            self.playback_speed = 1.0
-        if self._play_state == "playing":
-            self._pause_playback()
-            self._resume_playback()
-        return self.playback_speed
+            next_spd = 1.0
+        return self.set_playback_speed(next_spd)
 
     def stop_playback(self) -> None:
         prev_id = self._play_msg_id
         self._stream_stop_event.set()
+        self._decode_ready_event.set()
         proc = self._decode_proc
         self._decode_proc = None
         if proc is not None:
@@ -380,25 +723,26 @@ class AudioService:
                 proc.terminate()
             except Exception:
                 pass
-        stream = self._play_stream
-        self._play_stream = None
-        self._play_state = "stopped"
-        self._play_msg_id = None
-        with self._play_lock:
-            self._play_offset = 0
-            self._play_pcm = bytearray()
-            self._decode_finished = True
-        if stream is not None:
+        if self._native_player is not None:
             try:
-                stream.stop()
-                stream.close()
+                self._native_player.stop()
             except Exception:
                 pass
+        with self._play_lock:
+            self._play_state = "stopped"
+            self._play_msg_id = None
+            self._play_file_id = 0
+            self._play_file_path = ""
+            self._play_offset = 0
+            self._cur_chunk_idx = 0
+            self._cur_chunk_off = 0
+            self._play_total_bytes = 0
+            self._play_chunks = []
+            self._chunk_starts = []
+            self._decode_finished = True
+        self._close_play_stream()
         if prev_id is not None:
-            try:
-                self._bus.publish_soon(PlaybackStateChanged(prev_id, "stopped"))
-            except RuntimeError:
-                pass
+            self._emit_playback_state(prev_id, "stopped", include_metadata=True)
 
     @staticmethod
     def _decode_to_pcm_sync(file_path: str, sample_rate: int = 48000) -> bytes:

@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Build (and optionally install) the NVGram Flatpak, injecting Telegram API keys from .env.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT_DIR"
+
+DO_INSTALL=0
+DO_BUNDLE=0
+MANIFEST_SRC="packaging/flatpak/in.ashuchoudhury.nvgram.yml"
+TMP_MANIFEST=""
+
+usage() {
+    cat <<'EOF'
+Usage: scripts/build-flatpak [--install] [--bundle] [--help]
+
+Options:
+  --install   Install the built Flatpak for the current user (--user)
+  --bundle    Also export a .flatpak bundle to dist/
+  --help      Show this help message
+EOF
+}
+
+for arg in "$@"; do
+    case "$arg" in
+        --install) DO_INSTALL=1 ;;
+        --bundle) DO_BUNDLE=1 ;;
+        --help|-h) usage; exit 0 ;;
+        *) echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+cleanup() {
+    if [ -n "$TMP_MANIFEST" ] && [ -f "$TMP_MANIFEST" ]; then
+        rm -f "$TMP_MANIFEST"
+    fi
+}
+trap cleanup EXIT
+
+# Load .env safely if present (supports NVGRAM_API_ID/HASH or TELEGRAM_API_ID/HASH)
+if [ -f "$ROOT_DIR/.env" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        line="${line#export }"
+        if [[ "$line" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+            key="${BASH_REMATCH[1]}"
+            val="${BASH_REMATCH[2]}"
+            val="${val%\"}"
+            val="${val#\"}"
+            val="${val%\'}"
+            val="${val#\'}"
+            if [ -z "${!key:-}" ]; then
+                export "$key=$val"
+            fi
+        fi
+    done < "$ROOT_DIR/.env"
+fi
+
+API_ID="${NVGRAM_API_ID:-${TELEGRAM_API_ID:-}}"
+API_HASH="${NVGRAM_API_HASH:-${TELEGRAM_API_HASH:-}}"
+
+MANIFEST_TO_BUILD="$MANIFEST_SRC"
+if [ -n "$API_ID" ] && [ -n "$API_HASH" ]; then
+    TMP_MANIFEST="packaging/flatpak/.build-in.ashuchoudhury.nvgram.yml"
+    NVGRAM_API_ID="$API_ID" NVGRAM_API_HASH="$API_HASH" python3 - "$MANIFEST_SRC" "$TMP_MANIFEST" <<'PY'
+import os, pathlib, sys
+src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+txt = src.read_text(encoding="utf-8")
+anchor = "  - name: nvgram-env\n    buildsystem: simple\n"
+if anchor not in txt:
+    raise SystemExit("Expected nvgram-env module not found in manifest")
+inject = (
+    anchor
+    + "    build-options:\n"
+    + "      env:\n"
+    + f"        NVGRAM_API_ID: \"{os.environ['NVGRAM_API_ID']}\"\n"
+    + f"        NVGRAM_API_HASH: \"{os.environ['NVGRAM_API_HASH']}\"\n"
+)
+dst.write_text(txt.replace(anchor, inject, 1), encoding="utf-8")
+PY
+    MANIFEST_TO_BUILD="$TMP_MANIFEST"
+    echo "Injected NVGRAM_API_ID and NVGRAM_API_HASH into temporary build manifest."
+else
+    echo "Warning: NVGRAM_API_ID / NVGRAM_API_HASH not set in .env or environment; building without embedded API keys." >&2
+fi
+
+CMD=(
+    flatpak-builder
+    --user
+    --force-clean
+    --install-deps-from=flathub
+    -y
+)
+
+if [ "$DO_INSTALL" -eq 1 ]; then
+    CMD+=(--install)
+fi
+
+if [ "$DO_BUNDLE" -eq 1 ]; then
+    CMD+=(--repo=flatpak-repo)
+fi
+
+CMD+=(build-dir "$MANIFEST_TO_BUILD")
+
+echo "Running: ${CMD[*]}"
+"${CMD[@]}"
+
+if [ "$DO_BUNDLE" -eq 1 ]; then
+    arch="$(uname -m)"
+    mkdir -p dist
+    flatpak build-bundle flatpak-repo "dist/nvgram-${arch}.flatpak" in.ashuchoudhury.nvgram master
+    echo "Bundle written to dist/nvgram-${arch}.flatpak"
+fi

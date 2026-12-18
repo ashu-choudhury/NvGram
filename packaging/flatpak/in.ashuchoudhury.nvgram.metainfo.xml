@@ -48,6 +48,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="2.0.3" date="2026-12-18">
+      <description>
+        <p>Native GStreamer/Windows stereo audio playback, global media player bar, MPRIS2/headphone media controls, and reliable tg:// protocol handling.</p>
+      </description>
+    </release>
     <release version="2.0.2" date="2026-12-18">
       <description>
         <p>Accessible Linux calls, background mode, D-Bus notifications, and Flatpak support.</p>

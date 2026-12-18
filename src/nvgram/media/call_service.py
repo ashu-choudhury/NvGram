@@ -87,6 +87,8 @@ class GroupCallSession:
     group_call_id: int
     chat_id: int
     is_muted: bool = True
+    is_standalone: bool = False
+    invite_link: str = ""
     participants: dict[int, dict[str, Any]] = field(default_factory=dict)
     gains: dict[int, int] = field(default_factory=dict)
     hand_raised: bool = False
@@ -606,22 +608,58 @@ class CallService:
     # --- 1-on-1 & Multi-Call API (Audio-Focused) ---
 
     async def invite_voice_chat(self, group_call_id: int, user_id: int) -> None:
-        if group_call_id not in self.group_calls:
+        session = self.group_calls.get(group_call_id)
+        if session is None:
             raise ValueError("Voice chat has ended")
-        await self._gateway.request({"@type": "inviteVideoChatParticipants",
-                                     "group_call_id": group_call_id, "user_ids": [user_id]})
-
-    async def get_group_call_invite_link(self, group_call_id: int) -> str:
-        if group_call_id not in self.group_calls:
-            raise ValueError("Voice chat has ended")
-        res = await self._gateway.request(
+        if session.is_standalone:
+            await self._gateway.request(
+                {
+                    "@type": "inviteGroupCallParticipant",
+                    "group_call_id": group_call_id,
+                    "user_id": user_id,
+                    "is_video": False,
+                }
+            )
+            return
+        await self._gateway.request(
             {
-                "@type": "getVideoChatInviteLink",
+                "@type": "inviteVideoChatParticipants",
                 "group_call_id": group_call_id,
-                "can_self_unmute": True,
+                "user_ids": [user_id],
             }
         )
-        return str(res.get("invite_link", ""))
+
+    async def get_group_call_invite_link(self, group_call_id: int) -> str:
+        session = self.group_calls.get(group_call_id)
+        if session is None:
+            raise ValueError("Voice chat has ended")
+        if session.invite_link:
+            return session.invite_link
+        if session.is_standalone:
+            res = await self._gateway.request(
+                {"@type": "getGroupCall", "group_call_id": group_call_id}
+            )
+            link = str(res.get("invite_link", ""))
+            if link:
+                session.invite_link = link
+            return link
+        try:
+            res = await self._gateway.request(
+                {
+                    "@type": "getVideoChatInviteLink",
+                    "group_call_id": group_call_id,
+                    "can_self_unmute": True,
+                }
+            )
+            link = str(res.get("invite_link", ""))
+        except Exception:
+            res = await self._gateway.request(
+                {"@type": "getGroupCall", "group_call_id": group_call_id}
+            )
+            link = str(res.get("invite_link", ""))
+        if link:
+            session.invite_link = link
+        return link
 
     @asynccontextmanager
     async def _handoff(self, target=None):
@@ -750,7 +788,9 @@ class CallService:
             await self._set_stream_mute(self._webrtc, sess.user_id, sess.is_muted)
         self.active_call_id = target_call_id
 
-    async def hang_up(self, call_id: int, *, duration: int | None = None) -> None:
+    async def hang_up(
+        self, call_id: int, *, duration: int | None = None, invite_link: str = ""
+    ) -> None:
         """End a 1-on-1 call and tear down its WebRTC session."""
         if call_id in self._ended_ids:
             return
@@ -764,7 +804,7 @@ class CallService:
                 # True once media was up, so Telegram records a completed call
                 # rather than a cancelled invite.
                 "is_disconnected": bool(sess is not None and sess.connected_at is not None),
-                "invite_link": "",
+                "invite_link": invite_link,
                 "duration": sess.duration_seconds if duration is None and sess else (duration or 0),
                 "is_video": bool(sess.is_video) if sess is not None else False,
                 "connection_id": 0,
@@ -844,12 +884,21 @@ class CallService:
             group_call_id=gc_id,
             chat_id=local_key,
             is_muted=session.is_muted,
+            is_standalone=True,
+            invite_link=str(res.get("invite_link") or ""),
         )
         try:
             await webrtc.connect(local_key, join_response, False)
         except Exception:
             await self._teardown_group_call(gc_id)
             raise
+
+        invite_link = self.group_calls[gc_id].invite_link
+        if not invite_link:
+            try:
+                invite_link = await self.get_group_call_invite_link(gc_id)
+            except Exception:
+                invite_link = ""
 
         for uid in dict.fromkeys([peer_uid, *targets]):
             await self._gateway.request(
@@ -860,7 +909,7 @@ class CallService:
                     "is_video": False,
                 }
             )
-        await self.hang_up(call_id)
+        await self.hang_up(call_id, invite_link=invite_link)
         return local_key, gc_id
 
     async def join_group_call(self, chat_id: int, group_call_id: int) -> None:
@@ -1026,6 +1075,8 @@ class CallService:
         data = event.data or {}
         if not session.chat_id and data.get("chat_id"):
             session.chat_id = int(data["chat_id"])
+        if data.get("invite_link"):
+            session.invite_link = str(data["invite_link"])
 
     async def _teardown_call(self, call_id: int) -> None:
         session = self.calls.pop(call_id, None)

@@ -14,6 +14,8 @@ finish-args:
   - --talk-name=org.kde.StatusNotifierWatcher
   - --talk-name=org.a11y.Bus
   - --talk-name=org.gnome.Orca.Service
+  - --own-name=org.mpris.MediaPlayer2.nvgram
+  - --filesystem=xdg-config/mimeapps.list:rw
   - --env=GTK3_MODULES=
   - --device=all
 modules:
@@ -84,3 +86,18 @@ modules:
         dest-filename: pyinstaller-6.22.3-py3-none-manylinux2014_aarch64.whl
       - type: dir
         path: ../..
+
+  - name: nvgram-env
+    buildsystem: simple
+    build-commands:
+      - |
+        if [ -n "${NVGRAM_API_ID:-}" ] && [ -n "${NVGRAM_API_HASH:-}" ]; then
+          rm -f ${FLATPAK_DEST}/bin/nvgram
+          cat > ${FLATPAK_DEST}/bin/nvgram <<EOF
+        #!/bin/sh
+        export NVGRAM_API_ID="${NVGRAM_API_ID}"
+        export NVGRAM_API_HASH="${NVGRAM_API_HASH}"
+        exec /app/libexec/nvgram/nvgram "\$@"
+        EOF
+          chmod +x ${FLATPAK_DEST}/bin/nvgram
+        fi

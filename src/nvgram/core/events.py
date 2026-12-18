@@ -186,6 +186,12 @@ class PlaybackStateChanged(DomainEvent):
     message_id: int
     state: str  # "playing" | "paused" | "stopped"
     natural_end: bool = False
+    title: str = ""
+    artist: str = ""
+    duration_sec: float = 0.0
+    position_sec: float = 0.0
+    volume: float = 1.0
+    speed: float = 1.0
 
 
 @dataclass(slots=True, frozen=True)

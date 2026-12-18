@@ -24,6 +24,7 @@ from nvgram.core.events import (
     ConnectionStateChanged,
     NewMessageReceived,
     OpenUrlRequested,
+    PlaybackStateChanged,
     SpeechAnnounceRequested,
 )
 from nvgram.media.audio_service import AudioService
@@ -43,6 +44,7 @@ from nvgram.ui.chat_panel import ConversationPanel
 from nvgram.ui.contacts_dialog import ContactsDialog
 from nvgram.ui.folder_dialog import FolderManagerDialog, extract_folder_title
 from nvgram.ui.group_call_dialog import GroupCallDialog
+from nvgram.ui.media_bar import GlobalMediaBar
 from nvgram.ui.message_formatting import format_chat_last_message
 from nvgram.ui.settings_dialog import SettingsDialog
 from nvgram.ui.topics_panel import TopicsDialog
@@ -171,6 +173,7 @@ class MainFrame(wx.Frame):
         self._settings_svc = settings_svc
         self._apply_preferences = apply_preferences
         self._call_svc = call_svc
+        self._audio_svc = audio_svc
         self._link_svc = link_svc
         self._run_async = run_async
         self._current_list = "chatListMain"
@@ -262,7 +265,18 @@ class MainFrame(wx.Frame):
 
         self._root_sizer.Add(self._chats_panel, 1, wx.EXPAND)
         self._root_sizer.Add(self._conv_panel, 2, wx.EXPAND)
-        self._container.SetSizer(self._root_sizer)
+
+        self._media_bar = GlobalMediaBar(
+            self._container,
+            audio_svc=self._audio_svc,
+            on_previous=lambda: self._conv_panel.play_adjacent_media(-1),
+            on_next=lambda: self._conv_panel.play_adjacent_media(1),
+            on_layout_changed=self._on_media_bar_layout,
+        )
+        self._outer_sizer = wx.BoxSizer(wx.VERTICAL)
+        self._outer_sizer.Add(self._media_bar, 0, wx.EXPAND)
+        self._outer_sizer.Add(self._root_sizer, 1, wx.EXPAND)
+        self._container.SetSizer(self._outer_sizer)
         self._container.Bind(wx.EVT_SIZE, self._resize_panes)
         self.Centre()
 
@@ -284,7 +298,14 @@ class MainFrame(wx.Frame):
             self._bus.subscribe_ui(CallStateChanged, self._on_call_state),
             self._bus.subscribe_ui(NewMessageReceived, self._on_new_message_notify),
             self._bus.subscribe_ui(OpenUrlRequested, self._on_open_url_requested),
+            self._bus.subscribe_ui(PlaybackStateChanged, self._media_bar.handle_playback_state),
         ]
+        self._audio_svc.bind_media_controls(
+            on_next=lambda: wx.CallAfter(self._conv_panel.play_adjacent_media, 1),
+            on_previous=lambda: wx.CallAfter(self._conv_panel.play_adjacent_media, -1),
+            on_raise=lambda: wx.CallAfter(self.show_from_background),
+            on_quit=lambda: wx.CallAfter(self.quit_app),
+        )
         self.Bind(wx.EVT_CHAR_HOOK, self._on_char_hook)
         self.Bind(wx.EVT_ACTIVATE, self._on_activate)
         self.Bind(wx.EVT_CLOSE, self._on_close)
@@ -428,8 +449,23 @@ class MainFrame(wx.Frame):
         if event is not None:
             event.Skip()
 
+    def _on_media_bar_layout(self) -> None:
+        self._container.Layout()
+
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
+        if code == getattr(wx, "WXK_MEDIA_PLAY_PAUSE", -1):
+            self._audio_svc.toggle_loaded_playback()
+            return
+        if code == getattr(wx, "WXK_MEDIA_NEXT_TRACK", -1):
+            self._conv_panel.play_adjacent_media(1)
+            return
+        if code == getattr(wx, "WXK_MEDIA_PREV_TRACK", -1):
+            self._conv_panel.play_adjacent_media(-1)
+            return
+        if code == getattr(wx, "WXK_MEDIA_STOP", -1):
+            self._audio_svc.stop_playback()
+            return
         focus = wx.Window.FindFocus()
         in_chats = focus is not None and self._chats_panel.IsDescendant(focus)
         if code == wx.WXK_F6 and self._conv_panel.IsShown() and self._chats_panel.IsShown():
