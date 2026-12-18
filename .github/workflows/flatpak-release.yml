@@ -130,9 +130,10 @@ jobs:
           KEY_ID: ${{ steps.gpg.outputs.key_id }}
           GPG_PASSPHRASE: ${{ secrets.FLATPAK_GPG_PASSPHRASE }}
         run: |
-          mkdir -p site/repo
+          mkdir -p site/repo/refs/remotes
           ostree init --mode=archive --repo=site/repo
           for r in arch-repos/flatpak-repo-*; do
+            mkdir -p "$r/refs/remotes"
             REFS=$(ostree --repo="$r" refs)
             ostree pull-local --repo=site/repo "$r" ${REFS}
           done
