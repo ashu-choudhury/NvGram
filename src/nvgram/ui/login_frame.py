@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import io
 import locale
 import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import phonenumbers
+import pycountry
+import segno
 import wx
 
 from nvgram import APP_TITLE
@@ -15,112 +19,21 @@ from nvgram.core.event_bus import EventBus
 from nvgram.core.events import AuthErrorEvent, AuthStage, AuthStateChanged, SpeechAnnounceRequested
 from nvgram.services.auth_service import AuthService
 
-_COUNTRY_DIAL_CODES: tuple[tuple[str, str, str], ...] = (
-    ("AR", "Argentina", "+54"),
-    ("AU", "Australia", "+61"),
-    ("AT", "Austria", "+43"),
-    ("BD", "Bangladesh", "+880"),
-    ("BE", "Belgium", "+32"),
-    ("BR", "Brazil", "+55"),
-    ("CA", "Canada", "+1"),
-    ("CN", "China", "+86"),
-    ("CO", "Colombia", "+57"),
-    ("CZ", "Czechia", "+420"),
-    ("DK", "Denmark", "+45"),
-    ("EG", "Egypt", "+20"),
-    ("FI", "Finland", "+358"),
-    ("FR", "France", "+33"),
-    ("DE", "Germany", "+49"),
-    ("GR", "Greece", "+30"),
-    ("HK", "Hong Kong", "+852"),
-    ("IN", "India", "+91"),
-    ("ID", "Indonesia", "+62"),
-    ("IR", "Iran", "+98"),
-    ("IE", "Ireland", "+353"),
-    ("IL", "Israel", "+972"),
-    ("IT", "Italy", "+39"),
-    ("JP", "Japan", "+81"),
-    ("KE", "Kenya", "+254"),
-    ("MY", "Malaysia", "+60"),
-    ("MX", "Mexico", "+52"),
-    ("NP", "Nepal", "+977"),
-    ("NL", "Netherlands", "+31"),
-    ("NZ", "New Zealand", "+64"),
-    ("NG", "Nigeria", "+234"),
-    ("NO", "Norway", "+47"),
-    ("PK", "Pakistan", "+92"),
-    ("PH", "Philippines", "+63"),
-    ("PL", "Poland", "+48"),
-    ("PT", "Portugal", "+351"),
-    ("RO", "Romania", "+40"),
-    ("RU", "Russia", "+7"),
-    ("SA", "Saudi Arabia", "+966"),
-    ("SG", "Singapore", "+65"),
-    ("ZA", "South Africa", "+27"),
-    ("KR", "South Korea", "+82"),
-    ("ES", "Spain", "+34"),
-    ("LK", "Sri Lanka", "+94"),
-    ("SE", "Sweden", "+46"),
-    ("CH", "Switzerland", "+41"),
-    ("TW", "Taiwan", "+886"),
-    ("TH", "Thailand", "+66"),
-    ("TR", "Turkey", "+90"),
-    ("UA", "Ukraine", "+380"),
-    ("AE", "United Arab Emirates", "+971"),
-    ("GB", "United Kingdom", "+44"),
-    ("US", "United States", "+1"),
-    ("VN", "Vietnam", "+84"),
-)
 
-_TZ_TO_ISO2: dict[str, str] = {
-    "Asia/Kolkata": "IN",
-    "Asia/Calcutta": "IN",
-    "Asia/Dhaka": "BD",
-    "Asia/Karachi": "PK",
-    "Asia/Kathmandu": "NP",
-    "Asia/Colombo": "LK",
-    "Asia/Dubai": "AE",
-    "Asia/Riyadh": "SA",
-    "Asia/Singapore": "SG",
-    "Asia/Kuala_Lumpur": "MY",
-    "Asia/Jakarta": "ID",
-    "Asia/Tokyo": "JP",
-    "Asia/Seoul": "KR",
-    "Asia/Manila": "PH",
-    "Asia/Bangkok": "TH",
-    "Asia/Ho_Chi_Minh": "VN",
-    "Asia/Shanghai": "CN",
-    "Asia/Hong_Kong": "HK",
-    "Asia/Taipei": "TW",
-    "Asia/Tehran": "IR",
-    "Asia/Jerusalem": "IL",
-    "Europe/London": "GB",
-    "Europe/Berlin": "DE",
-    "Europe/Paris": "FR",
-    "Europe/Rome": "IT",
-    "Europe/Madrid": "ES",
-    "Europe/Amsterdam": "NL",
-    "Europe/Warsaw": "PL",
-    "Europe/Kyiv": "UA",
-    "Europe/Moscow": "RU",
-    "Europe/Istanbul": "TR",
-    "America/New_York": "US",
-    "America/Chicago": "US",
-    "America/Denver": "US",
-    "America/Los_Angeles": "US",
-    "America/Toronto": "CA",
-    "America/Vancouver": "CA",
-    "America/Sao_Paulo": "BR",
-    "America/Mexico_City": "MX",
-    "America/Argentina/Buenos_Aires": "AR",
-    "Australia/Sydney": "AU",
-    "Australia/Melbourne": "AU",
-    "Pacific/Auckland": "NZ",
-    "Africa/Cairo": "EG",
-    "Africa/Lagos": "NG",
-    "Africa/Johannesburg": "ZA",
-    "Africa/Nairobi": "KE",
-}
+def get_all_country_dial_codes() -> list[tuple[str, str, str]]:
+    """Return sorted ``(iso2, country_name, dial_code)`` for all international regions."""
+    entries: list[tuple[str, str, str]] = []
+    for region in phonenumbers.SUPPORTED_REGIONS:
+        dial = phonenumbers.country_code_for_region(region)
+        if not dial:
+            continue
+        country = pycountry.countries.get(alpha_2=region)
+        if country is None:
+            continue
+        name = getattr(country, "common_name", None) or country.name
+        entries.append((region, name, f"+{dial}"))
+    entries.sort(key=lambda item: item[1].casefold())
+    return entries
 
 
 def detect_country_iso2() -> str | None:
@@ -132,8 +45,15 @@ def detect_country_iso2() -> str | None:
             target = str(localtime.resolve())
             if "/zoneinfo/" in target:
                 tz = target.split("/zoneinfo/", 1)[1]
-    if tz in _TZ_TO_ISO2:
-        return _TZ_TO_ISO2[tz]
+    if tz:
+        zone_tab = Path("/usr/share/zoneinfo/zone1970.tab")
+        if zone_tab.is_file():
+            for raw_line in zone_tab.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not raw_line or raw_line.startswith("#"):
+                    continue
+                parts = raw_line.split("\t")
+                if len(parts) >= 3 and parts[2] == tz:
+                    return parts[0].split(",", 1)[0].strip().upper()
 
     for candidate in (
         locale.getlocale()[0],
@@ -145,9 +65,22 @@ def detect_country_iso2() -> str | None:
         code_part = candidate.split(".", 1)[0].split("@", 1)[0]
         if "_" in code_part:
             region = code_part.split("_", 1)[1].upper()
-            if any(iso == region for iso, _, _ in _COUNTRY_DIAL_CODES):
+            if region in phonenumbers.SUPPORTED_REGIONS:
                 return region
     return None
+
+
+def _render_qr_bitmap(qr_link: str, size: int = 240) -> wx.Bitmap:
+    """Render *qr_link* into a crisp high-contrast ``wx.Bitmap`` for scanning."""
+    qr = segno.make(qr_link, error="m")
+    buf = io.BytesIO()
+    qr.save(buf, kind="png", scale=8, border=2, dark="#000000", light="#ffffff")
+    buf.seek(0)
+    img = wx.Image(buf, wx.BITMAP_TYPE_PNG)
+    if img.IsOk():
+        img = img.Scale(size, size, wx.IMAGE_QUALITY_NEAREST)
+        return wx.Bitmap(img)
+    return wx.Bitmap(size, size)
 
 
 class LoginFrame(wx.Frame):
@@ -196,16 +129,17 @@ class LoginFrame(wx.Frame):
         # Single input field (Phone / OTP / 2FA Password)
         self._input_panel = wx.Panel(panel)
         input_sizer = wx.BoxSizer(wx.VERTICAL)
+        self._countries = get_all_country_dial_codes()
         self._country_label = wx.StaticText(self._input_panel, label="&Country:")
-        country_choices = [f"{name} ({dial})" for _iso, name, dial in _COUNTRY_DIAL_CODES] + [
+        country_choices = [f"{name} ({dial})" for _iso, name, dial in self._countries] + [
             "Custom / Other (+...)"
         ]
         self._country_choice = wx.Choice(self._input_panel, choices=country_choices)
         self._country_choice.SetName("Country / Dial Code")
         detected_iso = detect_country_iso2()
         default_idx = next(
-            (i for i, (iso, _, _) in enumerate(_COUNTRY_DIAL_CODES) if iso == detected_iso),
-            len(_COUNTRY_DIAL_CODES),
+            (i for i, (iso, _, _) in enumerate(self._countries) if iso == detected_iso),
+            len(self._countries),
         )
         self._country_choice.SetSelection(default_idx)
         self._input_label = wx.StaticText(self._input_panel, label="Phone Number:")
@@ -222,10 +156,10 @@ class LoginFrame(wx.Frame):
         self._input_panel.SetSizer(input_sizer)
         root.Add(self._input_panel, 0, wx.ALL | wx.EXPAND, 12)
 
-        self._qr_link_ctrl = wx.TextCtrl(panel, style=wx.TE_READONLY)
-        self._qr_link_ctrl.SetName("QR Login Link")
-        self._qr_link_ctrl.Hide()
-        root.Add(self._qr_link_ctrl, 0, wx.LEFT | wx.RIGHT | wx.EXPAND, 12)
+        self._qr_bitmap = wx.StaticBitmap(panel, bitmap=wx.Bitmap(240, 240))
+        self._qr_bitmap.SetName("Telegram Login QR Code")
+        self._qr_bitmap.Hide()
+        root.Add(self._qr_bitmap, 0, wx.ALL | wx.ALIGN_CENTER_HORIZONTAL, 12)
 
         # Action buttons
         btn_sizer = wx.BoxSizer(wx.HORIZONTAL)
@@ -283,7 +217,7 @@ class LoginFrame(wx.Frame):
         self._input_panel.Hide()
         self._country_label.Hide()
         self._country_choice.Hide()
-        self._qr_link_ctrl.Hide()
+        self._qr_bitmap.Hide()
         self._qr_btn.Hide()
         self._cancel_qr_btn.Hide()
 
@@ -335,12 +269,13 @@ class LoginFrame(wx.Frame):
                 self._password_ctrl.SetFocus()
 
             case AuthStage.WAIT_QR_CONFIRMATION:
-                self._heading.SetLabel("Scan QR Link on Another Device")
+                self._heading.SetLabel("Scan QR Code with Telegram")
                 self._status_label.SetLabel(
                     "Open Telegram on your phone > Settings > Devices > Link Desktop Device."
                 )
-                self._qr_link_ctrl.SetValue(event.qr_link)
-                self._qr_link_ctrl.Show()
+                if event.qr_link:
+                    self._qr_bitmap.SetBitmap(_render_qr_bitmap(event.qr_link))
+                self._qr_bitmap.Show()
                 self._cancel_qr_btn.Show()
                 self._next_btn.Enable(False)
                 self._cancel_qr_btn.SetFocus()
@@ -368,8 +303,8 @@ class LoginFrame(wx.Frame):
         if not cleaned or cleaned.startswith("+"):
             return cleaned
         idx = self._country_choice.GetSelection()
-        if 0 <= idx < len(_COUNTRY_DIAL_CODES):
-            return f"{_COUNTRY_DIAL_CODES[idx][2]}{cleaned}"
+        if 0 <= idx < len(self._countries):
+            return f"{self._countries[idx][2]}{cleaned}"
         return cleaned
 
     def _on_next(self, _event: wx.CommandEvent) -> None:
