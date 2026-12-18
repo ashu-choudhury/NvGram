@@ -2,7 +2,7 @@
   "name": "python3-deps",
   "buildsystem": "simple",
   "build-commands": [
-    "pip3 install --verbose --no-deps --ignore-installed --exists-action=i --no-index --find-links=\"file://${PWD}\" --prefix=${FLATPAK_DEST} --no-build-isolation accessible_output3-0.1.2.tar.gz backports.tarfile-1.2.0-py3-none-any.whl cffi-2.1.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl colorama-0.4.6-py2.py3-none-any.whl cryptography-51.0.1-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl importlib_metadata-10.2.0-py3-none-any.whl jaraco.classes-3.4.0-py3-none-any.whl jaraco_context-6.1.2-py3-none-any.whl jaraco_functools-4.6.0-py3-none-any.whl jeepney-0.9.0-py3-none-any.whl keyring-25.7.0-py3-none-any.whl lazy_importer-0.1.0-py3-none-any.whl libloader-1.4.3-py3-none-any.whl more_itertools-11.2.1-py3-none-any.whl msgspec-0.23.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl ntgcalls-3.0.7-cp313-cp313-manylinux_2_28_x86_64.whl packaging-26.4-py3-none-any.whl platform_utils-1.6.3-py3-none-any.whl platformdirs-4.14.10-py3-none-any.whl pycparser-3.12-py3-none-any.whl secretstorage-3.5.0-py3-none-any.whl sounddevice-0.5.6-py3-none-any.whl tdjson-1.8.72-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl typing_extensions-4.16.0-py3-none-any.whl uvloop-0.24.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl zipp-4.1.2-py3-none-any.whl"
+    "pip3 install --verbose --no-deps --ignore-installed --exists-action=i --no-index --find-links=\"file://${PWD}\" --prefix=${FLATPAK_DEST} --no-build-isolation accessible_output3-0.1.2.tar.gz *.whl"
   ],
   "sources": [
     {
@@ -19,9 +19,21 @@
     },
     {
       "type": "file",
+      "only-arches": [
+        "x86_64"
+      ],
       "url": "https://files.pythonhosted.org/packages/95/95/86342356ff5953b3fb06f7ef7c5bee212d45e770abc7218d451b9148313c/cffi-2.1.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
       "sha256": "a931079504ecc49efed7744c476a5c343a92fabf66dec2db95edb1b2fdc770e2",
       "dest-filename": "cffi-2.1.1-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+    },
+    {
+      "type": "file",
+      "only-arches": [
+        "aarch64"
+      ],
+      "url": "https://files.pythonhosted.org/packages/37/6f/3b5ce4c3b2192d250f04908f2bfd91ef34552ec8f7716a5d4abdb8d67bb2/cffi-2.1.1-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+      "sha256": "f16c709686a78c727bbbf059f92b0bf41c6fc60deec706d2dc19f529175a6125",
+      "dest-filename": "cffi-2.1.1-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl"
     },
     {
       "type": "file",
@@ -31,9 +43,21 @@
     },
     {
       "type": "file",
+      "only-arches": [
+        "x86_64"
+      ],
       "url": "https://files.pythonhosted.org/packages/58/f5/f32332f6ed7c4938c234a69c8a67bb6392fc9923374a7ebc05a405f96d4b/cryptography-51.0.1-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
       "sha256": "aed7bd2c5880af4e8dca50e56433c2f796a024fd6320f6eec904e228fccecae9",
       "dest-filename": "cryptography-51.0.1-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+    },
+    {
+      "type": "file",
+      "only-arches": [
+        "aarch64"
+      ],
+      "url": "https://files.pythonhosted.org/packages/a7/73/6be5b6f06254e4fbd438a809033da3b59d32211dad3a59b2f7745e7b9fe3/cryptography-51.0.1-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+      "sha256": "51cc4746ce08b4c6eb6d923e2951e020f4caf4f42a9859a9e24a6fa9ca448536",
+      "dest-filename": "cryptography-51.0.1-cp311-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl"
     },
     {
       "type": "file",
@@ -91,15 +115,39 @@
     },
     {
       "type": "file",
+      "only-arches": [
+        "x86_64"
+      ],
       "url": "https://files.pythonhosted.org/packages/31/c3/eb7c8be54416b678286221728e196484b73c6abb47bab8a356d196a71475/msgspec-0.23.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
       "sha256": "35bfe3b61fbb966610c4071c02a27ea8c81ace0effce2aa67acc3ea03b93559b",
       "dest-filename": "msgspec-0.23.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl"
     },
     {
       "type": "file",
+      "only-arches": [
+        "aarch64"
+      ],
+      "url": "https://files.pythonhosted.org/packages/75/b8/99137210e2a95ccdfdce5cf18316f98690d64e5ea2ca768e1a0f5ce2a26e/msgspec-0.23.0-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
+      "sha256": "ff7f32930c370d2982613dff161d6f0fa05d4e0a4a7d3cd7369411c1e44c2635",
+      "dest-filename": "msgspec-0.23.0-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl"
+    },
+    {
+      "type": "file",
+      "only-arches": [
+        "x86_64"
+      ],
       "url": "https://files.pythonhosted.org/packages/da/d8/614e6aa4d6541c403f500d50cc97571db5dc7c8fac7218344b9a04de7444/ntgcalls-3.0.7-cp313-cp313-manylinux_2_28_x86_64.whl",
       "sha256": "3a9c9af934b85bd509d5969b3da2204086a52b057db27b34fbe1e9c7e512f343",
       "dest-filename": "ntgcalls-3.0.7-cp313-cp313-manylinux_2_28_x86_64.whl"
+    },
+    {
+      "type": "file",
+      "only-arches": [
+        "aarch64"
+      ],
+      "url": "https://files.pythonhosted.org/packages/fd/12/d28387c6ef09a221b07ebb09e4ea4ad4ac7c3615b6d2f19d4033f41e5ce1/ntgcalls-3.0.7-cp313-cp313-manylinux_2_28_aarch64.whl",
+      "sha256": "936b69f05afdf2e25a4339e97c5c6ebf52183631d4b535c38eefe9b57ede5bc3",
+      "dest-filename": "ntgcalls-3.0.7-cp313-cp313-manylinux_2_28_aarch64.whl"
     },
     {
       "type": "file",
@@ -139,9 +187,21 @@
     },
     {
       "type": "file",
+      "only-arches": [
+        "x86_64"
+      ],
       "url": "https://files.pythonhosted.org/packages/cb/d1/566319c55073fcdc5e0fc2d6e247b28a263e2ef8588fdf2add2bdf2244d8/tdjson-1.8.72-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
       "sha256": "8b8dec15a1c57f7083df59a0efa4758fbe40e58bb17f6ac4bf7131c471d8bcff",
       "dest-filename": "tdjson-1.8.72-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+    },
+    {
+      "type": "file",
+      "only-arches": [
+        "aarch64"
+      ],
+      "url": "https://files.pythonhosted.org/packages/bf/9c/b638b1b69b296f502de6bf5e2529276d3c9692d2c14f2028e5a84af6df03/tdjson-1.8.72-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+      "sha256": "524ccad68fb1004ccd2a3edafa4b18947bb30272c4e0633c6ad0e1e1d5a1bc51",
+      "dest-filename": "tdjson-1.8.72-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl"
     },
     {
       "type": "file",
@@ -151,9 +211,21 @@
     },
     {
       "type": "file",
+      "only-arches": [
+        "x86_64"
+      ],
       "url": "https://files.pythonhosted.org/packages/29/7b/24a67730c481018d24d1f741f7a2ee70dd1558ee0fef68ba1fe07011cc29/uvloop-0.24.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
       "sha256": "11ae276915df093f3d8981ced45b2f0922bee52803cb67afe1e5e021b8007727",
       "dest-filename": "uvloop-0.24.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl"
+    },
+    {
+      "type": "file",
+      "only-arches": [
+        "aarch64"
+      ],
+      "url": "https://files.pythonhosted.org/packages/2c/94/1e50a2269f71e1c40a6177a7f0ada334c2ea4579bb1b1b5f809800b43434/uvloop-0.24.0-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
+      "sha256": "b2c8955472206060b26107158e19db071a4c96feaa21f9a17314e188716320ce",
+      "dest-filename": "uvloop-0.24.0-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl"
     },
     {
       "type": "file",

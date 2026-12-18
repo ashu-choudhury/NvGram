@@ -74,3 +74,15 @@ def test_credential_store_env_and_embedded_fallback(tmp_path: Path, monkeypatch)
     assert store.get_credentials() == ApiCredentials(api_id=111222, api_hash="user_hash")
 
     assert isinstance(fake_embedded, types.ModuleType)
+
+    # .env loading in embed_creds does not override already-set env vars
+    dotenv_file = tmp_path / ".env"
+    dotenv_file.write_text(
+        '# comment\nNVGRAM_API_ID=777888\nNVGRAM_API_HASH="dotenv_hash"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("NVGRAM_API_ID", raising=False)
+    monkeypatch.setenv("NVGRAM_API_HASH", "keep_existing")
+    embed_mod._load_dotenv(dotenv_file)
+    assert embed_mod.os.environ["NVGRAM_API_ID"] == "777888"
+    assert embed_mod.os.environ["NVGRAM_API_HASH"] == "keep_existing"

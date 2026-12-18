@@ -76,6 +76,25 @@ def clear_embedded_module(target_path: Path = _TARGET_PATH) -> None:
     target_path.unlink(missing_ok=True)
 
 
+def _load_dotenv(dotenv_path: Path = _REPO_ROOT / ".env") -> None:
+    """Load key=value pairs from *dotenv_path* without overriding existing env vars."""
+    if not dotenv_path.is_file():
+        return
+    for raw_line in dotenv_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Embed build-time Telegram API credentials.")
     parser.add_argument(
@@ -89,6 +108,7 @@ def main(argv: list[str] | None = None) -> int:
         clear_embedded_module()
         return 0
 
+    _load_dotenv()
     raw_id = os.environ.get("NVGRAM_API_ID", "").strip()
     raw_hash = os.environ.get("NVGRAM_API_HASH", "").strip()
     if not raw_id or not raw_hash:
