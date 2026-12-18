@@ -16,7 +16,14 @@
     </p>
   </description>
   <launchable type="desktop-id">in.ashuchoudhury.nvgram.desktop</launchable>
-  <url type="homepage">https://github.com/ashu-choudhury/nvgram</url>
+  <url type="homepage">https://github.com/ashu-choudhury/NvGram</url>
+  <url type="bugtracker">https://github.com/ashu-choudhury/NvGram/issues</url>
+  <url type="vcs-browser">https://github.com/ashu-choudhury/NvGram</url>
+  <categories>
+    <category>Network</category>
+    <category>InstantMessaging</category>
+    <category>Chat</category>
+  </categories>
   <content_rating type="oars-1.1" />
   <releases>
     <release version="2.0.2" date="2026-12-18">

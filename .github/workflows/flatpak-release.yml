@@ -35,16 +35,24 @@ jobs:
           NVGRAM_API_ID: ${{ secrets.NVGRAM_API_ID }}
           NVGRAM_API_HASH: ${{ secrets.NVGRAM_API_HASH }}
         run: |
-          EXTRA_ENV=()
           if [ -n "${NVGRAM_API_ID:-}" ] && [ -n "${NVGRAM_API_HASH:-}" ]; then
-            EXTRA_ENV+=(--env="NVGRAM_API_ID=${NVGRAM_API_ID}" --env="NVGRAM_API_HASH=${NVGRAM_API_HASH}")
+            python3 -c '
+          import os, pathlib
+          p = pathlib.Path("packaging/flatpak/in.ashuchoudhury.nvgram.yml")
+          txt = p.read_text()
+          txt = txt.replace(
+              "  - --env=GTK3_MODULES=\n",
+              f"  - --env=GTK3_MODULES=\n  - --env=NVGRAM_API_ID={os.environ[\"NVGRAM_API_ID\"]}\n  - --env=NVGRAM_API_HASH={os.environ[\"NVGRAM_API_HASH\"]}\n",
+              1,
+          )
+          p.write_text(txt)
+          '
           fi
           flatpak-builder \
             --user \
             --force-clean \
             --disable-rofiles-fuse \
             --repo=flatpak-repo \
-            "${EXTRA_ENV[@]}" \
             build-dir \
             packaging/flatpak/in.ashuchoudhury.nvgram.yml
 
