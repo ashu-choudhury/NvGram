@@ -2032,7 +2032,7 @@ class ConversationPanel(wx.Panel):
         """Return (title, artist, duration_sec) for a playable message."""
         content = msg.get("content", {})
         ctype = content.get("@type", "")
-        sender = self._sender_name(msg)
+        sender = self._get_sender_name(msg)
         if ctype == "messageAudio":
             a = content.get("audio", {})
             title = str(a.get("title") or a.get("file_name") or "Audio")
