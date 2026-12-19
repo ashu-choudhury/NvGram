@@ -7,7 +7,7 @@ from typing import Any
 
 import wx
 
-from nvgram.media.call_service import CallService, CallSession, GroupCallSession
+from nvgram.media.call_service import CallService, CallSession
 from nvgram.ui.media_bar import _fmt_time
 
 
@@ -101,27 +101,21 @@ class GlobalCallBar(wx.Panel):
         name = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip()
         return name or f"User {user_id}"
 
-    def _pick_target(
-        self,
-    ) -> tuple[CallSession | None, GroupCallSession | None]:
+    def _pick_target(self) -> CallSession | None:
         calls = getattr(self._call_svc, "calls", {}) or {}
-        if calls:
-            # Prefer incoming ringing call first, then active call, then first call
-            for s in calls.values():
-                if not s.is_outgoing and s.state in ("callStatePending", "callStateExchangingKeys"):
-                    return s, None
-            active_id = getattr(self._call_svc, "active_call_id", None)
-            if active_id in calls:
-                return calls[active_id], None
-            return next(iter(calls.values())), None
-        gcs = getattr(self._call_svc, "group_calls", {}) or {}
-        if gcs:
-            return None, next(iter(gcs.values()))
-        return None, None
+        if not calls:
+            return None
+        for s in calls.values():
+            if not s.is_outgoing and s.state in ("callStatePending", "callStateExchangingKeys"):
+                return s
+        active_id = getattr(self._call_svc, "active_call_id", None)
+        if active_id in calls:
+            return calls[active_id]
+        return next(iter(calls.values()))
 
     def refresh(self) -> None:
-        call_sess, gc_sess = self._pick_target()
-        if call_sess is None and gc_sess is None:
+        call_sess = self._pick_target()
+        if call_sess is None:
             self._active_call_id = None
             self._active_gc_id = None
             self._timer.Stop()
@@ -130,41 +124,32 @@ class GlobalCallBar(wx.Panel):
                 self._on_layout_changed()
             return
 
-        if call_sess is not None:
-            self._active_call_id = call_sess.call_id
-            self._active_gc_id = None
-            name = self._peer_name(call_sess.user_id)
-            incoming_pending = (not call_sess.is_outgoing) and call_sess.state == "callStatePending"
-            if incoming_pending:
-                text = f"Incoming call from {name}"
-            elif call_sess.state == "callStateReady":
-                dur = _fmt_time(call_sess.duration_seconds)
-                text = f"In call with {name} ({dur})" + (" [On Hold]" if call_sess.is_held else "")
-            elif call_sess.is_outgoing:
-                text = f"Calling {name}..."
-            else:
-                text = f"Connecting call with {name}..."
-
-            self._answer_btn.Show(incoming_pending)
-            self._decline_btn.Show(incoming_pending)
-            self._open_btn.Show(True)
-            self._mute_btn.Show(call_sess.state == "callStateReady")
-            self._mute_btn.SetLabel("Un&mute" if call_sess.is_muted else "&Mute")
-            self._hangup_btn.Show(not incoming_pending)
-            self._hangup_btn.SetLabel("&Hang Up")
+        self._active_call_id = call_sess.call_id
+        self._active_gc_id = None
+        name = self._peer_name(call_sess.user_id)
+        incoming_pending = (not call_sess.is_outgoing) and call_sess.state == "callStatePending"
+        is_merged = bool(getattr(self._call_svc, "is_merged", False))
+        if is_merged:
+            count = len(getattr(self._call_svc, "calls", {}) or {}) + 1
+            dur = _fmt_time(call_sess.duration_seconds)
+            text = f"Merged {count}-way call ({dur})"
+        elif incoming_pending:
+            text = f"Incoming call from {name}"
+        elif call_sess.state == "callStateReady":
+            dur = _fmt_time(call_sess.duration_seconds)
+            text = f"In call with {name} ({dur})" + (" [On Hold]" if call_sess.is_held else "")
+        elif call_sess.is_outgoing:
+            text = f"Calling {name}..."
         else:
-            assert gc_sess is not None
-            self._active_call_id = None
-            self._active_gc_id = gc_sess.group_call_id
-            count = len(gc_sess.participants)
-            text = f"Group Call ({count} participant{'s' if count != 1 else ''})"
-            self._answer_btn.Show(False)
-            self._decline_btn.Show(False)
-            self._open_btn.Show(True)
-            self._mute_btn.Show(True)
-            self._mute_btn.SetLabel("Un&mute" if gc_sess.is_muted else "&Mute")
-            self._hangup_btn.Show(True)
-            self._hangup_btn.SetLabel("&Leave")
+            text = f"Connecting call with {name}..."
+
+        self._answer_btn.Show(incoming_pending)
+        self._decline_btn.Show(incoming_pending)
+        self._open_btn.Show(True)
+        self._mute_btn.Show(call_sess.state == "callStateReady")
+        self._mute_btn.SetLabel("Un&mute" if call_sess.is_muted else "&Mute")
+        self._hangup_btn.Show(not incoming_pending)
+        self._hangup_btn.SetLabel("&Hang Up")
 
         if text != self._last_label:
             self._last_label = text

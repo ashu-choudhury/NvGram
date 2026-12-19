@@ -45,7 +45,6 @@ from nvgram.ui.call_tools import CallAudioDialog, CallHistory
 from nvgram.ui.chat_panel import ConversationPanel
 from nvgram.ui.contacts_dialog import ContactsDialog
 from nvgram.ui.folder_dialog import FolderManagerDialog, extract_folder_title
-from nvgram.ui.group_call_dialog import GroupCallDialog
 from nvgram.ui.media_bar import GlobalMediaBar
 from nvgram.ui.message_formatting import format_chat_last_message
 from nvgram.ui.settings_dialog import SettingsDialog
@@ -192,7 +191,6 @@ class MainFrame(wx.Frame):
         self._last_notif_at: float = 0.0
         self._dialing = False
         self._call_dialogs: dict[int, CallDialog] = {}
-        self._group_call_dialogs: dict[int, GroupCallDialog] = {}
 
         self._build_menu()
         self.CreateStatusBar(2).SetStatusWidths([-1, 195])
@@ -467,30 +465,21 @@ class MainFrame(wx.Frame):
     def _on_media_bar_layout(self) -> None:
         self._container.Layout()
 
-    def _on_call_bar_open(self, call_id: int | None, gc_id: int | None) -> None:
+    def _on_call_bar_open(self, call_id: int | None, _gc_id: int | None) -> None:
         if call_id is not None and call_id in self._call_dialogs:
             dlg = self._call_dialogs[call_id]
             dlg.Show()
             dlg.Raise()
-        elif gc_id is not None and gc_id in self._group_call_dialogs:
-            dlg = self._group_call_dialogs[gc_id]
-            dlg.Show()
-            dlg.Raise()
 
-    def _on_call_bar_mute(self, call_id: int | None, gc_id: int | None) -> None:
+    def _on_call_bar_mute(self, call_id: int | None, _gc_id: int | None) -> None:
         if call_id is not None and call_id in self._call_svc.calls:
             sess = self._call_svc.calls[call_id]
             self._call_svc.set_muted(call_id, not sess.is_muted)
             self._call_bar.refresh()
-        elif gc_id is not None and gc_id in self._call_svc.group_calls:
-            sess = self._call_svc.group_calls[gc_id]
-            self._run_async(self._call_svc.set_group_muted(gc_id, not sess.is_muted))
 
-    def _on_call_bar_hangup(self, call_id: int | None, gc_id: int | None) -> None:
+    def _on_call_bar_hangup(self, call_id: int | None, _gc_id: int | None) -> None:
         if call_id is not None:
             self._run_async(self._call_svc.hang_up(call_id))
-        elif gc_id is not None:
-            self._run_async(self._call_svc.leave_group_call(gc_id))
 
     def _on_char_hook(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
@@ -680,11 +669,16 @@ class MainFrame(wx.Frame):
         )
         try:
             if dlg.ShowModal() == wx.ID_OK and dlg.selected_user_ids:
-                cid = window._current_call_id() if window else None
-                if cid in self._call_svc.calls:
-                    self._run_async(self._migrate_to_group_async(cid, dlg.selected_user_ids))
+                for uid in dlg.selected_user_ids:
+                    self._run_async(self._add_person_async(uid))
         finally:
             dlg.Destroy()
+
+    async def _add_person_async(self, user_id: int) -> None:
+        try:
+            await self._call_svc.add_person_to_call(user_id)
+        except Exception as exc:
+            self._bus.publish_soon(SpeechAnnounceRequested(f"Could not add participant: {exc}", True))
 
     def _search_call_users(self, dlg: AddPeopleToCallDialog, query: str) -> None:
         seq = dlg._search_seq
@@ -714,93 +708,41 @@ class MainFrame(wx.Frame):
                 wx.CallAfter(dlg.apply_remote_results, found, seq)
         self._run_async(_run())
 
-    async def _migrate_to_group_async(self, call_id: int, invite_user_ids: list[int]) -> None:
-        try:
-            chat_id, gc_id = await self._call_svc.migrate_call_to_group(call_id, invite_user_ids)
-        except Exception as exc:
-            self._bus.publish_soon(SpeechAnnounceRequested(f"Could not add participant: {exc}", True))
-            return
-        wx.CallAfter(self._finish_call_migration, call_id, chat_id, gc_id)
-
-    def _finish_call_migration(self, call_id: int, chat_id: int, gc_id: int) -> None:
-        dlg = self._call_dialogs.pop(call_id, None)
-        if dlg is not None:
-            dlg._ended = True
-            dlg.Destroy()
-        self._show_group_call_dialog(chat_id, gc_id)
-
     def _start_voice_call(self, chat_id: int, is_private: bool, ctype: dict[str, Any]) -> None:
-        """Start a 1-on-1 audio call, or create/join this chat's voice chat."""
-        calls = self._call_svc.calls.copy()
-        can_add = is_private and len(calls) == 1 and all(
-            c.state == "callStateReady" and c.user_id != ctype.get("user_id")
-            for c in calls.values())
-        if self._dialing or (calls and not can_add) or self._call_svc.group_calls:
+        """Start a 1-on-1 P2P audio call (group voice chats are disabled)."""
+        if not is_private:
             self._bus.publish_soon(
-                SpeechAnnounceRequested("A call is already in progress. End it first.", True)
+                SpeechAnnounceRequested(
+                    "Group voice chats are disabled. Use Add during a 1-on-1 call to merge calls.",
+                    True,
+                )
             )
-            for existing in list(self._call_dialogs.values()) + list(self._group_call_dialogs.values()):
+            return
+        calls = self._call_svc.calls.copy()
+        target_uid = ctype.get("user_id")
+        if self._dialing or any(c.user_id == target_uid for c in calls.values()):
+            self._bus.publish_soon(
+                SpeechAnnounceRequested("A call with this person is already in progress.", True)
+            )
+            for existing in list(self._call_dialogs.values()):
                 if existing:
                     existing.Raise()
                     break
             return
         self._dialing = True
-        if is_private:
-            future = self._run_async(self._call_svc.start_call(int(ctype["user_id"])))
-            future.add_done_callback(lambda f: wx.CallAfter(self._on_voice_chat_ready, chat_id, None, f))
-            return
-        video_chat = self._client.chats.get(chat_id, {}).get("video_chat") or {}
-        gc_id = int(video_chat.get("group_call_id", 0) or 0)
-        if gc_id:
-            coro = self._call_svc.join_group_call(chat_id, gc_id)
-            known_id = gc_id
-        else:
-            coro = self._call_svc.start_group_call(chat_id)
-            known_id = 0
-        fut = self._run_async(coro)
-        if fut is not None:
-            fut.add_done_callback(
-                lambda f, cid=chat_id, g=known_id: wx.CallAfter(
-                    self._on_voice_chat_ready, cid, g, f
-                )
-            )
+        future = self._run_async(self._call_svc.start_call(int(target_uid)))
+        future.add_done_callback(lambda f: wx.CallAfter(self._on_voice_chat_ready, chat_id, None, f))
 
-    def _on_voice_chat_ready(self, chat_id: int, group_call_id: int | None, fut: Any) -> None:
+    def _on_voice_chat_ready(self, _chat_id: int, _group_call_id: int | None, fut: Any) -> None:
         if not self:
             return
         self._dialing = False
         try:
-            result = fut.result()
+            fut.result()
         except Exception as exc:
             message = f"Could not place call. {exc}"
             self._bus.publish_soon(SpeechAnnounceRequested(message, True))
             wx.MessageBox(message, "Call failed", wx.OK | wx.ICON_ERROR, self)
-            return
-        if group_call_id is None:
-            return
-        gc_id = group_call_id or int(result or 0)
-        if gc_id:
-            self._show_group_call_dialog(chat_id, gc_id)
-
-    def _show_group_call_dialog(self, chat_id: int, group_call_id: int) -> None:
-        existing = self._group_call_dialogs.get(group_call_id)
-        if existing is not None and existing:
-            existing.Raise()
-            return
-        previous = wx.Window.FindFocus()
-        dlg = GroupCallDialog(
-            self,
-            chat_id,
-            group_call_id,
-            self._bus,
-            self._call_svc,
-            self._client,
-            self._run_async,
-            on_audio=self._show_audio,
-            on_closed=lambda gid: self._call_closed(self._group_call_dialogs, gid, previous),
-        )
-        self._group_call_dialogs[group_call_id] = dlg
-        dlg.Show()
 
     def _call_closed(self, windows, key, previous):
         window = windows.pop(key, None)

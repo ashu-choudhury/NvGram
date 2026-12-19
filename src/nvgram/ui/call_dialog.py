@@ -249,15 +249,18 @@ class CallDialog(wx.Frame):
         self._mute_btn = wx.Button(panel, label="M&ute")
         self._audio_btn = wx.Button(panel, label="Audio &Settings…")
         self._add_btn = wx.Button(panel, label="&Add…")
+        self._merge_btn = wx.Button(panel, label="&Merge Calls")
         self._hangup_btn = wx.Button(panel, label="&Leave")
         self._on_add = on_add
         self._add_btn.Bind(wx.EVT_BUTTON, lambda e: self.perform_action("add"))
+        self._merge_btn.Bind(wx.EVT_BUTTON, self._on_merge_toggle)
         self._audio_btn.Bind(wx.EVT_BUTTON, self._on_audio_settings)
         for b in (
             self._accept_btn,
             self._mute_btn,
             self._audio_btn,
             self._add_btn,
+            self._merge_btn,
             self._hangup_btn,
         ):
             row.Add(b, 1, wx.RIGHT, 6)
@@ -302,7 +305,10 @@ class CallDialog(wx.Frame):
         minutes, seconds = divmod(session.duration_seconds, 60)
         self._elapsed.SetLabel(f"Duration {minutes:02d}:{seconds:02d}")
         # Another call can put this one on hold or resume it.
-        self._add_btn.Enable(bool(self._on_add) and session.state == "callStateReady" and len(self._calls.calls) == 1)
+        ready_count = sum(1 for c in self._calls.calls.values() if c.state == "callStateReady")
+        self._add_btn.Enable(bool(self._on_add) and session.state == "callStateReady")
+        self._merge_btn.SetLabel("&Split Calls" if self._calls.is_merged else "&Merge Calls")
+        self._merge_btn.Enable(self._calls.is_merged or ready_count >= 2)
         if self._waiting_for_session:
             self._refresh()
 
@@ -401,9 +407,12 @@ class CallDialog(wx.Frame):
         sess = self._calls.calls[cid]
         name = self._client.users.get(sess.user_id, {}).get("first_name", f"User {sess.user_id}")
         held = " (On Hold)" if sess.is_held else ""
+        merged = ""
+        if self._calls.is_merged:
+            merged = f" — Merged {len(self._calls.calls) + 1}-way call"
         status_text = self._format_status(sess)
         self.SetTitle(f"{name} — Audio Call")
-        self._status.SetLabel(f"Audio Call with {name} — {status_text}{held}")
+        self._status.SetLabel(f"Audio Call with {name} — {status_text}{held}{merged}")
         if sess.emojis:
             emojis = " ".join(sess.emojis)
             self._e2ee_btn.SetLabel(f"🔒 {emojis}")
@@ -415,8 +424,11 @@ class CallDialog(wx.Frame):
         self._accept_btn.Show(incoming)
         self._accept_btn.Enable(incoming)
         self._hangup_btn.SetLabel("&Decline" if incoming else "&Leave")
+        ready_count = sum(1 for c in self._calls.calls.values() if c.state == "callStateReady")
         self._add_btn.Show(bool(self._on_add))
-        self._add_btn.Enable(bool(self._on_add) and sess.state == "callStateReady" and len(self._calls.calls) == 1)
+        self._add_btn.Enable(bool(self._on_add) and sess.state == "callStateReady")
+        self._merge_btn.SetLabel("&Split Calls" if self._calls.is_merged else "&Merge Calls")
+        self._merge_btn.Enable(self._calls.is_merged or ready_count >= 2)
         self._mute_btn.Enable(sess.state == "callStateReady")
         self._mute_btn.SetLabel("&Unmute" if sess.is_muted else "M&ute")
         self.Layout()
@@ -471,6 +483,21 @@ class CallDialog(wx.Frame):
     def _refresh_if_open(self) -> None:
         if self:
             self._refresh()
+
+    def _on_merge_toggle(self, _e: wx.CommandEvent) -> None:
+        coro = self._calls.split_calls() if self._calls.is_merged else self._calls.merge_calls()
+        future = self._run_async(coro)
+        if future is not None:
+            future.add_done_callback(lambda f: wx.CallAfter(self._merge_done, f))
+
+    def _merge_done(self, future: Any) -> None:
+        if not self or self._closing:
+            return
+        try:
+            future.result()
+        except Exception as exc:
+            self._bus.publish_soon(SpeechAnnounceRequested(f"Merge failed. {exc}", True))
+        self._refresh()
 
     def _on_hangup(self, _e: wx.CommandEvent) -> None:
         self.Close()

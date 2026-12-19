@@ -9,9 +9,8 @@ import wx
 
 from nvgram.core.event_bus import EventBus
 from nvgram.core.events import CallStateChanged, SpeechAnnounceRequested
-from nvgram.media.call_service import CallSession, GroupCallSession
+from nvgram.media.call_service import CallSession
 from nvgram.ui.call_dialog import CallDialog
-from nvgram.ui.group_call_dialog import GroupCallDialog
 
 
 @pytest.fixture
@@ -22,15 +21,12 @@ def windows():
     calls = Mock()
     calls.list_audio_devices.return_value = ([], [])
     calls.calls = {1: CallSession(1, 42, False, False)}
-    calls.group_calls = {2: GroupCallSession(2, 10)}
+    calls.is_merged = False
     client = SimpleNamespace(users={42: {"first_name": "Alex"}}, chats={})
     dialogs = []
 
-    def create(group=False):
-        if group:
-            dlg = GroupCallDialog(None, 10, 2, bus, calls, client, Mock())
-        else:
-            dlg = CallDialog(None, bus, calls, client, Mock(), call_id=1)
+    def create():
+        dlg = CallDialog(None, bus, calls, client, Mock(), call_id=1)
         dialogs.append(dlg)
         dlg.Show()
         return dlg
@@ -79,42 +75,6 @@ def test_remote_close_does_not_discard_again(windows):
     calls.hang_up.assert_not_called()
 
 
-def test_group_close_leaves_without_ending(windows, monkeypatch):
-    create, calls, _ = windows
-    dialog = create(group=True)
-    monkeypatch.setattr(wx, "MessageBox", lambda *args: wx.NO)
-    dialog._on_end(None)
-    calls.end_group_call.assert_not_called()
-    calls.leave_group_call.assert_not_called()
-    dialog.Close()
-    calls.leave_group_call.assert_called_once_with(2)
-
-
-def test_confirmed_end_does_not_also_leave(windows, monkeypatch):
-    create, calls, _ = windows
-    dialog = create(group=True)
-    monkeypatch.setattr(wx, "MessageBox", lambda *args: wx.YES)
-    dialog._on_end(None)
-    calls.end_group_call.assert_called_once_with(2)
-    calls.leave_group_call.assert_not_called()
-
-
-def test_group_selection_tracks_participant_across_updates(windows):
-    create, calls, _ = windows
-    participants = calls.group_calls[2].participants
-    for key in (1, 2):
-        participants[key] = {"participant_id": {"@type": "messageSenderUser", "user_id": key}}
-    dialog = create(group=True)
-    dialog._list.SetSelection(1)
-    participants[2]["is_speaking"] = True
-    dialog._refresh_participants()
-    assert dialog._list.GetStringSelection() == "User 2 — Speaking"
-    del participants[1]
-    dialog._refresh_participants()
-    assert dialog._list.GetSelection() == 0
-    assert dialog._list.GetStringSelection() == "User 2 — Speaking"
-
-
 def test_main_window_call_history_stars_and_help(tmp_path):
     from concurrent.futures import Future
     from nvgram.services.client_service import ClientService
@@ -129,7 +89,8 @@ def test_main_window_call_history_stars_and_help(tmp_path):
     client = ClientService(bus)
     settings = SettingsService(None, tmp_path)
     calls = Mock()
-    calls.calls, calls.group_calls = {}, {}
+    calls.calls = {}
+    calls.is_merged = False
     calls.noise_levels = (2, 1)
     calls.diagnostics.return_value = "No active call audio."
     chat = Mock()

@@ -212,11 +212,6 @@ async def test_chat_message_secret_settings_and_multicall(tmp_path: Path) -> Non
         await calls.hang_up(c1)
         assert calls.active_call_id == c2
         assert calls.calls[c2].is_held is False
-
-        gc_id = await calls.create_group_call(10, title="Weekly Sync")
-        assert gc_id == 555
-        await calls.leave_group_call(gc_id)
-        assert gc_id not in calls.group_calls
     finally:
         calls.close()
         client.close()
@@ -303,14 +298,6 @@ async def test_core_telegram_services_and_audio_controls(tmp_path: Path) -> None
         await settings.set_username("@ashu")
         await settings.get_blocked_users()
         await settings.toggle_proxy(1, True)
-        # The fake TDLib response has no real ICE transport. Keep media local to this test.
-        from unittest.mock import AsyncMock
-        calls._webrtc = AsyncMock()
-        calls._webrtc.create_call.return_value = '{"ssrc":1234}'
-        calls._apply_audio_devices = AsyncMock()
-        await calls.join_group_call(100, 555)
-        await calls.raise_hand(555)
-        await calls.end_group_call(555)
 
         # AudioService seek & speed + startup-sync/muted suppression
         audio._play_pcm = b"\x00\x01" * 48000 * 10
@@ -415,9 +402,6 @@ async def test_core_telegram_services_and_audio_controls(tmp_path: Path) -> None
             "setUsername",
             "getBlockedMessageSenders",
             "enableProxy",
-            "joinVideoChat",
-            "toggleGroupCallParticipantIsHandRaised",
-            "endGroupCall",
         ):
             assert expected in sent_types
     finally:

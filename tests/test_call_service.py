@@ -238,12 +238,18 @@ class _Harness:
     async def publish(self, update_type: str, **data: Any) -> None:
         await self.bus.publish(TDLibUpdateEvent(update_type=update_type, data=data))
 
-    async def call_ready(self, call_id: int = CALL_ID, *, is_outgoing: bool = True) -> None:
+    async def call_ready(
+        self,
+        call_id: int = CALL_ID,
+        *,
+        user_id: int = PEER_USER_ID,
+        is_outgoing: bool = True,
+    ) -> None:
         await self.publish(
             "updateCall",
             call={
                 "id": call_id,
-                "user_id": PEER_USER_ID,
+                "user_id": user_id,
                 "is_outgoing": is_outgoing,
                 "is_video": False,
                 "state": {
@@ -281,7 +287,7 @@ class _Harness:
                     "encryption_key": base64.b64encode(ENCRYPTION_KEY).decode(),
                     "emojis": ["🐱", "🐶"],
                     "allow_p2p": True,
-                    "is_group_call_supported": False,
+                    "is_group_call_supported": True,
                     "custom_parameters": '{"custom":true}',
                 },
             },
@@ -530,81 +536,109 @@ async def test_set_muted_from_the_ui_thread_reaches_ntgcalls(harness: _Harness) 
 
 
 # --------------------------------------------------------------------------- #
-# Group voice chats
+# Host-bridged 3-way+ merged P2P calls
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.asyncio
-async def test_create_group_call_reads_group_call_id(harness: _Harness) -> None:
-    gc_id = await harness.svc.create_group_call(GROUP_CHAT_ID, title="Weekly Sync")
+def test_conference_mixer_mix_minus_and_chime() -> None:
+    from array import array
+    from nvgram.media.call_mixer import JOIN_CHIME_FRAMES, ConferenceMixer, mix_pcm16
 
-    assert gc_id == GROUP_CALL_ID
-    req = harness.transport.only("createVideoChat")
-    assert req["chat_id"] == GROUP_CHAT_ID
-    assert req["title"] == "Weekly Sync"
-    assert req["start_date"] == 0
-    assert req["is_rtmp_stream"] is False
-    assert GROUP_CALL_ID in harness.svc.group_calls
+    def frame(value: int) -> bytes:
+        return array("h", [value] * 480).tobytes()
 
+    # Clipping sanity
+    clipped = array("h", mix_pcm16([frame(25000), frame(25000)]))
+    assert clipped[0] == 32767
+    clipped_neg = array("h", mix_pcm16([frame(-25000), frame(-25000)]))
+    assert clipped_neg[0] == -32768
 
-@pytest.mark.asyncio
-async def test_join_group_call_uses_join_video_chat(harness: _Harness) -> None:
-    await harness.svc.join_group_call(GROUP_CHAT_ID, GROUP_CALL_ID)
+    mixer = ConferenceMixer()
+    mixer.set_legs([10, 20])
+    mixer.push_remote(10, frame(1000))
+    mixer.push_remote(20, frame(2000))
 
-    req = harness.transport.only("joinVideoChat")
-    assert req["group_call_id"] == GROUP_CALL_ID
-    # None joins as the current user, which avoids a getMe round trip.
-    assert req["participant_id"] is None
-    assert req["invite_hash"] == ""
-    params = req["join_parameters"]
-    assert params["@type"] == "groupCallJoinParameters"
-    assert params["is_muted"] is True
-    assert params["is_my_video_enabled"] is False
-    # audio_source_id must be the SSRC ntgcalls put in the payload.
-    assert params["audio_source_id"] == 257735490
-    assert json.loads(params["payload"])["ssrc"] == 257735490
+    # Peer 10 gets mic (500) + peer 20 (2000) = 2500 (no echo of peer 10!)
+    out_10 = array("h", mixer.mix_outgoing(10, frame(500)))
+    assert out_10[0] == 2500
+    # Peer 20 gets mic (500) + peer 10 (1000) = 1500 (no echo of peer 20!)
+    out_20 = array("h", mixer.mix_outgoing(20, frame(500)))
+    assert out_20[0] == 1500
+    # Host speaker gets peer 10 (1000) + peer 20 (2000) = 3000
+    spk = array("h", mixer.mix_speaker())
+    assert spk[0] == 3000
 
-    assert harness.webrtc.args_of("create_call") == [(GROUP_CHAT_ID,)]
-    assert harness.webrtc.args_of("connect") == [
-        (GROUP_CHAT_ID, '{"transport":{"ufrag":"peer"}}', False)
-    ]
-    # Microphone is attached to the chat before the join handshake completes.
-    modes = [args[1] for args in harness.webrtc.args_of("set_stream_sources")]
-    assert "CAPTURE" in modes
+    # Chime is mixed into both legs and speaker
+    mixer.queue_chime(JOIN_CHIME_FRAMES, include_speaker=True)
+    assert len(mixer._chime_queues[10]) == len(JOIN_CHIME_FRAMES)
+    assert len(mixer._chime_queues[20]) == len(JOIN_CHIME_FRAMES)
+    assert len(mixer._speaker_chime) == len(JOIN_CHIME_FRAMES)
 
 
 @pytest.mark.asyncio
-async def test_group_call_mute_targets_own_participant(harness: _Harness) -> None:
-    await harness.svc.join_group_call(GROUP_CHAT_ID, GROUP_CALL_ID)
-    await harness.svc.toggle_group_call_mute(GROUP_CALL_ID, False)
+async def test_merge_split_and_hangup_lifecycle(harness: _Harness) -> None:
+    svc = harness.svc
+    c1 = await svc.start_call(PEER_USER_ID)
+    await harness.call_ready(call_id=c1, user_id=PEER_USER_ID)
+    c2 = await svc.add_person_to_call(1000)
+    await harness.call_ready(call_id=c2, user_id=1000)
+    assert svc.calls[c1].is_held is True
 
-    req = harness.transport.only("toggleGroupCallParticipantIsMuted")
-    assert req["group_call_id"] == GROUP_CALL_ID
-    assert req["participant_id"] == {"@type": "messageSenderUser", "user_id": MY_USER_ID}
-    assert req["is_muted"] is False
-    assert ("unmute", (GROUP_CHAT_ID,)) in harness.webrtc.ops
-    assert harness.svc.group_calls[GROUP_CALL_ID].is_muted is False
+    # Merge requires 2 ready calls and unholds both into mix-minus bridge
+    count = await svc.merge_calls()
+    assert count == 2
+    assert svc.is_merged is True
+    assert svc.calls[c1].is_held is False
+    assert svc.calls[c2].is_held is False
+    assert any("merged 2 calls" in a.lower() for a in harness.announcements)
+
+    # Muting while merged mutes every active leg
+    svc.set_muted(c1, True)
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert svc.calls[c1].is_muted is True
+    assert svc.calls[c2].is_muted is True
+
+    # Split keeps active call live and holds the other
+    await svc.split_calls()
+    assert svc.is_merged is False
+    assert svc.calls[c2].is_held is False
+    assert svc.calls[c1].is_held is True
+
+    # Re-merge and hang up one leg -> drops back to 1-on-1 cleanly
+    await svc.merge_calls()
+    await svc.hang_up(c1)
+    assert svc.is_merged is False
+    assert c2 in svc.calls
+    assert any("back to a 1-on-1 call" in a.lower() for a in harness.announcements)
 
 
 @pytest.mark.asyncio
-async def test_raise_hand_includes_participant(harness: _Harness) -> None:
-    await harness.svc.join_group_call(GROUP_CHAT_ID, GROUP_CALL_ID)
-    await harness.svc.raise_hand(GROUP_CALL_ID)
-
-    req = harness.transport.only("toggleGroupCallParticipantIsHandRaised")
-    assert req["group_call_id"] == GROUP_CALL_ID
-    assert req["participant_id"] == {"@type": "messageSenderUser", "user_id": MY_USER_ID}
-    assert req["is_hand_raised"] is True
+async def test_merge_requires_two_connected_calls(harness: _Harness) -> None:
+    svc = harness.svc
+    c1 = await svc.start_call(PEER_USER_ID)
+    await harness.call_ready(call_id=c1, user_id=PEER_USER_ID)
+    with pytest.raises(ValueError, match="two connected calls"):
+        await svc.merge_calls()
+    assert svc.is_merged is False
 
 
 @pytest.mark.asyncio
-async def test_leave_group_call_tears_down_media(harness: _Harness) -> None:
-    await harness.svc.join_group_call(GROUP_CHAT_ID, GROUP_CALL_ID)
-    await harness.svc.leave_group_call(GROUP_CALL_ID)
+async def test_three_leg_merge_keeps_remaining_two_merged_on_hangup(harness: _Harness) -> None:
+    svc = harness.svc
+    c1 = await svc.start_call(PEER_USER_ID)
+    await harness.call_ready(call_id=c1, user_id=PEER_USER_ID)
+    c2 = await svc.add_person_to_call(1000)
+    await harness.call_ready(call_id=c2, user_id=1000)
+    await svc.merge_calls()
+    c3 = await svc.add_person_to_call(1001)
+    await harness.call_ready(call_id=c3, user_id=1001)
+    assert svc.is_merged is True
+    assert any("new participant joined" in a.lower() for a in harness.announcements)
 
-    assert harness.transport.only("leaveGroupCall")["group_call_id"] == GROUP_CALL_ID
-    assert ("stop", (GROUP_CHAT_ID,)) in harness.webrtc.ops
-    assert GROUP_CALL_ID not in harness.svc.group_calls
+    await svc.hang_up(c3)
+    assert svc.is_merged is True
+    assert any("participant left" in a.lower() for a in harness.announcements)
 
 
 @pytest.mark.asyncio
@@ -691,47 +725,18 @@ async def test_external_pcm_and_simultaneous_speakers(harness, monkeypatch):
     play(output, 480, None, None)
     assert not any(output)
     receive(-500)
-    for expected in (2000, -500):
+    for expected in (4000, -500):
         play(output, 480, None, None)
         assert array("h", output) == array("h", [expected] * 480)
 
 
 @pytest.mark.asyncio
-async def test_hold_preserves_mute_and_unjoined_groups_do_not_block_calls(harness):
-    from nvgram.core.events import GroupCallUpdated
-
-    await harness.bus.publish(GroupCallUpdated(555, {"chat_id": 10}))
-    assert not harness.svc.group_calls
+async def test_hold_preserves_mute(harness):
     cid = await harness.svc.start_call(PEER_USER_ID)
     harness.svc.set_muted(cid, True)
     await harness.svc.hold_call(cid)
     await harness.svc.switch_call(cid)
     assert harness.svc.calls[cid].is_muted
-
-
-@pytest.mark.asyncio
-async def test_failed_group_connection_releases_session(harness):
-    _FakeWebRTC.fail_on = "connect"
-    with pytest.raises(RuntimeError):
-        await harness.svc.join_group_call(GROUP_CHAT_ID, GROUP_CALL_ID)
-    assert not harness.svc.group_calls
-    assert "stop" in harness.webrtc.names()
-    assert harness.transport.only("leaveGroupCall")["group_call_id"] == GROUP_CALL_ID
-
-
-@pytest.mark.asyncio
-async def test_rejected_group_exit_still_stops_local_audio(harness):
-    from nvgram.core.tdlib_gateway import TDLibError
-
-    await harness.svc.join_group_call(GROUP_CHAT_ID, GROUP_CALL_ID)
-    harness.transport.overrides["endGroupCall"] = {
-        "@type": "error", "code": 403, "message": "CHAT_ADMIN_REQUIRED"
-    }
-    with pytest.raises(TDLibError):
-        await harness.svc.end_group_call(GROUP_CALL_ID)
-    assert GROUP_CALL_ID not in harness.svc.group_calls
-    assert ("stop", (GROUP_CHAT_ID,)) in harness.webrtc.ops
-    assert any("Local audio stopped" in text for text in harness.announcements)
 
 
 @pytest.mark.asyncio
@@ -743,20 +748,6 @@ async def test_late_ready_after_close_does_not_reopen_microphone(harness):
     assert CALL_ID not in harness.svc.calls
     assert "create_p2p_call" not in harness.webrtc.names()
     assert harness.transport.only("discardCall")["call_id"] == CALL_ID
-
-
-@pytest.mark.asyncio
-async def test_group_unmute_denial_preserves_local_mute(harness):
-    from nvgram.core.tdlib_gateway import TDLibError
-
-    await harness.svc.join_group_call(GROUP_CHAT_ID, GROUP_CALL_ID)
-    harness.transport.overrides["toggleGroupCallParticipantIsMuted"] = {
-        "@type": "error", "code": 403, "message": "CHAT_ADMIN_REQUIRED"
-    }
-    with pytest.raises(TDLibError):
-        await harness.svc.toggle_group_call_mute(GROUP_CALL_ID, False)
-    assert harness.svc.group_calls[GROUP_CALL_ID].is_muted
-    assert "unmute" not in harness.webrtc.names()
 
 
 @pytest.mark.asyncio
@@ -775,7 +766,7 @@ async def test_failed_handoff_restores_muted_call(harness, operation):
     first = await svc.start_call(PEER_USER_ID)
     await harness.call_ready(call_id=first)
     svc.set_muted(first, True)
-    harness.transport.overrides[operation] = {"@type":"error","code":403,"message":"DENIED"}
+    harness.transport.overrides[operation] = {"@type": "error", "code": 403, "message": "DENIED"}
     with pytest.raises(TDLibError):
         if operation == "createCall":
             await svc.start_call(1000)
@@ -783,59 +774,3 @@ async def test_failed_handoff_restores_muted_call(harness, operation):
             await svc.accept_call(999)
     assert svc.active_call_id == first and not svc.calls[first].is_held
     assert svc.calls[first].is_muted
-
-
-@pytest.mark.asyncio
-async def test_group_invite_and_volume(harness):
-    from array import array
-
-    svc = harness.svc
-    await svc.join_group_call(GROUP_CHAT_ID, GROUP_CALL_ID)
-    await svc.invite_voice_chat(GROUP_CALL_ID, 42)
-    assert harness.transport.only("inviteVideoChatParticipants")["user_ids"] == [42]
-    session = svc.group_calls[GROUP_CALL_ID]
-    svc._handle_group_call_participant({"group_call_id": GROUP_CALL_ID, "participant": {
-        "participant_id":{"@type":"messageSenderUser","user_id":42}, "audio_source_id":-1, "order":"1"}})
-    await svc.set_participant_volume(GROUP_CALL_ID, next(iter(session.participants)), 200)
-    io = call_service_mod._AudioIO(mic_queue=asyncio.Queue(), group=session)
-    svc._audio_io[GROUP_CHAT_ID] = io
-    frame = SimpleNamespace(ssrc=0xffffffff, data=array("h",[20000,-20000]).tobytes())
-    svc._on_webrtc_frames(GROUP_CHAT_ID, "PLAYBACK", "MIC", [frame])
-    assert array("h",io.play_buf).tolist() == [32767,-32768]
-
-
-@pytest.mark.asyncio
-async def test_standalone_group_call_migration_passes_invite_link_and_uses_get_group_call(harness):
-    svc = harness.svc
-    cid = await svc.start_call(PEER_USER_ID)
-    await harness.call_ready(call_id=cid)
-
-    harness.transport.overrides["createGroupCall"] = {
-        "@type": "groupCallInfo",
-        "group_call_id": 777,
-        "join_payload": '{"transport":{}}',
-    }
-    harness.transport.overrides["getGroupCall"] = {
-        "@type": "groupCall",
-        "id": 777,
-        "invite_link": "https://t.me/+GroupCallInvite123",
-    }
-
-    local_key, gc_id = await svc.migrate_call_to_group(cid, [999])
-    assert gc_id == 777
-    assert svc.group_calls[gc_id].is_standalone is True
-
-    # discardCall must carry the group call invite_link so official Telegram upgrades seamlessly
-    discard_req = harness.transport.only("discardCall")
-    assert discard_req["call_id"] == cid
-    assert discard_req["invite_link"] == "https://t.me/+GroupCallInvite123"
-
-    # Subsequent get_group_call_invite_link and invite_voice_chat must work on standalone calls
-    assert await svc.get_group_call_invite_link(gc_id) == "https://t.me/+GroupCallInvite123"
-    await svc.invite_voice_chat(gc_id, 1001)
-    invited_uids = [
-        r["user_id"]
-        for r in harness.transport.sent
-        if r.get("@type") == "inviteGroupCallParticipant"
-    ]
-    assert invited_uids == [PEER_USER_ID, 999, 1001]
