@@ -1,8 +1,9 @@
 [project]
 name = "nvgram"
-version = "2.0.3"
+version = "2.0.4"
 description = "Universal, futuristic, accessibility-first Telegram desktop client powered by TDLib, wxPython, and ntgcalls."
 readme = "README.md"
+license = "MIT"
 authors = [
     { name = "ashu-choudhury", email = "me@ashuchoudhury.in" }
 ]

@@ -16,6 +16,48 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+def _ensure_portaudio_find_library() -> None:
+    """Fallback for ctypes.util.find_library('portaudio') in stripped runtimes."""
+    import ctypes.util
+    import os
+    import sys
+    from pathlib import Path
+
+    if ctypes.util.find_library("portaudio") is not None:
+        return
+
+    search_dirs: list[Path] = []
+    if meipass := getattr(sys, "_MEIPASS", None):
+        search_dirs.append(Path(meipass))
+    for entry in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep):
+        if entry:
+            search_dirs.append(Path(entry))
+
+    found: str | None = None
+    for directory in search_dirs:
+        for candidate in ("libportaudio.so.2", "libportaudio.so"):
+            path = directory / candidate
+            if path.is_file():
+                found = str(path)
+                break
+        if found is not None:
+            break
+
+    if found is None:
+        return
+
+    orig_find_library = ctypes.util.find_library
+
+    def _find_library_with_portaudio(name: str) -> str | None:
+        result = orig_find_library(name)
+        if result is None and name == "portaudio":
+            return found
+        return result
+
+    ctypes.util.find_library = _find_library_with_portaudio
+
+
+_ensure_portaudio_find_library()
 import sounddevice as sd
 
 from nvgram.core.event_bus import EventBus

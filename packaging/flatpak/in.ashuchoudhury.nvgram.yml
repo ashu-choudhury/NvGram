@@ -1,6 +1,6 @@
 id: in.ashuchoudhury.nvgram
 runtime: org.gnome.Platform
-runtime-version: '50'
+runtime-version: '51'
 sdk: org.gnome.Sdk
 command: nvgram
 finish-args:
@@ -85,7 +85,5 @@ modules:
         url: https://files.pythonhosted.org/packages/c4/96/99f5184985141c2b024bfa61335e9142ae444555224f303186e59b7bb438/pyinstaller-6.22.3-py3-none-manylinux2014_aarch64.whl
         sha256: 312da84b4b31ab9750066a823734c11b7c68757fdd67c9f038bf19c330a954e4
         dest-filename: pyinstaller-6.22.3-py3-none-manylinux2014_aarch64.whl
-      - type: git
-        url: https://github.com/ashu-choudhury/NvGram.git
-        tag: v2.0.3
-        commit: 84debd741604c8e569678b4ffc4d24e0d669d6c2
+      - type: dir
+        path: ../..
