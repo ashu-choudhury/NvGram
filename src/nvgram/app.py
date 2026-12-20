@@ -10,6 +10,7 @@ from typing import Any
 
 import wx
 
+from nvgram.a11y.gtk_list import install_global_gtk_list_a11y
 from nvgram.a11y.speech import SpeechService
 from nvgram.core.credentials import CredentialStore
 from nvgram.core.event_bus import EventBus
@@ -45,6 +46,7 @@ class NVGramApp:
         logging.getLogger("nvgram.media").setLevel(logging.DEBUG)
         self._register_protocol_only, self._pending_urls = extract_urls_from_argv(argv)
         self.wx_app = wx.App(False)
+        install_global_gtk_list_a11y()
         self.bus = EventBus(ui_dispatcher=wx.CallAfter)
         self.creds = CredentialStore()
         self._bridge = SingleInstanceBridge(data_dir=self.creds.data_dir)

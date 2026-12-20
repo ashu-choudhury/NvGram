@@ -1,0 +1,254 @@
+"""Global GTK3 ATK monkey-patch exposing wx list widgets as AT-SPI 'list' + 'list item'.
+
+Installed once at startup via ``install_global_gtk_list_a11y()``. Automatically
+covers every existing and future ``DataViewCtrl``, ``ListBox``, and
+``CheckListBox`` on Linux without modifying system/Flatpak wxWidgets binaries.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import sys
+import weakref
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+_libs: tuple[Any, Any, Any, int, int, int] | None = None
+_libs_failed = False
+_installed = False
+_model_views: weakref.WeakKeyDictionary[Any, weakref.WeakSet[Any]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _load_atk_libs() -> tuple[Any, Any, Any, int, int, int] | None:
+    global _libs, _libs_failed
+    if _libs is not None:
+        return _libs
+    if _libs_failed or not sys.platform.startswith("linux"):
+        return None
+    try:
+        gobj = ctypes.CDLL("libgobject-2.0.so.0")
+        gtk = ctypes.CDLL("libgtk-3.so.0")
+        atk = ctypes.CDLL("libatk-1.0.so.0")
+
+        gobj.g_type_name_from_instance.restype = ctypes.c_char_p
+        gobj.g_type_name_from_instance.argtypes = [ctypes.c_void_p]
+        gobj.g_object_unref.argtypes = [ctypes.c_void_p]
+        gtk.gtk_bin_get_child.restype = ctypes.c_void_p
+        gtk.gtk_bin_get_child.argtypes = [ctypes.c_void_p]
+        gtk.gtk_widget_get_accessible.restype = ctypes.c_void_p
+        gtk.gtk_widget_get_accessible.argtypes = [ctypes.c_void_p]
+        atk.atk_object_set_name.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        atk.atk_object_set_role.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        atk.atk_object_get_role.restype = ctypes.c_int
+        atk.atk_object_get_role.argtypes = [ctypes.c_void_p]
+        atk.atk_role_for_name.restype = ctypes.c_int
+        atk.atk_role_for_name.argtypes = [ctypes.c_char_p]
+        atk.atk_object_get_n_accessible_children.restype = ctypes.c_int
+        atk.atk_object_get_n_accessible_children.argtypes = [ctypes.c_void_p]
+        atk.atk_object_ref_accessible_child.restype = ctypes.c_void_p
+        atk.atk_object_ref_accessible_child.argtypes = [ctypes.c_void_p, ctypes.c_int]
+
+        role_list = int(atk.atk_role_for_name(b"list"))
+        role_list_item = int(atk.atk_role_for_name(b"list item"))
+        role_table_cell = int(atk.atk_role_for_name(b"table cell"))
+
+        _libs = (gobj, gtk, atk, role_list, role_list_item, role_table_cell)
+        return _libs
+    except Exception:
+        _libs_failed = True
+        logger.debug("Could not load GTK/ATK libraries for list role override", exc_info=True)
+        return None
+
+
+def _relabel_cells_to_list_items(
+    gobj: Any,
+    atk: Any,
+    acc: int,
+    role_list_item: int,
+    role_table_cell: int,
+    around_row: int | None = None,
+) -> None:
+    """Convert visible/nearby ATK_ROLE_TABLE_CELL children into ATK_ROLE_LIST_ITEM."""
+    if not role_list_item or not role_table_cell:
+        return
+    n = int(atk.atk_object_get_n_accessible_children(acc))
+    if n <= 0:
+        return
+    if n <= 300:
+        indices = range(n)
+    else:
+        idx_set: set[int] = set(range(min(n, 30)))
+        idx_set.update(range(max(0, n - 30), n))
+        if around_row is not None and 0 <= around_row < n:
+            idx_set.update(range(max(0, around_row - 50), min(n, around_row + 50)))
+        indices = sorted(idx_set)
+
+    for i in indices:
+        ch = atk.atk_object_ref_accessible_child(acc, i)
+        if not ch:
+            continue
+        try:
+            if atk.atk_object_get_role(ch) == role_table_cell:
+                atk.atk_object_set_role(ch, role_list_item)
+        finally:
+            gobj.g_object_unref(ch)
+
+
+def apply_gtk_list_a11y(
+    ctrl: Any, name: str | None = None, *, around_row: int | None = None
+) -> bool:
+    """Lock a wxGTK3 DataViewCtrl / ListBox / CheckListBox inner GtkTreeView to 'list' + 'list item'."""
+    if not hasattr(ctrl, "GetGtkWidget"):
+        return False
+    libs = _load_atk_libs()
+    if libs is None:
+        return False
+    gobj, gtk, atk, role_list, role_list_item, role_table_cell = libs
+    try:
+        sw_ptr = ctrl.GetGtkWidget()
+        if not sw_ptr:
+            return False
+        target = int(sw_ptr)
+        tname = gobj.g_type_name_from_instance(target)
+        if tname == b"GtkScrolledWindow":
+            child = gtk.gtk_bin_get_child(target)
+            if child:
+                target = int(child)
+                tname = gobj.g_type_name_from_instance(target)
+        if not tname or b"TreeView" not in tname:
+            return False
+        acc = gtk.gtk_widget_get_accessible(target)
+        if not acc:
+            return False
+        if name is None and hasattr(ctrl, "GetName"):
+            name = ctrl.GetName()
+        if name:
+            atk.atk_object_set_name(acc, name.encode("utf-8"))
+        if role_list:
+            atk.atk_object_set_role(acc, role_list)
+        if around_row is None and hasattr(ctrl, "get_selected_index"):
+            try:
+                sel = ctrl.get_selected_index()
+                if isinstance(sel, int) and sel >= 0:
+                    around_row = sel
+            except Exception:
+                pass
+        _relabel_cells_to_list_items(
+            gobj, atk, int(acc), role_list_item, role_table_cell, around_row=around_row
+        )
+        return True
+    except Exception:
+        logger.debug("Failed to apply ATK list role on %s", name, exc_info=True)
+        return False
+
+
+def _attach_list_a11y_hooks(ctrl: Any) -> None:
+    if getattr(ctrl, "_nvgram_list_a11y_bound", False):
+        return
+    ctrl._nvgram_list_a11y_bound = True
+    try:
+        import wx
+        import wx.dataview as dv
+
+        def _on_show(event: wx.ShowEvent) -> None:
+            if event.IsShown() and ctrl:
+                apply_gtk_list_a11y(ctrl)
+            event.Skip()
+
+        def _on_sel(event: Any) -> None:
+            if ctrl:
+                apply_gtk_list_a11y(ctrl)
+            event.Skip()
+
+        ctrl.Bind(wx.EVT_SHOW, _on_show)
+        if isinstance(ctrl, dv.DataViewCtrl):
+            ctrl.Bind(dv.EVT_DATAVIEW_SELECTION_CHANGED, _on_sel)
+        else:
+            ctrl.Bind(wx.EVT_LISTBOX, _on_sel)
+        wx.CallAfter(lambda: ctrl and apply_gtk_list_a11y(ctrl))
+    except Exception:
+        pass
+
+
+def _refresh_model_views(model: Any) -> None:
+    views = _model_views.get(model)
+    if not views:
+        return
+    for ctrl in list(views):
+        if ctrl:
+            apply_gtk_list_a11y(ctrl)
+
+
+def install_global_gtk_list_a11y() -> None:
+    """Patch wx DataViewCtrl, DataViewVirtualListModel, ListBox, and CheckListBox globally on Linux."""
+    global _installed
+    if _installed or not sys.platform.startswith("linux"):
+        return
+    _installed = True
+    try:
+        import wx
+        import wx.dataview as dv
+
+        for cls in (dv.DataViewCtrl, wx.ListBox, wx.CheckListBox):
+            orig_init = cls.__init__
+            orig_set_name = cls.SetName
+
+            def _make_init(orig: Any) -> Any:
+                def _wrapped_init(self: Any, *args: Any, **kwargs: Any) -> None:
+                    orig(self, *args, **kwargs)
+                    apply_gtk_list_a11y(self)
+                    _attach_list_a11y_hooks(self)
+
+                return _wrapped_init
+
+            def _make_set_name(orig: Any) -> Any:
+                def _wrapped_set_name(self: Any, name: str) -> None:
+                    orig(self, name)
+                    apply_gtk_list_a11y(self, name)
+
+                return _wrapped_set_name
+
+            cls.__init__ = _make_init(orig_init)
+            cls.SetName = _make_set_name(orig_set_name)
+
+        orig_assoc = dv.DataViewCtrl.AssociateModel
+
+        def _wrapped_assoc(self: Any, model: Any) -> Any:
+            res = orig_assoc(self, model)
+            if model is not None:
+                try:
+                    views = _model_views.setdefault(model, weakref.WeakSet())
+                    views.add(self)
+                except TypeError:
+                    pass
+            apply_gtk_list_a11y(self)
+            _attach_list_a11y_hooks(self)
+            return res
+
+        dv.DataViewCtrl.AssociateModel = _wrapped_assoc
+
+        orig_append_text = dv.DataViewCtrl.AppendTextColumn
+
+        def _wrapped_append_text(self: Any, label: str, *args: Any, **kwargs: Any) -> Any:
+            if self.HasFlag(dv.DV_NO_HEADER):
+                label = ""
+            col = orig_append_text(self, label, *args, **kwargs)
+            apply_gtk_list_a11y(self)
+            return col
+
+        dv.DataViewCtrl.AppendTextColumn = _wrapped_append_text
+
+        orig_reset = dv.DataViewVirtualListModel.Reset
+
+        def _wrapped_reset(self: Any, new_size: int) -> Any:
+            res = orig_reset(self, new_size)
+            _refresh_model_views(self)
+            return res
+
+        dv.DataViewVirtualListModel.Reset = _wrapped_reset
+    except Exception:
+        logger.debug("Could not install global GTK list role patch", exc_info=True)
