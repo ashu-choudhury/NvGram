@@ -145,6 +145,44 @@ class MessageService:
             "input_message_content": {"@type": "inputMessageDice", "emoji": emoji, "clear_draft": False}
         })
 
+    @staticmethod
+    def _wrap_media_content(
+        media_kind: str, input_file: dict[str, Any], caption: str = ""
+    ) -> dict[str, Any]:
+        """Build TDLib InputMessageContent with the required nested input* wrapper."""
+        cap_obj = {"@type": "formattedText", "text": caption}
+        match media_kind:
+            case "photo":
+                return {
+                    "@type": "inputMessagePhoto",
+                    "photo": {"@type": "inputPhoto", "photo": input_file},
+                    "caption": cap_obj,
+                }
+            case "video":
+                return {
+                    "@type": "inputMessageVideo",
+                    "video": {"@type": "inputVideo", "video": input_file},
+                    "caption": cap_obj,
+                }
+            case "audio":
+                return {
+                    "@type": "inputMessageAudio",
+                    "audio": {"@type": "inputAudio", "audio": input_file},
+                    "caption": cap_obj,
+                }
+            case "animation":
+                return {
+                    "@type": "inputMessageAnimation",
+                    "animation": {"@type": "inputAnimation", "animation": input_file},
+                    "caption": cap_obj,
+                }
+            case _:
+                return {
+                    "@type": "inputMessageDocument",
+                    "document": {"@type": "inputDocument", "document": input_file},
+                    "caption": cap_obj,
+                }
+
     async def _send_media_file(
         self,
         chat_id: int,
@@ -161,33 +199,7 @@ class MessageService:
         if not path_obj.is_file():
             raise FileNotFoundError(f"File not found: {path_obj}")
         input_file = {"@type": "inputFileLocal", "path": str(path_obj)}
-        cap_obj = {"@type": "formattedText", "text": caption}
-
-        match media_kind:
-            case "photo":
-                content: dict[str, Any] = {
-                    "@type": "inputMessagePhoto",
-                    "photo": input_file,
-                    "caption": cap_obj,
-                }
-            case "video":
-                content = {
-                    "@type": "inputMessageVideo",
-                    "video": input_file,
-                    "caption": cap_obj,
-                }
-            case "audio":
-                content = {
-                    "@type": "inputMessageAudio",
-                    "audio": input_file,
-                    "caption": cap_obj,
-                }
-            case _:
-                content = {
-                    "@type": "inputMessageDocument",
-                    "document": input_file,
-                    "caption": cap_obj,
-                }
+        content = self._wrap_media_content(media_kind, input_file, caption)
 
         payload: dict[str, Any] = {
             "@type": "sendMessage",
@@ -233,23 +245,11 @@ class MessageService:
             if not path_obj.is_file():
                 raise FileNotFoundError(f"File not found: {path_obj}")
             input_file = {"@type": "inputFileLocal", "path": str(path_obj)}
-            cap_obj = {"@type": "formattedText", "text": caption if idx == 0 else ""}
-            if media_kind == "photo":
-                contents.append(
-                    {"@type": "inputMessagePhoto", "photo": input_file, "caption": cap_obj}
+            contents.append(
+                self._wrap_media_content(
+                    media_kind, input_file, caption if idx == 0 else ""
                 )
-            elif media_kind == "video":
-                contents.append(
-                    {"@type": "inputMessageVideo", "video": input_file, "caption": cap_obj}
-                )
-            elif media_kind == "audio":
-                contents.append(
-                    {"@type": "inputMessageAudio", "audio": input_file, "caption": cap_obj}
-                )
-            else:
-                contents.append(
-                    {"@type": "inputMessageDocument", "document": input_file, "caption": cap_obj}
-                )
+            )
         payload: dict[str, Any] = {
             "@type": "sendMessageAlbum",
             "chat_id": chat_id,
@@ -757,11 +757,9 @@ class MessageService:
             "@type": "sendMessage",
             "chat_id": chat_id,
             "topic_id": self._topic(message_thread_id),
-            "input_message_content": {
-                "@type": "inputMessageAnimation",
-                "animation": anim_file,
-                "caption": {"@type": "formattedText", "text": caption},
-            },
+            "input_message_content": self._wrap_media_content(
+                "animation", anim_file, caption
+            ),
         }
         if reply_to_message_id:
             payload["reply_to"] = {
