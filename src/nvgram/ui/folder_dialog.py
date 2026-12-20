@@ -41,8 +41,8 @@ class FolderManagerDialog(wx.Dialog):
         root.Add(self._list, 1, wx.ALL | wx.EXPAND, 10)
 
         row = wx.BoxSizer(wx.HORIZONTAL)
-        new_btn = wx.Button(self, label="&New Folder...")
-        del_btn = wx.Button(self, label="&Delete Selected")
+        new_btn = wx.Button(self, label="New Folder...")
+        del_btn = wx.Button(self, label="Delete Selected")
         close_btn = wx.Button(self, wx.ID_CLOSE, "&Close")
         row.Add(new_btn, 0, wx.RIGHT, 8)
         row.Add(del_btn, 0)

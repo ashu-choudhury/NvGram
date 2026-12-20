@@ -23,8 +23,8 @@ class StarredDialog(wx.Dialog):
         )
         root.Add(self.preview, 0, wx.ALL | wx.EXPAND, 8)
         buttons = wx.BoxSizer(wx.HORIZONTAL)
-        self.open_button = wx.Button(self, label="&Open message")
-        self.remove = wx.Button(self, label="&Remove star")
+        self.open_button = wx.Button(self, label="Open message")
+        self.remove = wx.Button(self, label="Remove star")
         for button in (self.open_button, self.remove, wx.Button(self, wx.ID_CANCEL, "Close")):
             buttons.Add(button, 0, wx.ALL, 6)
         root.Add(buttons)

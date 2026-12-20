@@ -32,7 +32,7 @@ class Transfers(wx.Frame):
         self.list.Bind(wx.EVT_LISTBOX, self.select)
         box.Add(self.list,1,wx.ALL|wx.EXPAND,10)
         row = wx.BoxSizer(wx.HORIZONTAL)
-        self.action = wx.Button(panel,label="&Pause")
+        self.action = wx.Button(panel,label="Pause")
         self.action.Bind(wx.EVT_BUTTON,self.toggle)
         row.Add(self.action,0,wx.RIGHT,6)
         for name,callback in (("&Read progress",self.read),("Clear &completed",self.clear),("&Close",lambda e:self.Close())):
@@ -73,7 +73,7 @@ class Transfers(wx.Frame):
         fid = self.current()
         p = self.entries.get(fid)
         self.action.Enable(bool(p and not p.is_downloading_completed and fid not in self.pending))
-        self.action.SetLabel("&Pause" if p and p.is_downloading_active else "&Resume")
+        self.action.SetLabel("Pause" if p and p.is_downloading_active else "&Resume")
 
     def read(self,event):
         text = self.list.GetStringSelection() or "No downloads."

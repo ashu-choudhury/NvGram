@@ -47,7 +47,7 @@ class AddPeopleToCallDialog(wx.Dialog):
         btns = wx.BoxSizer(wx.HORIZONTAL)
         self._add_btn = wx.Button(self, wx.ID_OK, label="Select people to add")
         self._add_btn.Disable()
-        cancel_btn = wx.Button(self, wx.ID_CANCEL, label="&Cancel")
+        cancel_btn = wx.Button(self, wx.ID_CANCEL, label="Cancel")
         btns.AddStretchSpacer(1)
         btns.Add(self._add_btn, 0, wx.RIGHT, 8)
         btns.Add(cancel_btn, 0)
@@ -245,12 +245,12 @@ class CallDialog(wx.Frame):
         sizer.AddStretchSpacer(1)
 
         row = wx.BoxSizer(wx.HORIZONTAL)
-        self._accept_btn = wx.Button(panel, label="&Accept")
-        self._mute_btn = wx.Button(panel, label="M&ute")
-        self._audio_btn = wx.Button(panel, label="Audio &Settings…")
-        self._add_btn = wx.Button(panel, label="&Add…")
-        self._merge_btn = wx.Button(panel, label="&Merge Calls")
-        self._hangup_btn = wx.Button(panel, label="&Leave")
+        self._accept_btn = wx.Button(panel, label="Accept")
+        self._mute_btn = wx.Button(panel, label="Mute")
+        self._audio_btn = wx.Button(panel, label="Audio Settings…")
+        self._add_btn = wx.Button(panel, label="Add…")
+        self._merge_btn = wx.Button(panel, label="Merge Calls")
+        self._hangup_btn = wx.Button(panel, label="Leave")
         self._on_add = on_add
         self._add_btn.Bind(wx.EVT_BUTTON, lambda e: self.perform_action("add"))
         self._merge_btn.Bind(wx.EVT_BUTTON, self._on_merge_toggle)
@@ -307,7 +307,7 @@ class CallDialog(wx.Frame):
         # Another call can put this one on hold or resume it.
         ready_count = sum(1 for c in self._calls.calls.values() if c.state == "callStateReady")
         self._add_btn.Enable(bool(self._on_add) and session.state == "callStateReady")
-        self._merge_btn.SetLabel("&Split Calls" if self._calls.is_merged else "&Merge Calls")
+        self._merge_btn.SetLabel("Split Calls" if self._calls.is_merged else "&Merge Calls")
         self._merge_btn.Enable(self._calls.is_merged or ready_count >= 2)
         if self._waiting_for_session:
             self._refresh()
@@ -423,14 +423,14 @@ class CallDialog(wx.Frame):
         incoming = not sess.is_outgoing and sess.state == "callStatePending"
         self._accept_btn.Show(incoming)
         self._accept_btn.Enable(incoming)
-        self._hangup_btn.SetLabel("&Decline" if incoming else "&Leave")
+        self._hangup_btn.SetLabel("Decline" if incoming else "&Leave")
         ready_count = sum(1 for c in self._calls.calls.values() if c.state == "callStateReady")
         self._add_btn.Show(bool(self._on_add))
         self._add_btn.Enable(bool(self._on_add) and sess.state == "callStateReady")
-        self._merge_btn.SetLabel("&Split Calls" if self._calls.is_merged else "&Merge Calls")
+        self._merge_btn.SetLabel("Split Calls" if self._calls.is_merged else "&Merge Calls")
         self._merge_btn.Enable(self._calls.is_merged or ready_count >= 2)
         self._mute_btn.Enable(sess.state == "callStateReady")
-        self._mute_btn.SetLabel("&Unmute" if sess.is_muted else "M&ute")
+        self._mute_btn.SetLabel("Unmute" if sess.is_muted else "M&ute")
         self.Layout()
 
     @staticmethod

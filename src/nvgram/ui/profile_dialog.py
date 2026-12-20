@@ -98,7 +98,7 @@ class _MediaTabPanel(wx.Panel):
         self._search_ctrl = wx.TextCtrl(self, style=wx.TE_PROCESS_ENTER)
         self._search_ctrl.SetName(f"Search {title}")
         self._search_ctrl.SetHint(f"Search {title.lower()}...")
-        search_btn = wx.Button(self, label="&Go")
+        search_btn = wx.Button(self, label="Go")
         search_row.Add(search_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         search_row.Add(self._search_ctrl, 1, wx.RIGHT, 6)
         search_row.Add(search_btn, 0)
@@ -107,7 +107,7 @@ class _MediaTabPanel(wx.Panel):
         self._list = _LazyListCtrl(self, title)
         sizer.Add(self._list, 1, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 8)
         btn_row = wx.BoxSizer(wx.HORIZONTAL)
-        self._action_btn = wx.Button(self, label="Do&wnload")
+        self._action_btn = wx.Button(self, label="Download")
         self._action_btn.Disable()
         self._action_btn.Bind(wx.EVT_BUTTON, lambda _e: self._on_primary_action())
         btn_row.Add(self._action_btn, 0)
@@ -258,21 +258,21 @@ class _MediaTabPanel(wx.Panel):
     def _update_action_button(self) -> None:
         idx = self._list.selected_index()
         if not (0 <= idx < len(self._messages)):
-            self._action_btn.SetLabel("Do&wnload")
+            self._action_btn.SetLabel("Download")
             self._action_btn.Disable()
             return
         state, _, _ = self._file_state(self._messages[idx])
         if state == "open":
-            self._action_btn.SetLabel("&Open")
+            self._action_btn.SetLabel("Open")
             self._action_btn.Enable()
         elif state == "cancel":
-            self._action_btn.SetLabel("&Cancel")
+            self._action_btn.SetLabel("Cancel")
             self._action_btn.Enable()
         elif state == "download":
-            self._action_btn.SetLabel("Do&wnload")
+            self._action_btn.SetLabel("Download")
             self._action_btn.Enable()
         else:
-            self._action_btn.SetLabel("Do&wnload")
+            self._action_btn.SetLabel("Download")
             self._action_btn.Disable()
 
     def _on_primary_action(self) -> None:
@@ -431,9 +431,9 @@ class ProfileDialog(wx.Dialog):
         info_sizer.Add(self._info_text, 1, wx.ALL | wx.EXPAND, 10)
 
         btn_row = wx.BoxSizer(wx.HORIZONTAL)
-        self._chat_btn = wx.Button(info_panel, label="&Chat")
-        self._mute_btn = wx.Button(info_panel, label="Toggle &Mute")
-        self._block_btn = wx.Button(info_panel, label="&Block User")
+        self._chat_btn = wx.Button(info_panel, label="Chat")
+        self._mute_btn = wx.Button(info_panel, label="Toggle Mute")
+        self._block_btn = wx.Button(info_panel, label="Block User")
         btn_row.Add(self._chat_btn, 0, wx.RIGHT, 8)
         btn_row.Add(self._mute_btn, 0, wx.RIGHT, 8)
         btn_row.Add(self._block_btn, 0)

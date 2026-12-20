@@ -48,11 +48,11 @@ class GlobalMediaBar(wx.Panel):
         self._title_lbl.SetMinSize((200, -1))
         outer.Add(self._title_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.LEFT | wx.RIGHT, 8)
 
-        self._prev_btn = wx.Button(self, label="&Prev", size=(64, -1))
+        self._prev_btn = wx.Button(self, label="Prev", size=(64, -1))
         self._prev_btn.SetName("Previous audio")
-        self._play_pause_btn = wx.Button(self, label="&Pause", size=(74, -1))
+        self._play_pause_btn = wx.Button(self, label="Pause", size=(74, -1))
         self._play_pause_btn.SetName("Pause playback")
-        self._next_btn = wx.Button(self, label="&Next", size=(64, -1))
+        self._next_btn = wx.Button(self, label="Next", size=(64, -1))
         self._next_btn.SetName("Next audio")
 
         outer.Add(self._prev_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
@@ -97,7 +97,7 @@ class GlobalMediaBar(wx.Panel):
 
         self._speed_btn = wx.Button(self, label=f"{init_spd}x", size=(56, -1))
         self._speed_btn.SetName("Playback speed")
-        self._stop_btn = wx.Button(self, label="S&top", size=(64, -1))
+        self._stop_btn = wx.Button(self, label="Stop", size=(64, -1))
         self._stop_btn.SetName("Stop playback")
         outer.Add(self._speed_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 4)
         outer.Add(self._stop_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
@@ -173,7 +173,7 @@ class GlobalMediaBar(wx.Panel):
             self._vol_slider.SetValue(vol_pct)
 
         if event.state == "playing":
-            self._play_pause_btn.SetLabel("&Pause")
+            self._play_pause_btn.SetLabel("Pause")
             self._play_pause_btn.SetName("Pause playback")
             if not self.IsShown():
                 self.Show()
@@ -182,7 +182,7 @@ class GlobalMediaBar(wx.Panel):
                 self._timer.Start(500)
             self._refresh_progress()
         elif event.state == "paused":
-            self._play_pause_btn.SetLabel("&Play")
+            self._play_pause_btn.SetLabel("Play")
             self._play_pause_btn.SetName("Resume playback")
             self._timer.Stop()
             if not self.IsShown():

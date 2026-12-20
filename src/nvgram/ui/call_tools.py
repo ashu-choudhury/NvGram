@@ -37,7 +37,7 @@ class CallAudioDialog(wx.Dialog):
         )
         self.stats.ChangeValue(calls.diagnostics())
         root.Add(self.stats, 1, wx.ALL | wx.EXPAND, 10)
-        refresh = wx.Button(self, label="&Read current diagnostics")
+        refresh = wx.Button(self, label="Read current diagnostics")
         refresh.Bind(wx.EVT_BUTTON, self._refresh)
         root.Add(refresh, 0, wx.LEFT, 10)
         root.Add(self.CreateButtonSizer(wx.OK | wx.CANCEL), 0, wx.ALL | wx.EXPAND, 10)

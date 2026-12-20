@@ -33,7 +33,7 @@ class StickerDialog(wx.Dialog):
         srow.Add(wx.StaticText(self, label="&Search:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         self._query = wx.TextCtrl(self, style=wx.TE_PROCESS_ENTER)
         self._query.SetHint("Type emoji or keyword (e.g. 👍, happy)...")
-        go_btn = wx.Button(self, label="&Go")
+        go_btn = wx.Button(self, label="Go")
         srow.Add(self._query, 1, wx.RIGHT, 6)
         srow.Add(go_btn, 0)
         root.Add(srow, 0, wx.ALL | wx.EXPAND, 8)
@@ -43,7 +43,7 @@ class StickerDialog(wx.Dialog):
         root.Add(self._list, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 8)
 
         brow = wx.BoxSizer(wx.HORIZONTAL)
-        send_btn = wx.Button(self, label="&Send Sticker")
+        send_btn = wx.Button(self, label="Send Sticker")
         send_btn.SetDefault()
         close_btn = wx.Button(self, wx.ID_CLOSE, "&Close")
         brow.Add(send_btn, 0, wx.RIGHT, 8)

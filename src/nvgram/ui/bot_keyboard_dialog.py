@@ -59,7 +59,7 @@ class BotKeyboardDialog(wx.Dialog):
         root.Add(self._list, 1, wx.ALL | wx.EXPAND, 10)
 
         btn_row = wx.BoxSizer(wx.HORIZONTAL)
-        act_btn = wx.Button(self, label="&Activate")
+        act_btn = wx.Button(self, label="Activate")
         act_btn.SetDefault()
         close_btn = wx.Button(self, wx.ID_CLOSE, "&Close")
         btn_row.Add(act_btn, 0, wx.RIGHT, 8)

@@ -35,11 +35,11 @@ class TopicsDialog(wx.Dialog):
         root.Add(self._list, 1, wx.ALL | wx.EXPAND, 10)
 
         row = wx.BoxSizer(wx.HORIZONTAL)
-        open_btn = wx.Button(self, label="&Open Topic")
+        open_btn = wx.Button(self, label="Open Topic")
         open_btn.SetDefault()
-        new_btn = wx.Button(self, label="&New Topic...")
-        close_topic_btn = wx.Button(self, label="Close / Re&open")
-        del_btn = wx.Button(self, label="&Delete")
+        new_btn = wx.Button(self, label="New Topic...")
+        close_topic_btn = wx.Button(self, label="Close / Reopen")
+        del_btn = wx.Button(self, label="Delete")
         close_btn = wx.Button(self, wx.ID_CLOSE, "&Close")
 
         for b in (open_btn, new_btn, close_topic_btn, del_btn):

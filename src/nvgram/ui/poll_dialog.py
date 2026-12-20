@@ -139,9 +139,9 @@ class ViewPollDialog(wx.Dialog):
         root.Add(self._list, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 10)
 
         row = wx.BoxSizer(wx.HORIZONTAL)
-        vote_btn = wx.Button(self, label="&Submit Vote")
-        retract_btn = wx.Button(self, label="&Retract Vote")
-        stop_btn = wx.Button(self, label="C&lose Poll")
+        vote_btn = wx.Button(self, label="Submit Vote")
+        retract_btn = wx.Button(self, label="Retract Vote")
+        stop_btn = wx.Button(self, label="Close Poll")
         close_btn = wx.Button(self, wx.ID_CLOSE, "&Close")
 
         is_closed = bool(poll.get("is_closed", False))

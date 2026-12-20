@@ -65,9 +65,9 @@ class ContactsDialog(wx.Dialog):
         root.Add(self._list, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 8)
 
         btn_row = wx.BoxSizer(wx.HORIZONTAL)
-        open_btn = wx.Button(self, label="&Open Chat")
-        add_btn = wx.Button(self, label="&Add Contact...")
-        del_btn = wx.Button(self, label="&Remove")
+        open_btn = wx.Button(self, label="Open Chat")
+        add_btn = wx.Button(self, label="Add Contact...")
+        del_btn = wx.Button(self, label="Remove")
         close_btn = wx.Button(self, wx.ID_CLOSE, "&Close")
         btn_row.Add(open_btn, 0, wx.RIGHT, 6)
         btn_row.Add(add_btn, 0, wx.RIGHT, 6)

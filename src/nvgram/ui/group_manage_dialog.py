@@ -36,8 +36,8 @@ class PinnedMessagesDialog(wx.Dialog):
         root.Add(self._list, 1, wx.ALL | wx.EXPAND, 10)
 
         row = wx.BoxSizer(wx.HORIZONTAL)
-        jump_btn = wx.Button(self, label="&Jump to Message")
-        unpin_btn = wx.Button(self, label="&Unpin")
+        jump_btn = wx.Button(self, label="Jump to Message")
+        unpin_btn = wx.Button(self, label="Unpin")
         close_btn = wx.Button(self, wx.ID_CLOSE, "&Close")
         row.Add(jump_btn, 0, wx.RIGHT, 8)
         row.Add(unpin_btn, 0)
@@ -117,9 +117,9 @@ class GroupManageDialog(wx.Dialog):
         root.Add(grid, 1, wx.ALL | wx.EXPAND, 12)
 
         row = wx.BoxSizer(wx.HORIZONTAL)
-        save_btn = wx.Button(self, label="&Save Info")
-        leave_btn = wx.Button(self, label="&Leave Chat")
-        clear_btn = wx.Button(self, label="C&lear History")
+        save_btn = wx.Button(self, label="Save Info")
+        leave_btn = wx.Button(self, label="Leave Chat")
+        clear_btn = wx.Button(self, label="Clear History")
         close_btn = wx.Button(self, wx.ID_CLOSE, "&Close")
         row.Add(save_btn, 0, wx.RIGHT, 6)
         row.Add(leave_btn, 0, wx.RIGHT, 6)

@@ -48,15 +48,15 @@ class GlobalCallBar(wx.Panel):
         self._status_lbl.SetMinSize((240, -1))
         outer.Add(self._status_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.LEFT | wx.RIGHT, 8)
 
-        self._answer_btn = wx.Button(self, label="&Answer", size=(84, -1))
+        self._answer_btn = wx.Button(self, label="Answer", size=(84, -1))
         self._answer_btn.SetName("Answer incoming call")
-        self._decline_btn = wx.Button(self, label="De&cline", size=(84, -1))
+        self._decline_btn = wx.Button(self, label="Decline", size=(84, -1))
         self._decline_btn.SetName("Decline incoming call")
-        self._open_btn = wx.Button(self, label="&Open Call", size=(96, -1))
+        self._open_btn = wx.Button(self, label="Open Call", size=(96, -1))
         self._open_btn.SetName("Open call window")
-        self._mute_btn = wx.Button(self, label="&Mute", size=(80, -1))
+        self._mute_btn = wx.Button(self, label="Mute", size=(80, -1))
         self._mute_btn.SetName("Toggle microphone mute")
-        self._hangup_btn = wx.Button(self, label="&Hang Up", size=(88, -1))
+        self._hangup_btn = wx.Button(self, label="Hang Up", size=(88, -1))
         self._hangup_btn.SetName("End call")
 
         for btn in (
@@ -147,9 +147,9 @@ class GlobalCallBar(wx.Panel):
         self._decline_btn.Show(incoming_pending)
         self._open_btn.Show(True)
         self._mute_btn.Show(call_sess.state == "callStateReady")
-        self._mute_btn.SetLabel("Un&mute" if call_sess.is_muted else "&Mute")
+        self._mute_btn.SetLabel("Unmute" if call_sess.is_muted else "&Mute")
         self._hangup_btn.Show(not incoming_pending)
-        self._hangup_btn.SetLabel("&Hang Up")
+        self._hangup_btn.SetLabel("Hang Up")
 
         if text != self._last_label:
             self._last_label = text

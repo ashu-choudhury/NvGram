@@ -163,9 +163,9 @@ class LoginFrame(wx.Frame):
 
         # Action buttons
         btn_sizer = wx.BoxSizer(wx.HORIZONTAL)
-        self._qr_btn = wx.Button(panel, label="Login via &QR")
-        self._cancel_qr_btn = wx.Button(panel, label="&Use Phone Number")
-        self._next_btn = wx.Button(panel, label="&Next")
+        self._qr_btn = wx.Button(panel, label="Login via QR")
+        self._cancel_qr_btn = wx.Button(panel, label="Use Phone Number")
+        self._next_btn = wx.Button(panel, label="Next")
         self._next_btn.SetDefault()
         btn_sizer.Add(self._qr_btn, 0, wx.RIGHT, 8)
         btn_sizer.Add(self._cancel_qr_btn, 0, wx.RIGHT, 8)
@@ -234,7 +234,7 @@ class LoginFrame(wx.Frame):
                 self._heading.SetLabel("First Launch — Enter Telegram API Credentials")
                 self._status_label.SetLabel("Obtain API ID and Hash from my.telegram.org")
                 self._creds_panel.Show()
-                self._next_btn.SetLabel("&Next")
+                self._next_btn.SetLabel("Next")
                 self._api_id_ctrl.SetFocus()
 
             case AuthStage.WAIT_PHONE_NUMBER:
@@ -247,7 +247,7 @@ class LoginFrame(wx.Frame):
                 self._password_ctrl.Hide()
                 self._input_panel.Show()
                 self._qr_btn.Show()
-                self._next_btn.SetLabel("&Next")
+                self._next_btn.SetLabel("Next")
                 self._input_ctrl.SetFocus()
 
             case AuthStage.WAIT_CODE:
@@ -257,7 +257,7 @@ class LoginFrame(wx.Frame):
                 self._input_ctrl.Show()
                 self._password_ctrl.Hide()
                 self._input_panel.Show()
-                self._next_btn.SetLabel("&Verify")
+                self._next_btn.SetLabel("Verify")
                 self._input_ctrl.SetFocus()
 
             case AuthStage.WAIT_PASSWORD:
@@ -268,7 +268,7 @@ class LoginFrame(wx.Frame):
                 self._input_ctrl.Hide()
                 self._password_ctrl.Show()
                 self._input_panel.Show()
-                self._next_btn.SetLabel("&Sign In")
+                self._next_btn.SetLabel("Sign In")
                 self._password_ctrl.SetFocus()
 
             case AuthStage.WAIT_QR_CONFIRMATION:
