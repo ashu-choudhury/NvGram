@@ -1,0 +1,34 @@
+name: Export Flatpak Cache (Temporary)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export-cache:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Restore GNOME 51 x86_64 Flatpak cache (read-only)
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            .flatpak-builder/cache
+            .flatpak-builder/downloads
+            .flatpak-builder/ccache
+          key: flatpak-x86_64-89dadb569601c1c619cb3e2ef229d53619e697363df236d13b624c1085823693
+          fail-on-cache-miss: true
+
+      - name: Pack cache archive
+        run: |
+          tar -cf flatpak-cache-x86_64.tar .flatpak-builder/cache .flatpak-builder/downloads .flatpak-builder/ccache
+          ls -lh flatpak-cache-x86_64.tar
+
+      - name: Upload cache archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-cache-x86_64
+          path: flatpak-cache-x86_64.tar
+          compression-level: 0
+          retention-days: 1
