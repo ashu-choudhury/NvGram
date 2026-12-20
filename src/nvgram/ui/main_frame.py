@@ -102,10 +102,24 @@ class _VirtualChatList(dv.DataViewCtrl):
     def __init__(self, parent: wx.Window) -> None:
         super().__init__(parent, style=dv.DV_SINGLE | dv.DV_NO_HEADER)
         self.SetName("Chats")
+        from nvgram.a11y.gtk_list import apply_gtk_list_a11y
+        self._apply_list_a11y = lambda: apply_gtk_list_a11y(self, "Chats")
         self._model = _ChatListModel()
         self.AssociateModel(self._model)
-        self._col = self.AppendTextColumn("Chat", 0, width=780)
+        self._col = self.AppendTextColumn("", 0, width=780)
+        self._apply_list_a11y()
+        wx.CallAfter(self._ensure_list_a11y)
         self.Bind(wx.EVT_SIZE, self._on_resize)
+        self.Bind(wx.EVT_SHOW, self._on_show_a11y)
+
+    def _ensure_list_a11y(self) -> None:
+        if self:
+            self._apply_list_a11y()
+
+    def _on_show_a11y(self, event: wx.ShowEvent) -> None:
+        if event.IsShown():
+            self._ensure_list_a11y()
+        event.Skip()
 
     def _on_resize(self, event: wx.SizeEvent) -> None:
         w = max(200, self.GetClientSize().width - 24)
@@ -209,7 +223,7 @@ class MainFrame(wx.Frame):
 
         # Top Bar: Folder Switcher + Inline Live Search + Contacts + Settings
         top_bar = wx.BoxSizer(wx.HORIZONTAL)
-        self._back_main_btn = wx.Button(self._chats_panel, label="&Back to Main")
+        self._back_main_btn = wx.Button(self._chats_panel, label="Back to Main")
         self._back_main_btn.Hide()
         self._folder_choice = wx.Choice(self._chats_panel, choices=["All Chats", "Unread", "Archive"])
         self._folder_choice.SetName("Chat Folder")
@@ -219,8 +233,8 @@ class MainFrame(wx.Frame):
         self._search_ctrl = wx.TextCtrl(self._chats_panel, style=wx.TE_PROCESS_ENTER)
         self._search_ctrl.SetName("Search chats, bots, contacts, and messages")
 
-        self._contacts_btn = wx.Button(self._chats_panel, label="&Contacts")
-        self._settings_btn = wx.Button(self._chats_panel, label="&Settings")
+        self._contacts_btn = wx.Button(self._chats_panel, label="Contacts")
+        self._settings_btn = wx.Button(self._chats_panel, label="Settings")
         self._chats_panel.SetName("Chats")
         self._folder_choice.SetMinSize((120, -1))
         top_bar.Add(self._folder_choice, 1, wx.EXPAND)
@@ -515,11 +529,17 @@ class MainFrame(wx.Frame):
         if self._conv_panel.IsShown() and event.GetModifiers() == wx.MOD_ALT and ord("1") <= code <= ord("9"):
             self.integrated.review(code - ord("0"))
             return
+        if code == wx.WXK_ESCAPE and self._conv_panel.IsShown() and self._conv_panel._audio_svc.is_recording:
+            self._conv_panel._cancel_voice_recording()
+            return
         if code == wx.WXK_ESCAPE and self._conv_panel.IsShown() and self._conv_panel._reply_to_id:
             self._conv_panel._cancel_reply()
             return
         if code == wx.WXK_ESCAPE and self._conv_panel.IsShown():
             self._show_chat_list()
+            return
+        if self._conv_panel.IsShown() and event.GetModifiers() == wx.MOD_CONTROL and code == ord("R"):
+            self._conv_panel._on_toggle_voice_record(None)
             return
         if event.GetModifiers() == wx.MOD_CONTROL and code in (ord("K"), ord("F")):
             # Search is reachable from a conversation too: a keyboard-only user
