@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MANIFEST="${ROOT_DIR}/packaging/flatpak/in.ashuchoudhury.nvgram.yml"
+BUILD_DIR="${ROOT_DIR}/build-dir"
+BRANCH="${FLATPAK_BRANCH:-master}"
+
+cd "${ROOT_DIR}"
+
+flatpak-builder \
+  --user \
+  --install \
+  --force-clean \
+  --disable-rofiles-fuse \
+  --default-branch="${BRANCH}" \
+  "${BUILD_DIR}" \
+  "${MANIFEST}"
+
+echo
+echo "Installed in.ashuchoudhury.nvgram (${BRANCH}) for current user."
+echo "Run with: flatpak run --branch=${BRANCH} in.ashuchoudhury.nvgram"
