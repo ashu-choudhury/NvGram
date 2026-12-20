@@ -48,6 +48,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="2.0.5" date="2026-12-20">
+      <description>
+        <p>Add zero-permission XDG FileTransfer portal clipboard paste (files, images, screenshots, and SVG) with Send caption dialog, fix TDLib 1.8+ nested media InputFile wrappers, add global GTK3 ATK list/list item role lock, fix Tab/Shift+Tab traversal across message links and actions, rebind Ctrl+R voice recording with Telegram-style composer state and optimistic sends, add Call Back button on call messages, fix focus on read-only channels/groups, remove button Alt mnemonics, and fix PCM earcons.</p>
+      </description>
+    </release>
     <release version="2.0.4" date="2026-12-19">
       <description>
         <p>Build Flatpak release against GNOME 51, fix PortAudio library discovery in extra-data Flatpak bundles, and add MIT LICENSE metadata.</p>
