@@ -860,6 +860,16 @@ class AudioService:
         path = await asyncio.to_thread(self._encode_audio_sync, chunks, self._sample_rate)
         return path, duration
 
+    def cancel_recording(self) -> bool:
+        """Stop recording and discard captured audio without encoding or sending."""
+        if self._recording_stream is None:
+            return False
+        stream = self._recording_stream
+        self._recording_stream = None
+        self._recorded_chunks.clear()
+        self._close_stream_sync(stream)
+        return True
+
     @staticmethod
     def _close_stream_sync(stream: Any) -> None:
         try:
@@ -1010,14 +1020,29 @@ class AudioService:
         self.play_earcon("send")
 
     def play_earcon(self, kind: str) -> None:
-        """Play a lightweight synthesized UI/action sound effect without blocking."""
+        """Play a UI/action sound asset using the same PCM playback path as incoming sounds."""
         if not self.earcons_enabled:
             return
+        sound_files = {
+            "send": "msg_send.mp3",
+            "record_start": "record_start.mp3",
+            "record_discard": "record_discard.mp3",
+            "delete": "msg_delete.mp3",
+        }
+        filename = sound_files.get(kind)
+        if filename is not None and (self._sounds_dir / filename).is_file():
+            threading.Thread(
+                target=self._play_sound_file_sync,
+                args=(filename,),
+                name=f"nvgram-earcon-{kind}",
+                daemon=True,
+            ).start()
+            return
         patterns = {
-            "send": ((520.0, 0.04), (780.0, 0.05)),
-            "record_start": ((880.0, 0.045),),
-            "record_discard": ((520.0, 0.045), (360.0, 0.055)),
-            "delete": ((340.0, 0.04), (240.0, 0.05)),
+            "send": ((523.25, 0.045), (783.99, 0.065)),
+            "record_start": ((659.25, 0.045), (880.0, 0.055)),
+            "record_discard": ((523.25, 0.045), (349.23, 0.065)),
+            "delete": ((392.0, 0.045), (261.63, 0.065)),
         }
         notes = patterns.get(kind)
         if not notes:
@@ -1029,25 +1054,51 @@ class AudioService:
             daemon=True,
         ).start()
 
+    def _play_sound_file_sync(self, filename: str) -> None:
+        pcm = self._pcm_cache.get(filename)
+        if not pcm:
+            path = self._sounds_dir / filename
+            if not path.is_file():
+                return
+            pcm = self._decode_to_pcm_sync(str(path), 48000)
+            if pcm:
+                self._pcm_cache[filename] = pcm
+        if pcm:
+            self._play_pcm_sync(pcm, 48000)
+
     @staticmethod
+    def _synthesize_notes_pcm(
+        notes: tuple[tuple[float, float], ...],
+        sample_rate: int = 48000,
+        amplitude: float = 0.22,
+    ) -> bytes:
+        """Synthesize smooth int16 mono PCM without requiring NumPy."""
+        import array
+
+        pcm = array.array("h")
+        for freq_hz, duration_s in notes:
+            n_samples = max(1, int(sample_rate * duration_s))
+            attack = min(n_samples, max(1, int(sample_rate * 0.006)))
+            for i in range(n_samples):
+                t = i / sample_rate
+                env = (i / attack) if i < attack else math.exp(-3.2 * (i - attack) / max(1, n_samples - attack))
+                # Blend fundamental with a soft 2nd harmonic for a warm chime
+                sample = (
+                    0.82 * math.sin(2.0 * math.pi * freq_hz * t)
+                    + 0.18 * math.sin(4.0 * math.pi * freq_hz * t)
+                )
+                val = int(max(-1.0, min(1.0, amplitude * env * sample)) * 32767)
+                pcm.append(val)
+        return pcm.tobytes()
+
+    @classmethod
     def _play_notes_sync(
-        notes: tuple[tuple[float, float], ...], sample_rate: int = 44100
+        cls,
+        notes: tuple[tuple[float, float], ...],
+        sample_rate: int = 48000,
     ) -> None:
-        try:
-            samples: list[float] = []
-            for freq_hz, duration_s in notes:
-                n_samples = max(1, int(sample_rate * duration_s))
-                fade = min(n_samples, int(sample_rate * 0.008))
-                for i in range(n_samples):
-                    amp = 0.14
-                    if i < fade:
-                        amp *= i / fade
-                    elif i >= n_samples - fade:
-                        amp *= (n_samples - 1 - i) / fade
-                    samples.append(amp * math.sin(2.0 * math.pi * freq_hz * (i / sample_rate)))
-            sd.play(samples, samplerate=sample_rate, blocking=True)
-        except Exception:
-            logger.debug("Audio output unavailable for earcon", exc_info=True)
+        pcm = cls._synthesize_notes_pcm(notes, sample_rate=sample_rate)
+        cls._play_pcm_sync(pcm, sample_rate=sample_rate)
 
     async def _on_call_state(self, event: CallStateChanged) -> None:
         if event.state in ("callStateDiscarded", "callStateError"):
@@ -1075,17 +1126,10 @@ class AudioService:
         except Exception:
             logger.debug("Audio output unavailable for tone", exc_info=True)
 
-    @staticmethod
-    def _play_tone_sync(freq_hz: float, duration_s: float, sample_rate: int = 44100) -> None:
-        n_samples = max(1, int(sample_rate * duration_s))
-        samples = [
-            0.15 * math.sin(2.0 * math.pi * freq_hz * (i / sample_rate))
-            for i in range(n_samples)
-        ]
-        fade = min(n_samples, int(sample_rate * 0.01))
-        for i in range(fade):
-            samples[n_samples - 1 - i] *= i / fade
-        sd.play(samples, samplerate=sample_rate, blocking=True)
+    @classmethod
+    def _play_tone_sync(cls, freq_hz: float, duration_s: float, sample_rate: int = 48000) -> None:
+        pcm = cls._synthesize_notes_pcm(((freq_hz, duration_s),), sample_rate=sample_rate)
+        cls._play_pcm_sync(pcm, sample_rate=sample_rate)
 
     @staticmethod
     def list_audio_devices() -> list[dict[str, Any]]:
