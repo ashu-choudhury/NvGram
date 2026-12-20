@@ -6,17 +6,19 @@ import asyncio
 import logging
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from typing import Any
 
 import wx
 import wx.adv
 import wx.dataview as dv
 
+from nvgram.a11y.gtk_list import apply_gtk_list_a11y
 from nvgram.services.integrated import draft_text as read_draft
 from nvgram.core.event_bus import EventBus
 from nvgram.core.events import (
@@ -70,6 +72,112 @@ def _utf16_slice(text: str, offset: int, length: int) -> str:
     start = offset * 2
     end = (offset + length) * 2
     return raw[start:end].decode("utf-16-le", errors="ignore")
+
+
+_CLIPBOARD_IMAGE_FORMATS: tuple[tuple[str, str], ...] = (
+    ("image/png", ".png"),
+    ("image/jpeg", ".jpg"),
+    ("image/webp", ".webp"),
+    ("image/gif", ".gif"),
+    ("image/bmp", ".bmp"),
+)
+
+
+def parse_clipboard_uri_list(raw: str | bytes) -> list[str]:
+    """Parse text/uri-list or x-special/gnome-copied-files into existing file paths."""
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", errors="ignore")
+    else:
+        text = raw
+    text = text.replace("\x00", "").lstrip("\ufeff")
+    paths: list[str] = []
+    seen: set[str] = set()
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.lower() in ("copy", "cut"):
+            continue
+        if s.startswith("file://"):
+            parsed = urlsplit(s)
+            if parsed.hostname not in (None, "", "localhost"):
+                continue
+            candidate = unquote(parsed.path)
+        else:
+            candidate = s
+        if not candidate or candidate in seen:
+            continue
+        if Path(candidate).is_file():
+            seen.add(candidate)
+            paths.append(candidate)
+    return paths
+
+
+def extract_clipboard_raw_paths(raw: str | bytes) -> list[str]:
+    """Parse text/uri-list or x-special/gnome-copied-files without requiring file existence."""
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", errors="ignore")
+    else:
+        text = raw
+    text = text.replace("\x00", "").lstrip("\ufeff")
+    paths: list[str] = []
+    seen: set[str] = set()
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or s.lower() in ("copy", "cut"):
+            continue
+        if s.startswith("file://"):
+            parsed = urlsplit(s)
+            if parsed.hostname not in (None, "", "localhost"):
+                continue
+            candidate = unquote(parsed.path)
+        elif s.startswith("/"):
+            candidate = s
+        else:
+            continue
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            paths.append(candidate)
+    return paths
+
+
+def parse_clipboard_plain_text_files(text: str) -> list[str]:
+    """If plain text consists solely of existing local file paths or file:// URIs, return them."""
+    cleaned = text.replace("\x00", "").lstrip("\ufeff").strip()
+    if not cleaned:
+        return []
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if not lines:
+        return []
+    paths: list[str] = []
+    seen: set[str] = set()
+    for line in lines:
+        if line.startswith("file://"):
+            parsed = urlsplit(line)
+            if parsed.hostname not in (None, "", "localhost"):
+                return []
+            candidate = unquote(parsed.path)
+        elif line.startswith("/"):
+            candidate = line
+        else:
+            return []
+        if not candidate or not Path(candidate).is_file():
+            return []
+        if candidate not in seen:
+            seen.add(candidate)
+            paths.append(candidate)
+    return paths
+
+
+def is_clipboard_svg_markup(text: str) -> bool:
+    """Return True when plain text looks like a standalone SVG document."""
+    stripped = text.replace("\x00", "").strip()
+    if not stripped:
+        return False
+    lowered = stripped.lower()
+    if not lowered.endswith("</svg>"):
+        return False
+    return lowered.startswith("<svg") or (lowered.startswith("<?xml") and "<svg" in lowered)
 
 
 def extract_message_interactive_items(
@@ -287,14 +395,26 @@ class _VirtualMessageList(dv.DataViewCtrl):
         self.SetName("Messages")
         self._model = _MessageListModel(formatter)
         self.AssociateModel(self._model)
-        self._col = self.AppendTextColumn("Message", 0, width=780)
+        self._col = self.AppendTextColumn("", 0, width=780)
         self._on_reach_top = on_reach_top
         self._on_message_viewed = on_message_viewed
         self._on_message_selected = on_message_selected
         self._suppress_select_event = False
+        apply_gtk_list_a11y(self, "Messages")
+        wx.CallAfter(self._ensure_list_a11y)
 
         self.Bind(wx.EVT_SIZE, self._on_resize)
         self.Bind(dv.EVT_DATAVIEW_SELECTION_CHANGED, self._on_selection_changed)
+        self.Bind(wx.EVT_SHOW, self._on_show_a11y)
+
+    def _ensure_list_a11y(self) -> None:
+        if self:
+            apply_gtk_list_a11y(self, "Messages")
+
+    def _on_show_a11y(self, event: wx.ShowEvent) -> None:
+        if event.IsShown():
+            self._ensure_list_a11y()
+        event.Skip()
 
     def _on_resize(self, event: wx.SizeEvent) -> None:
         w = max(200, self.GetClientSize().width - 24)
@@ -358,6 +478,7 @@ class _VirtualMessageList(dv.DataViewCtrl):
         select_index: int | None = None,
     ) -> None:
         self._model.set_messages(messages)
+        self._ensure_list_a11y()
         if not messages:
             if self._on_message_selected is not None:
                 self._on_message_selected(None)
@@ -433,6 +554,7 @@ class ConversationPanel(wx.Panel):
         self._bot_user_id: int = 0
         self._selected_ids: set[int] = set()
         self._message_thread_id: int = 0
+        self._optimistic_counter: int = 0
         self._reply_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
         self._pending_reply_fetches: set[tuple[int, int]] = set()
 
@@ -440,28 +562,28 @@ class ConversationPanel(wx.Panel):
 
         # 1. Header Bar (Audio-only Call + E2EE key button for Secret Chats)
         header = wx.BoxSizer(wx.HORIZONTAL)
-        self._back_btn = wx.Button(self, label="&Back")
+        self._back_btn = wx.Button(self, label="Back")
         self._profile_btn = wx.Button(self, label="Profile")
-        self._e2ee_btn = wx.Button(self, label="🔒 E2EE &Key")
+        self._e2ee_btn = wx.Button(self, label="🔒 E2EE Key")
         self._e2ee_btn.Hide()
-        self._start_bot_btn = wx.Button(self, label="Start &Bot")
+        self._start_bot_btn = wx.Button(self, label="Start Bot")
         self._start_bot_btn.Hide()
-        self._join_btn = wx.Button(self, label="&Join")
+        self._join_btn = wx.Button(self, label="Join")
         self._join_btn.Hide()
-        self._topics_btn = wx.Button(self, label="&Topics")
+        self._topics_btn = wx.Button(self, label="Topics")
         self._topics_btn.Hide()
-        self._pinned_btn = wx.Button(self, label="Pi&nned")
-        self._mentions_btn = wx.Button(self, label="@ &Mentions")
+        self._pinned_btn = wx.Button(self, label="Pinned")
+        self._mentions_btn = wx.Button(self, label="@ Mentions")
         self._mentions_btn.Hide()
-        self._reactions_btn = wx.Button(self, label="♥ &Reactions")
+        self._reactions_btn = wx.Button(self, label="♥ Reactions")
         self._reactions_btn.Hide()
-        self._manage_btn = wx.Button(self, label="Mana&ge")
+        self._manage_btn = wx.Button(self, label="Manage")
         self._manage_btn.Hide()
-        self._latest_btn = wx.Button(self, label="&Recent")
+        self._latest_btn = wx.Button(self, label="Recent")
         self._latest_btn.SetName("Go to most recent message")
         self._latest_btn.SetToolTip("Go to most recent message")
-        self._search_btn = wx.Button(self, label="Sea&rch")
-        self._voice_call_btn = wx.Button(self, label="&Call")
+        self._search_btn = wx.Button(self, label="Search")
+        self._voice_call_btn = wx.Button(self, label="Call")
 
         header.Add(self._back_btn, 0, wx.RIGHT, 6)
         header.Add(self._profile_btn, 1, wx.RIGHT, 6)
@@ -485,7 +607,7 @@ class ConversationPanel(wx.Panel):
         self._join_panel = wx.Panel(self)
         join_sizer = wx.BoxSizer(wx.VERTICAL)
         self._join_prompt = wx.StaticText(self._join_panel, label="")
-        self._join_panel_btn = wx.Button(self._join_panel, label="&Join Group")
+        self._join_panel_btn = wx.Button(self._join_panel, label="Join Group")
         join_sizer.AddStretchSpacer(1)
         join_sizer.Add(self._join_prompt, 0, wx.ALIGN_CENTER_HORIZONTAL | wx.ALL, 12)
         join_sizer.Add(self._join_panel_btn, 0, wx.ALIGN_CENTER_HORIZONTAL | wx.BOTTOM, 12)
@@ -530,10 +652,10 @@ class ConversationPanel(wx.Panel):
         self._input_ctrl = wx.TextCtrl(self, style=wx.TE_MULTILINE, size=(-1, 58))
         self._input_ctrl.SetName("Message")
         self._input_ctrl.SetHint("Type a message...")
-        self._attach_btn = wx.Button(self, label="&Attach")
-        self._more_btn = wx.Button(self, label="M&ore")
-        self._voice_msg_btn = wx.Button(self, label="Voice &Message")
-        self._send_btn = wx.Button(self, label="&Send")
+        self._attach_btn = wx.Button(self, label="Attach")
+        self._more_btn = wx.Button(self, label="More")
+        self._voice_msg_btn = wx.Button(self, label="Voice Message")
+        self._send_btn = wx.Button(self, label="Send")
 
         composer.Add(self._msg_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         composer.Add(self._input_ctrl, 1, wx.RIGHT | wx.EXPAND, 6)
@@ -599,23 +721,40 @@ class ConversationPanel(wx.Panel):
             if kb_children:
                 kb_children[0].SetFocus()
                 return
-        self._input_ctrl.SetFocus()
+        if self._input_ctrl.IsShown():
+            self._input_ctrl.SetFocus()
+        else:
+            self._msg_list.SetFocus()
 
     def _on_actions_char_hook(self, event: wx.KeyEvent) -> None:
         if event.GetKeyCode() == wx.WXK_ESCAPE:
             self._msg_list.SetFocus()
             return
         if event.GetKeyCode() == wx.WXK_TAB and not event.ControlDown():
-            children = [c for c in self._msg_actions_panel.GetChildren() if c.IsShown() and c.AcceptsFocus()]
-            focused = wx.Window.FindFocus()
-            if event.ShiftDown():
-                if children and focused is children[0]:
+            children = [
+                c
+                for c in self._msg_actions_panel.GetChildren()
+                if c.IsShown() and c.AcceptsFocus()
+            ]
+            if not children:
+                if event.ShiftDown():
                     self._msg_list.SetFocus()
-                    return
-            else:
-                if children and focused is children[-1]:
+                else:
                     self._focus_after_actions()
-                    return
+                return
+            focused = wx.Window.FindFocus()
+            idx = next((i for i, c in enumerate(children) if c is focused or c == focused), -1)
+            if event.ShiftDown():
+                if idx > 0:
+                    children[idx - 1].SetFocus()
+                else:
+                    self._msg_list.SetFocus()
+            else:
+                if 0 <= idx < len(children) - 1:
+                    children[idx + 1].SetFocus()
+                else:
+                    self._focus_after_actions()
+            return
         event.Skip()
 
     def _on_message_selected(self, msg: dict[str, Any] | None) -> None:
@@ -627,6 +766,8 @@ class ConversationPanel(wx.Panel):
         )
         items = extract_message_interactive_items(msg, reply_info=reply_info)
         if msg and msg.get("@type") != "unread_separator":
+            if (msg.get("content") or {}).get("@type") == "messageCall":
+                items.append({"kind": "call_back", "label": "Call Back", "value": "call"})
             f_obj, _ = self._extract_downloadable_file(msg)
             if f_obj is not None:
                 fid = int(f_obj.get("id", 0))
@@ -778,6 +919,8 @@ class ConversationPanel(wx.Panel):
         elif kind == "file_open":
             if val and Path(val).is_file():
                 wx.LaunchDefaultApplication(val)
+        elif kind == "call_back":
+            self._start_call()
         elif kind == "copy":
             if val and wx.TheClipboard.Open():
                 wx.TheClipboard.SetData(wx.TextDataObject(val))
@@ -860,8 +1003,11 @@ class ConversationPanel(wx.Panel):
         else:
             self._run_async(self._load_chat(chat_id, target_message_id=message_id))
             self._run_async(self._load_bot_commands(chat_id))
-            if message_id <= 0 and self._input_ctrl.IsShown():
-                self._input_ctrl.SetFocus()
+            if message_id <= 0:
+                if self._input_ctrl.IsShown():
+                    self._input_ctrl.SetFocus()
+                else:
+                    self._msg_list.SetFocus()
 
     async def _load_bot_commands(self, chat_id: int) -> None:
         chat = self._client.chats.get(chat_id, {})
@@ -1109,7 +1255,7 @@ class ConversationPanel(wx.Panel):
             self._join_prompt.SetLabel(
                 f"You are not a member of {title_str}. Join to view messages and participate."
             )
-            self._join_panel_btn.SetLabel("&Join Group")
+            self._join_panel_btn.SetLabel("Join Group")
         self._join_panel.Show(hide_group_body)
         self._msg_list.Show(not hide_group_body)
         if hide_group_body:
@@ -1141,9 +1287,9 @@ class ConversationPanel(wx.Panel):
         self._pinned_btn.Show(not hide_group_body)
         unread_mentions = int(chat.get("unread_mention_count", 0) or 0)
         unread_reactions = int(chat.get("unread_reaction_count", 0) or 0)
-        self._mentions_btn.SetLabel(f"@ &Mentions ({unread_mentions})")
+        self._mentions_btn.SetLabel(f"@ Mentions ({unread_mentions})")
         self._mentions_btn.Show(unread_mentions > 0 and not hide_group_body)
-        self._reactions_btn.SetLabel(f"♥ &Reactions ({unread_reactions})")
+        self._reactions_btn.SetLabel(f"♥ Reactions ({unread_reactions})")
         self._reactions_btn.Show(unread_reactions > 0 and not hide_group_body)
         self._latest_btn.Show(not hide_group_body)
         self._search_btn.Show(not hide_group_body)
@@ -1295,9 +1441,85 @@ class ConversationPanel(wx.Panel):
                 self._msg_list._model.refresh_message_id(event.message_id)
                 break
 
+    def _append_optimistic_message(
+        self, chat_id: int, content: dict[str, Any], *, reply_id: int = 0
+    ) -> int:
+        self._optimistic_counter += 1
+        temp_id = -(100000 + self._optimistic_counter)
+        my_id = int(self._client.options.get("my_id") or 0)
+        msg: dict[str, Any] = {
+            "@type": "message",
+            "id": temp_id,
+            "chat_id": chat_id,
+            "is_outgoing": True,
+            "_nvgram_optimistic": True,
+            "date": int(time.time()),
+            "sending_state": {"@type": "messageSendingStatePending"},
+            "sender_id": {"@type": "messageSenderUser", "user_id": my_id},
+            "content": content,
+        }
+        if reply_id > 0:
+            msg["reply_to"] = {
+                "@type": "messageReplyToMessage",
+                "chat_id": chat_id,
+                "message_id": reply_id,
+            }
+        self._msg_list.append_message(msg)
+        row = len(self._msg_list._model.messages) - 1
+        if row >= 0:
+            item = self._msg_list._model.GetItem(row)
+            self._msg_list.EnsureVisible(item)
+        return temp_id
+
+    def _remove_optimistic_message(self, temp_id: int) -> None:
+        if not temp_id:
+            return
+        model = self._msg_list._model
+        for idx, m in enumerate(model.messages):
+            if m.get("id") == temp_id and m.get("_nvgram_optimistic"):
+                del model.messages[idx]
+                model._text_cache.pop(temp_id, None)
+                model.RowDeleted(idx)
+                return
+
+    def _match_optimistic_index(self, incoming: dict[str, Any]) -> int | None:
+        if not incoming.get("is_outgoing"):
+            return None
+        in_content = incoming.get("content") or {}
+        in_type = in_content.get("@type")
+        in_text = str((in_content.get("text") or {}).get("text", "")).strip()
+        for idx, m in enumerate(self._msg_list._model.messages):
+            if not m.get("_nvgram_optimistic"):
+                continue
+            m_content = m.get("content") or {}
+            if m_content.get("@type") != in_type:
+                continue
+            if in_type == "messageText":
+                m_text = str((m_content.get("text") or {}).get("text", "")).strip()
+                if m_text == in_text:
+                    return idx
+            elif in_type == "messageVoiceNote":
+                return idx
+        return None
+
     def _on_new_message(self, event: NewMessageReceived) -> None:
         if event.chat_id == self._chat_id:
-            self._msg_list.append_message(event.message)
+            match_idx = self._match_optimistic_index(event.message)
+            if match_idx is not None:
+                model = self._msg_list._model
+                old_id = model.messages[match_idx].get("id")
+                model.messages[match_idx] = event.message
+                if old_id is not None:
+                    model._text_cache.pop(old_id, None)
+                new_id = int(event.message.get("id", -1))
+                model._text_cache.pop(new_id, None)
+                model.RowChanged(match_idx)
+            else:
+                self._msg_list.append_message(event.message)
+                if event.message.get("is_outgoing"):
+                    row = len(self._msg_list._model.messages) - 1
+                    if row >= 0:
+                        self._msg_list.EnsureVisible(self._msg_list._model.GetItem(row))
             self._prefetch_missing_replies([event.message])
             self._start_bot_btn.Hide()
             rm = event.message.get("reply_markup", {})
@@ -1493,13 +1715,19 @@ class ConversationPanel(wx.Panel):
                     return
             self._msg_list.SetFocus()
             return
+        if code == wx.WXK_ESCAPE and self._audio_svc.is_recording:
+            self._cancel_voice_recording()
+            return
         if code == wx.WXK_ESCAPE and self._reply_to_id > 0:
             self._cancel_reply()
+            return
+        if event.GetModifiers() == wx.MOD_CONTROL and code == ord("R"):
+            self._on_toggle_voice_record(event)
             return
         if event.ControlDown() and code == ord("O"):
             self._on_attach_file(event)
             return
-        if event.ControlDown() and code == ord("V"):
+        if event.GetModifiers() == wx.MOD_CONTROL and code == ord("V"):
             if self._handle_clipboard_paste():
                 return
         if event.GetModifiers() == wx.MOD_CONTROL and code == ord("B"):
@@ -1541,46 +1769,233 @@ class ConversationPanel(wx.Panel):
         self._input_ctrl.SetValue(val[:start] + snippet + val[end:])
         self._input_ctrl.SetInsertionPoint(start + len(snippet))
 
+    @staticmethod
+    def _read_clipboard_bytes(mime: str) -> bytes | None:
+        fmt = wx.DataFormat(mime)
+        if not wx.TheClipboard.IsSupported(fmt):
+            return None
+        obj = wx.CustomDataObject(fmt)
+        if not wx.TheClipboard.GetData(obj):
+            return None
+        raw = obj.GetData()
+        if not raw:
+            return None
+        data = bytes(raw)
+        return data if data else None
+
+    @staticmethod
+    def _write_temp_file(data: bytes, suffix: str) -> str:
+        tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
+        try:
+            tmp.write(data)
+        finally:
+            tmp.close()
+        return tmp.name
+
+    @staticmethod
+    def _retrieve_portal_file_transfer(key: str) -> list[str]:
+        """Resolve an xdg-desktop-portal FileTransfer key via gdbus (no gi/GTK GType conflicts)."""
+        cleaned = key.replace("\x00", "").strip()
+        if not cleaned:
+            return []
+        try:
+            proc = subprocess.run(
+                [
+                    "gdbus",
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.freedesktop.portal.Documents",
+                    "--object-path",
+                    "/org/freedesktop/portal/documents",
+                    "--method",
+                    "org.freedesktop.portal.FileTransfer.RetrieveFiles",
+                    cleaned,
+                    "{}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode != 0:
+                logger.debug("gdbus RetrieveFiles failed: %s", proc.stderr.strip())
+                return []
+            # gdbus prints e.g.: (['/run/user/1000/doc/abc123/file.png'],)
+            paths = re.findall(r"'((?:\\'|[^'])*)'", proc.stdout)
+            resolved = [p.replace("\\'", "'") for p in paths]
+            return [p for p in resolved if Path(p).is_file()]
+        except Exception as err:
+            logger.debug("FileTransfer portal RetrieveFiles failed: %s", err)
+            return []
+
+    async def _resolve_and_confirm_portal_files(self, key: str) -> None:
+        paths = await asyncio.to_thread(self._retrieve_portal_file_transfer, key)
+        if paths:
+            wx.CallAfter(
+                self._confirm_and_send_files,
+                paths,
+                f"Send {len(paths)} Pasted File(s)",
+                False,
+            )
+        else:
+            await self._bus.publish(
+                SpeechAnnounceRequested(
+                    "Cannot access the copied file from clipboard. Try Attach instead.",
+                    True,
+                )
+            )
+
+    def _extract_clipboard_attachment(self) -> tuple[list[str], str, bool] | None:
+        """Return (paths, dialog_title, is_temp) for clipboard files, SVG, or images."""
+        saw_file_uris = False
+
+        # 0. XDG Desktop Portal FileTransfer (zero-permission Flatpak copy-paste)
+        raw_portal_key = self._read_clipboard_bytes("application/vnd.portal.filetransfer")
+        if raw_portal_key:
+            key_text = raw_portal_key.decode("utf-8", errors="ignore").replace("\x00", "").strip()
+            if key_text:
+                return [], f"PORTAL_TRANSFER:{key_text}", False
+
+        # 1. Native file list (Windows/macOS and some Linux apps)
+        if wx.TheClipboard.IsSupported(wx.DataFormat(wx.DF_FILENAME)):
+            file_obj = wx.FileDataObject()
+            if wx.TheClipboard.GetData(file_obj):
+                paths = [p for p in file_obj.GetFilenames() if Path(p).is_file()]
+                if paths:
+                    return paths, f"Send {len(paths)} Pasted File(s)", False
+                if file_obj.GetFilenames():
+                    saw_file_uris = True
+
+        # 2. Linux/GTK file managers (Nautilus, Dolphin, Thunar, PCManFM, etc.)
+        for mime in ("x-special/gnome-copied-files", "text/uri-list"):
+            raw = self._read_clipboard_bytes(mime)
+            if raw:
+                paths = parse_clipboard_uri_list(raw)
+                if paths:
+                    return paths, f"Send {len(paths)} Pasted File(s)", False
+                if extract_clipboard_raw_paths(raw):
+                    saw_file_uris = True
+
+        # 3. Vector SVG image clipboard format (keep lossless .svg)
+        svg_bytes = self._read_clipboard_bytes("image/svg+xml")
+        if svg_bytes:
+            cleaned = svg_bytes.rstrip(b"\x00")
+            if cleaned:
+                return [self._write_temp_file(cleaned, ".svg")], "Send Pasted SVG", True
+
+        # 4. Raw image MIME formats (screenshots, browsers, editors)
+        for mime, suffix in _CLIPBOARD_IMAGE_FORMATS:
+            img_bytes = self._read_clipboard_bytes(mime)
+            if img_bytes:
+                return [self._write_temp_file(img_bytes, suffix)], "Send Pasted Image", True
+
+        # 5. Bitmap fallback (screenshots / apps exposing only DF_BITMAP)
+        if wx.TheClipboard.IsSupported(wx.DataFormat(wx.DF_BITMAP)):
+            bmp_obj = wx.BitmapDataObject()
+            if wx.TheClipboard.GetData(bmp_obj):
+                bmp = bmp_obj.GetBitmap()
+                if bmp.IsOk():
+                    img = bmp.ConvertToImage()
+                    tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+                    tmp.close()
+                    if img.SaveFile(tmp.name, wx.BITMAP_TYPE_PNG):
+                        return [tmp.name], "Send Pasted Image", True
+                    try:
+                        Path(tmp.name).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        # 6. Plain-text standalone SVG markup OR plain-text local file paths / file:// URIs
+        if wx.TheClipboard.IsSupported(wx.DataFormat(wx.DF_UNICODETEXT)) or wx.TheClipboard.IsSupported(wx.DataFormat(wx.DF_TEXT)):
+            text_obj = wx.TextDataObject()
+            if wx.TheClipboard.GetData(text_obj):
+                text = text_obj.GetText()
+                if is_clipboard_svg_markup(text):
+                    svg_data = text.replace("\x00", "").strip().encode("utf-8")
+                    return [self._write_temp_file(svg_data, ".svg")], "Send Pasted SVG", True
+                text_paths = parse_clipboard_plain_text_files(text)
+                if text_paths:
+                    return text_paths, f"Send {len(text_paths)} Pasted File(s)", False
+
+        if saw_file_uris:
+            return [], "INACCESSIBLE_FILES", False
+        return None
+
     def _handle_clipboard_paste(self) -> bool:
         if self._chat_id is None or not wx.TheClipboard.Open():
             return False
         try:
-            if wx.TheClipboard.IsSupported(wx.DataFormat(wx.DF_BITMAP)):
-                bmp_obj = wx.BitmapDataObject()
-                if wx.TheClipboard.GetData(bmp_obj):
-                    bmp = bmp_obj.GetBitmap()
-                    if bmp.IsOk():
-                        img = bmp.ConvertToImage()
-                        tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
-                        tmp.close()
-                        img.SaveFile(tmp.name, wx.BITMAP_TYPE_PNG)
-                        wx.CallAfter(self._confirm_and_send_files, [tmp.name], "Send Pasted Image")
-                        return True
-            if wx.TheClipboard.IsSupported(wx.DataFormat(wx.DF_FILENAME)):
-                file_obj = wx.FileDataObject()
-                if wx.TheClipboard.GetData(file_obj):
-                    paths = [p for p in file_obj.GetFilenames() if Path(p).is_file()]
-                    if paths:
-                        wx.CallAfter(
-                            self._confirm_and_send_files,
-                            paths,
-                            f"Send {len(paths)} Pasted File(s)",
-                        )
-                        return True
+            extracted = self._extract_clipboard_attachment()
+        except Exception as err:
+            logger.warning("Clipboard paste failed: %s", err)
+            return False
         finally:
             wx.TheClipboard.Close()
-        return False
+        if extracted is None:
+            return False
+        paths, title, is_temp = extracted
+        if title.startswith("PORTAL_TRANSFER:"):
+            key = title.split(":", 1)[1]
+            self._run_async(self._resolve_and_confirm_portal_files(key))
+            return True
+        if title == "INACCESSIBLE_FILES":
+            self._bus.publish_soon(
+                SpeechAnnounceRequested(
+                    "Cannot access the copied file from clipboard. Try Attach instead.",
+                    True,
+                )
+            )
+            return True
+        wx.CallAfter(self._confirm_and_send_files, paths, title, is_temp)
+        return True
 
-    def _confirm_and_send_files(self, paths: list[str], title: str) -> None:
-        dlg = wx.TextEntryDialog(
-            self,
-            f"Optional caption for {len(paths)} file(s):",
-            title,
-            "",
-        )
-        if dlg.ShowModal() == wx.ID_OK:
-            self._send_files(paths, dlg.GetValue())
-        dlg.Destroy()
+    def _prompt_attachment_caption(self, paths: list[str], title: str) -> str | None:
+        """Show an accessible caption dialog with Send / Cancel buttons. Returns None on cancel."""
+        if len(paths) == 1:
+            prompt = f"Optional caption for {Path(paths[0]).name}:"
+        else:
+            prompt = f"Optional caption for {len(paths)} files:"
+        dlg = wx.Dialog(self, title=title, size=(420, -1))
+        root = wx.BoxSizer(wx.VERTICAL)
+        root.Add(wx.StaticText(dlg, label=prompt), 0, wx.ALL | wx.EXPAND, 12)
+        caption_ctrl = wx.TextCtrl(dlg, style=wx.TE_PROCESS_ENTER, name="Caption")
+        caption_ctrl.SetHint("Optional caption...")
+        root.Add(caption_ctrl, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.EXPAND, 12)
+
+        btn_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        send_btn = wx.Button(dlg, wx.ID_OK, label="Send")
+        send_btn.SetDefault()
+        cancel_btn = wx.Button(dlg, wx.ID_CANCEL, label="Cancel")
+        btn_sizer.AddStretchSpacer(1)
+        btn_sizer.Add(cancel_btn, 0, wx.RIGHT, 8)
+        btn_sizer.Add(send_btn, 0)
+        root.Add(btn_sizer, 0, wx.ALL | wx.EXPAND, 12)
+
+        dlg.SetSizerAndFit(root)
+        dlg.CentreOnParent()
+        caption_ctrl.Bind(wx.EVT_TEXT_ENTER, lambda _e: dlg.EndModal(wx.ID_OK))
+        caption_ctrl.SetFocus()
+
+        try:
+            if dlg.ShowModal() == wx.ID_OK:
+                return caption_ctrl.GetValue()
+            return None
+        finally:
+            dlg.Destroy()
+
+    def _confirm_and_send_files(
+        self, paths: list[str], title: str, is_temp: bool = False
+    ) -> None:
+        caption = self._prompt_attachment_caption(paths, title)
+        if caption is not None:
+            self._send_files(paths, caption)
+        elif is_temp:
+            for p in paths:
+                try:
+                    Path(p).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _trigger_inline_query(self, bot_username: str, query: str, seq: int) -> None:
         if self._chat_id is None:
@@ -2214,8 +2629,13 @@ class ConversationPanel(wx.Panel):
             self._delete_selected()
         elif code == wx.WXK_F2 or (event.ControlDown() and code == ord("E")):
             self._edit_selected()
-        elif event.GetModifiers() == wx.MOD_CONTROL and code == ord("R"):
+        elif event.GetModifiers() == (wx.MOD_CONTROL | wx.MOD_SHIFT) and code == ord("R"):
             self._reply_selected()
+        elif event.GetModifiers() == wx.MOD_CONTROL and code == ord("R"):
+            self._on_toggle_voice_record(None)
+        elif event.GetModifiers() == wx.MOD_CONTROL and code == ord("V"):
+            if not self._handle_clipboard_paste():
+                event.Skip()
         elif event.ControlDown() and code == ord("C"):
             self._copy_selected()
         elif event.GetModifiers() == wx.MOD_CONTROL and code == ord("S"):
@@ -2283,7 +2703,7 @@ class ConversationPanel(wx.Panel):
         )
         can_viewers = not is_channel and bool(msg.get("can_get_read_date", True))
 
-        m_reply = menu.Append(wx.ID_ANY, "&Reply\tCtrl+R")
+        m_reply = menu.Append(wx.ID_ANY, "&Reply\tCtrl+Shift+R")
         m_quote_reply = menu.Append(wx.ID_ANY, "Reply with &Quote...")
         m_edit = menu.Append(wx.ID_ANY, "&Edit\tCtrl+E") if can_edit else None
         m_copy = menu.Append(wx.ID_ANY, "&Copy Text\tCtrl+C")
@@ -2841,7 +3261,7 @@ class ConversationPanel(wx.Panel):
         if btns:
             ok_btn = dlg.FindWindow(wx.ID_OK)
             if ok_btn is not None:
-                ok_btn.SetLabel("&Delete")
+                ok_btn.SetLabel("Delete")
             root.Add(btns, 0, wx.ALL | wx.EXPAND, 10)
         dlg.SetSizerAndFit(root)
         dlg.CentreOnParent()
@@ -2871,9 +3291,9 @@ class ConversationPanel(wx.Panel):
         dlg.Destroy()
         if not paths:
             return
-        caption = wx.GetTextFromUser(
-            "Optional caption (leave blank for none):", "Attachment Caption", "", self
-        )
+        caption = self._prompt_attachment_caption(paths, "Attachment Caption")
+        if caption is None:
+            return
         self._send_files(paths, caption)
 
     def _send_files(self, paths: list[str], caption: str = "") -> None:
@@ -2881,13 +3301,27 @@ class ConversationPanel(wx.Panel):
             return
         reply_id = self._reply_to_id
         self._cancel_reply()
+        chat_id = self._chat_id
+        thread_id = self._message_thread_id
+
+        # Ensure every path exists and is readable (portal paths can expire or be FUSE-backed)
+        usable_paths: list[str] = []
+        for raw_path in paths:
+            p = Path(raw_path)
+            if not p.is_file():
+                msg = f"Cannot send file: not found ({raw_path})"
+                logger.error(msg)
+                self._bus.publish_soon(SpeechAnnounceRequested(msg, True))
+                wx.MessageBox(msg, "File not sent", wx.OK | wx.ICON_ERROR, self)
+                return
+            usable_paths.append(str(p))
 
         photo_exts = {".jpg", ".jpeg", ".png", ".webp"}
         video_exts = {".mp4", ".mov", ".mkv", ".avi", ".webm"}
         audio_exts = {".mp3", ".ogg", ".flac", ".wav", ".m4a", ".opus"}
 
-        if len(paths) > 1:
-            exts = {Path(p).suffix.lower() for p in paths}
+        if len(usable_paths) > 1:
+            exts = {Path(p).suffix.lower() for p in usable_paths}
             if exts <= photo_exts:
                 kind = "photo"
             elif exts <= video_exts:
@@ -2896,53 +3330,73 @@ class ConversationPanel(wx.Panel):
                 kind = "audio"
             else:
                 kind = "document"
-            self._run_async(
-                self._msg_svc.send_media_album(
-                    self._chat_id,
-                    paths,
-                    kind,
-                    caption=caption,
-                    reply_to_message_id=reply_id,
-                    message_thread_id=self._message_thread_id,
-                )
-            )
-            return
-
-        path = paths[0]
-        ext = Path(path).suffix.lower()
-        if ext in photo_exts:
-            coro = self._msg_svc.send_photo(
-                self._chat_id,
-                path,
-                caption,
+            coro = self._msg_svc.send_media_album(
+                chat_id,
+                usable_paths,
+                kind,
+                caption=caption,
                 reply_to_message_id=reply_id,
-                message_thread_id=self._message_thread_id,
-            )
-        elif ext in video_exts:
-            coro = self._msg_svc.send_video(
-                self._chat_id,
-                path,
-                caption,
-                reply_to_message_id=reply_id,
-                message_thread_id=self._message_thread_id,
-            )
-        elif ext in audio_exts:
-            coro = self._msg_svc.send_audio(
-                self._chat_id,
-                path,
-                caption,
-                reply_to_message_id=reply_id,
-                message_thread_id=self._message_thread_id,
+                message_thread_id=thread_id,
             )
         else:
-            coro = self._msg_svc.send_document(
-                self._chat_id,
-                path,
-                caption,
-                reply_to_message_id=reply_id,
-                message_thread_id=self._message_thread_id,
-            )
-        self._run_async(coro)
+            path = usable_paths[0]
+            ext = Path(path).suffix.lower()
+            if ext in photo_exts:
+                coro = self._msg_svc.send_photo(
+                    chat_id,
+                    path,
+                    caption,
+                    reply_to_message_id=reply_id,
+                    message_thread_id=thread_id,
+                )
+            elif ext in video_exts:
+                coro = self._msg_svc.send_video(
+                    chat_id,
+                    path,
+                    caption,
+                    reply_to_message_id=reply_id,
+                    message_thread_id=thread_id,
+                )
+            elif ext in audio_exts:
+                coro = self._msg_svc.send_audio(
+                    chat_id,
+                    path,
+                    caption,
+                    reply_to_message_id=reply_id,
+                    message_thread_id=thread_id,
+                )
+            elif ext == ".gif":
+                coro = self._msg_svc.send_animation(
+                    chat_id,
+                    file_path=path,
+                    caption=caption,
+                    reply_to_message_id=reply_id,
+                    message_thread_id=thread_id,
+                )
+            else:
+                coro = self._msg_svc.send_document(
+                    chat_id,
+                    path,
+                    caption,
+                    reply_to_message_id=reply_id,
+                    message_thread_id=thread_id,
+                )
+
+        def _on_done(fut: Any) -> None:
+            if not self or fut.cancelled():
+                return
+            exc = fut.exception()
+            if exc is not None:
+                err_msg = f"Failed to send file: {exc}"
+                logger.error(err_msg)
+                self._bus.publish_soon(SpeechAnnounceRequested(err_msg, True))
+                wx.MessageBox(str(exc), "File not sent", wx.OK | wx.ICON_ERROR, self)
+            else:
+                self._bus.publish_soon(SpeechAnnounceRequested("Sending file", False))
+
+        future = self._run_async(coro)
+        if future is not None and hasattr(future, "add_done_callback"):
+            future.add_done_callback(lambda f: wx.CallAfter(_on_done, f))
 
     def _on_composer_more(self, _event: wx.CommandEvent) -> None:
         if self._chat_id is None:
@@ -3008,31 +3462,75 @@ class ConversationPanel(wx.Panel):
         dlg.ShowModal()
         dlg.Destroy()
 
-    def _on_toggle_voice_record(self, _event: wx.CommandEvent) -> None:
+    def _set_recording_ui(self, active: bool) -> None:
+        controls = (
+            self._msg_label,
+            self._input_ctrl,
+            self._attach_btn,
+            self._more_btn,
+            self._send_btn,
+        )
+        for ctrl in controls:
+            ctrl.Enable(not active)
+            ctrl.Show(not active)
+        if active:
+            self._voice_msg_btn.SetLabel("Stop and Send Recording")
+            self._voice_msg_btn.Enable(True)
+            self.Layout()
+            self._voice_msg_btn.SetFocus()
+        else:
+            self._voice_msg_btn.SetLabel("Voice Message")
+            self._voice_msg_btn.Enable(True)
+            self.Layout()
+            if self._input_ctrl.IsShown():
+                self._input_ctrl.SetFocus()
+
+    def _cancel_voice_recording(self) -> None:
+        if self._audio_svc.cancel_recording():
+            self._set_recording_ui(False)
+            if hasattr(self._audio_svc, "play_earcon"):
+                self._audio_svc.play_earcon("record_discard")
+            self._bus.publish_soon(SpeechAnnounceRequested("Recording cancelled", True))
+
+    def _on_toggle_voice_record(self, _event: wx.Event | None) -> None:
         if self._chat_id is None:
             return
         if not self._audio_svc.is_recording:
             try:
                 self._audio_svc.start_recording()
-                self._voice_msg_btn.SetLabel("Recording... Press to &Stop")
+                self._set_recording_ui(True)
                 self._run_async(
-                    self._bus.publish(SpeechAnnounceRequested("Recording voice message", True))
+                    self._bus.publish(
+                        SpeechAnnounceRequested(
+                            "Recording voice message. Press Ctrl+R to stop and send, or Escape to cancel.",
+                            True,
+                        )
+                    )
                 )
             except Exception as err:
                 self._run_async(
                     self._bus.publish(SpeechAnnounceRequested(f"Microphone error: {err}", True))
                 )
         else:
-            self._voice_msg_btn.SetLabel("Sending...")
-            self._voice_msg_btn.Enable(False)
-            self._run_async(self._finish_voice_recording(self._chat_id))
+            chat_id = self._chat_id
+            # Immediately restore composer UI and show optimistic voice message in list
+            self._set_recording_ui(False)
+            temp_id = self._append_optimistic_message(
+                chat_id,
+                {
+                    "@type": "messageVoiceNote",
+                    "voice_note": {"duration": 0, "voice": {}},
+                },
+            )
+            self._run_async(self._finish_voice_recording(chat_id, temp_id))
 
-    async def _finish_voice_recording(self, chat_id: int) -> None:
+    async def _finish_voice_recording(self, chat_id: int, temp_id: int = 0) -> None:
         try:
             path, duration = await self._audio_svc.stop_recording()
             await self._msg_svc.send_voice_note(chat_id, path, duration)
             await self._bus.publish(SpeechAnnounceRequested("Voice message sent", False))
         except Exception as err:
+            wx.CallAfter(self._remove_optimistic_message, temp_id)
             await self._bus.publish(
                 SpeechAnnounceRequested(f"Failed to send voice message: {err}", True)
             )
@@ -3040,8 +3538,9 @@ class ConversationPanel(wx.Panel):
             wx.CallAfter(self._reset_voice_button)
 
     def _reset_voice_button(self) -> None:
-        self._voice_msg_btn.SetLabel("Voice &Message")
-        self._voice_msg_btn.Enable(True)
+        if not self._audio_svc.is_recording:
+            self._voice_msg_btn.SetLabel("Voice Message")
+            self._voice_msg_btn.Enable(True)
 
     def _open_bot_buttons(self) -> None:
         msg = self._msg_list.get_selected_message()
@@ -3081,14 +3580,23 @@ class ConversationPanel(wx.Panel):
         chat_id = self._chat_id
         self._cancel_reply()
         self._input_ctrl.Clear()
+        temp_id = 0
+        if not when_online and not options.get("scheduling_state"):
+            temp_id = self._append_optimistic_message(
+                chat_id,
+                {"@type": "messageText", "text": {"text": text, "entities": []}},
+                reply_id=reply_id,
+            )
         future = self._run_async(self._send_text_async(chat_id, text, reply_id, reply_quote, thread_id, when_online, **options))
         if future is not None:
-            future.add_done_callback(lambda f: wx.CallAfter(self._send_finished, f, chat_id, thread_id, text, when_online))
+            future.add_done_callback(lambda f: wx.CallAfter(self._send_finished, f, chat_id, thread_id, text, when_online, temp_id))
 
-    def _send_finished(self, future, cid, thread, text, online):
+    def _send_finished(self, future, cid, thread, text, online, temp_id=0):
         if not self or future.cancelled():
             return
         if future.exception():
+            if cid == self._chat_id:
+                self._remove_optimistic_message(temp_id)
             if cid == self._chat_id and thread == self._message_thread_id and not self._input_ctrl.GetValue():
                 self._input_ctrl.SetValue(text)
             wx.MessageBox(str(future.exception()), "Message not sent", wx.OK | wx.ICON_ERROR, self)
