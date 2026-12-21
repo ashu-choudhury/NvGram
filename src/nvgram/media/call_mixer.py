@@ -58,6 +58,67 @@ def mix_pcm16(chunks: list[bytes]) -> bytes:
     return array("h", (max(-32768, min(32767, v)) for v in acc_py)).tobytes()
 
 
+def mono_to_stereo(mono_pcm: bytes) -> bytes:
+    """Duplicate signed PCM16 mono samples identically to Left and Right channels."""
+    if not mono_pcm:
+        return b""
+    usable = len(mono_pcm) & ~1
+    if usable <= 0:
+        return b""
+    if _np is not None:
+        arr = _np.frombuffer(mono_pcm[:usable], dtype=_np.int16)
+        return _np.repeat(arr, 2).tobytes()
+    mono = array("h")
+    mono.frombytes(mono_pcm[:usable])
+    out = array("h", [0]) * (len(mono) * 2)
+    out[0::2] = mono
+    out[1::2] = mono
+    return out.tobytes()
+
+
+def mix_mono_into_stereo(mono_pcm: bytes, stereo_pcm: bytes) -> bytes:
+    """Overlay signed PCM16 mono onto L and R of a stereo PCM16 frame with no attenuation.
+
+    When ``mono_pcm`` is silence, the returned frame is bit-for-bit identical to
+    ``stereo_pcm``. When ``stereo_pcm`` is empty, returns dual-mono ``mono_pcm``.
+    """
+    if not stereo_pcm:
+        return mono_to_stereo(mono_pcm)
+    stereo_len = len(stereo_pcm) & ~3  # multiple of 4 bytes (2ch * int16)
+    if stereo_len <= 0:
+        return mono_to_stereo(mono_pcm)
+    if not mono_pcm:
+        return stereo_pcm[:stereo_len]
+    mono_len = len(mono_pcm) & ~1
+    if mono_len <= 0:
+        return stereo_pcm[:stereo_len]
+
+    frames = stereo_len // 4
+    mono_frames = min(frames, mono_len // 2)
+
+    if _np is not None:
+        st = _np.frombuffer(stereo_pcm[:stereo_len], dtype=_np.int16).astype(_np.int32).reshape(frames, 2)
+        mn = _np.frombuffer(mono_pcm[: mono_frames * 2], dtype=_np.int16).astype(_np.int32)
+        st[:mono_frames, 0] += mn
+        st[:mono_frames, 1] += mn
+        return _np.clip(st, -32768, 32767).astype(_np.int16).tobytes()
+
+    st_arr = array("h")
+    st_arr.frombytes(stereo_pcm[:stereo_len])
+    mn_arr = array("h")
+    mn_arr.frombytes(mono_pcm[: mono_frames * 2])
+    out = array("h", st_arr)
+    for i in range(mono_frames):
+        m = mn_arr[i]
+        li = i * 2
+        ri = li + 1
+        lv = st_arr[li] + m
+        rv = st_arr[ri] + m
+        out[li] = -32768 if lv < -32768 else (32767 if lv > 32767 else lv)
+        out[ri] = -32768 if rv < -32768 else (32767 if rv > 32767 else rv)
+    return out.tobytes()
+
+
 def make_chime(
     freqs: tuple[float, ...] = (523.25, 659.25),
     *,
