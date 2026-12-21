@@ -242,6 +242,12 @@ class CallDialog(wx.Frame):
         self._e2ee_btn.Bind(wx.EVT_BUTTON, self._on_e2ee_clicked)
         sizer.Add(self._e2ee_btn, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
 
+        self._sys_audio_cb = wx.CheckBox(panel, label="Share &system audio")
+        self._sys_audio_cb.SetName("Share system audio")
+        self._sys_audio_cb.SetValue(bool(getattr(self._calls, "system_audio_enabled", False)))
+        self._sys_audio_cb.Bind(wx.EVT_CHECKBOX, self._on_system_audio_toggle)
+        sizer.Add(self._sys_audio_cb, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+
         sizer.AddStretchSpacer(1)
 
         row = wx.BoxSizer(wx.HORIZONTAL)
@@ -370,6 +376,12 @@ class CallDialog(wx.Frame):
         with _CallAudioSettingsDialog(self, self._calls) as dlg:
             dlg.ShowModal()
 
+    def _on_system_audio_toggle(self, _event: wx.CommandEvent) -> None:
+        want = bool(self._sys_audio_cb.GetValue())
+        actual = bool(self._calls.set_system_audio_enabled(want))
+        if actual != want:
+            self._sys_audio_cb.SetValue(actual)
+
     def _on_call_state(self, event: CallStateChanged) -> None:
         if self._closing:
             return
@@ -431,6 +443,9 @@ class CallDialog(wx.Frame):
         self._merge_btn.Enable(self._calls.is_merged or ready_count >= 2)
         self._mute_btn.Enable(sess.state == "callStateReady")
         self._mute_btn.SetLabel("Unmute" if sess.is_muted else "M&ute")
+        sys_avail = getattr(self._calls, "system_audio_available", True)
+        self._sys_audio_cb.Enable(sess.state == "callStateReady" and bool(sys_avail))
+        self._sys_audio_cb.SetValue(bool(getattr(self._calls, "system_audio_enabled", False)))
         self.Layout()
 
     @staticmethod
