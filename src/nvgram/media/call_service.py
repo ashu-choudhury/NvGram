@@ -45,8 +45,12 @@ from nvgram.media.call_mixer import (
     JOIN_CHIME_FRAMES,
     LEAVE_CHIME_FRAMES,
     ConferenceMixer,
+    mix_mono_into_stereo,
+    mix_pcm16,
+    mono_to_stereo,
 )
 from nvgram.media.denoise import LEVELS, RATE, SAMPLES, NoiseFilter
+from nvgram.media.system_audio import SYS_AUDIO_CHANNELS, SystemAudioCapture
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +129,9 @@ class CallService:
         self._selected_mic: str = ""
         self._selected_speaker: str = ""
         self.noise_levels = (0, 0)
+        self._sys_audio = SystemAudioCapture()
+        self._system_audio_enabled: bool = False
+        self._capture_channels: int = _AUDIO_CHANNELS
         self._audio_io: dict[int, _AudioIO] = {}
         # Signaling that arrived from Telegram before ntgcalls had a call object
         # for that user; flushed into ntgcalls as soon as the P2P session exists.
@@ -140,6 +147,9 @@ class CallService:
         self._unsubs.clear()
         for key in list(self._audio_io):
             self._stop_audio_io(key)
+        self._sys_audio.stop()
+        self._system_audio_enabled = False
+        self._capture_channels = _AUDIO_CHANNELS
         self._mixer.clear()
         self.is_merged = False
         self._webrtc = None
@@ -161,6 +171,72 @@ class CallService:
             if io.rx_filter.level != speaker:
                 io.rx_filter = NoiseFilter(speaker)
 
+    @property
+    def system_audio_enabled(self) -> bool:
+        return self._system_audio_enabled
+
+    @property
+    def system_audio_available(self) -> bool:
+        return self._sys_audio.is_supported()
+
+    def set_system_audio_enabled(self, enabled: bool) -> bool:
+        """Enable or disable true-stereo desktop audio sharing (excluding NVGram)."""
+        if enabled:
+            if not self._sys_audio.is_running and not self._sys_audio.start():
+                err = self._sys_audio.last_error or "System audio unavailable."
+                self._system_audio_enabled = False
+                self._bus.publish_soon(
+                    SpeechAnnounceRequested(f"System audio sharing failed. {err}", True)
+                )
+                return False
+            self._system_audio_enabled = True
+            self._capture_channels = SYS_AUDIO_CHANNELS
+            self._submit(self._reconfigure_capture_channels(SYS_AUDIO_CHANNELS))
+            self._bus.publish_soon(SpeechAnnounceRequested("System audio sharing on.", True))
+            return True
+
+        self._system_audio_enabled = False
+        self._sys_audio.stop()
+        self._capture_channels = _AUDIO_CHANNELS
+        self._submit(self._reconfigure_capture_channels(_AUDIO_CHANNELS))
+        self._bus.publish_soon(SpeechAnnounceRequested("System audio sharing off.", True))
+        return False
+
+    async def _reconfigure_capture_channels(self, channels: int) -> None:
+        """Switch ntgcalls StreamMode.CAPTURE between mono (1) and stereo (2)."""
+        if self._webrtc is None:
+            return
+        source_type = getattr(ntgcalls.MediaSource, "EXTERNAL", ntgcalls.MediaSource.DEVICE)
+        if source_type == ntgcalls.MediaSource.DEVICE:
+            return
+        for sess in list(self.calls.values()):
+            if not sess.media_started:
+                continue
+            try:
+                await self._webrtc.set_stream_sources(
+                    sess.user_id,
+                    ntgcalls.StreamMode.CAPTURE,
+                    ntgcalls.MediaDescription(
+                        microphone=ntgcalls.AudioDescription(
+                            source_type,
+                            _AUDIO_SAMPLE_RATE,
+                            channels,
+                            "",
+                            False,
+                        ),
+                        speaker=None,
+                        camera=None,
+                        screen=None,
+                    ),
+                )
+            except Exception:
+                logger.warning(
+                    "Could not switch capture stream to %d ch for key=%s",
+                    channels,
+                    sess.user_id,
+                    exc_info=True,
+                )
+
     def diagnostics(self) -> str:
         lines = []
         for io in self._audio_io.copy().values():
@@ -170,6 +246,15 @@ class CallService:
                 f"Mic drops {io.capture_drops}, playback underruns {io.underruns}, "
                 f"playback drops {io.playback_drops}."
             )
+        if self._system_audio_enabled:
+            apps = ", ".join(self._sys_audio.active_apps) or "none yet"
+            err = f" Error: {self._sys_audio.last_error}." if self._sys_audio.last_error else ""
+            lines.append(
+                f"System audio sharing ON (stereo {RATE} Hz). "
+                f"Apps: {apps}. Peak {self._sys_audio.peak}%, drops {self._sys_audio.drops}.{err}"
+            )
+        else:
+            lines.append("System audio sharing off.")
         return " ".join(lines) or "No active call audio."
 
     async def history(self, offset: str = "", only_missed: bool = False) -> dict[str, Any]:
@@ -278,6 +363,17 @@ class CallService:
                 tx_pcm = io.tx_filter.process(pcm)
                 if self.is_merged and io.owner is not None:
                     tx_pcm = self._mixer.mix_outgoing(key, tx_pcm)
+                if self._capture_channels == SYS_AUDIO_CHANNELS:
+                    sys_pcm = (
+                        self._sys_audio.read_frame(key)
+                        if self._system_audio_enabled and self._sys_audio.is_running
+                        else b""
+                    )
+                    tx_pcm = (
+                        mix_mono_into_stereo(tx_pcm, sys_pcm)
+                        if sys_pcm
+                        else mono_to_stereo(tx_pcm)
+                    )
                 try:
                     await webrtc.send_external_frame(
                         key,
@@ -378,7 +474,7 @@ class CallService:
                         microphone=ntgcalls.AudioDescription(
                             source_type,
                             _AUDIO_SAMPLE_RATE,
-                            _AUDIO_CHANNELS,
+                            self._capture_channels if use_external else _AUDIO_CHANNELS,
                             "" if use_external else mic_id,
                             not use_external,
                         ),
@@ -429,6 +525,7 @@ class CallService:
                 rx_filter=NoiseFilter(self.noise_levels[1]),
             )
             self._audio_io[key] = io
+        self._sys_audio.add_consumer(key)
 
         if playback and io.spk_stream is None:
             spk_dev = self._resolve_sd_device(self._selected_speaker, spks, is_input=False)
@@ -835,6 +932,11 @@ class CallService:
         self._pending_inbound.pop(call_id, None)
         if session is not None:
             self._stop_audio_io(session.user_id)
+            self._sys_audio.remove_consumer(session.user_id)
+            if not self.calls:
+                self._system_audio_enabled = False
+                self._capture_channels = _AUDIO_CHANNELS
+                self._sys_audio.stop()
             if self.is_merged:
                 self._mixer.remove_leg(session.user_id)
                 remaining_ready = [
