@@ -22,6 +22,9 @@ def windows():
     calls.list_audio_devices.return_value = ([], [])
     calls.calls = {1: CallSession(1, 42, False, False)}
     calls.is_merged = False
+    calls.system_audio_enabled = False
+    calls.system_audio_available = True
+    calls.set_system_audio_enabled.side_effect = lambda enabled: enabled
     client = SimpleNamespace(users={42: {"first_name": "Alex"}}, chats={})
     dialogs = []
 
@@ -50,6 +53,7 @@ def test_private_shortcuts_and_close(windows):
 
     press("M")
     calls.set_muted.assert_not_called()
+    assert not dialog._sys_audio_cb.IsEnabled()
     press("A")
     calls.accept_call.assert_called_once_with(1)
     session = calls.calls[1]
@@ -58,6 +62,10 @@ def test_private_shortcuts_and_close(windows):
     session.connected_at = time.monotonic() - 65
     dialog._refresh()
     dialog._tick(None)
+    assert dialog._sys_audio_cb.IsEnabled()
+    dialog._sys_audio_cb.SetValue(True)
+    dialog._on_system_audio_toggle(None)
+    calls.set_system_audio_enabled.assert_called_once_with(True)
     press("M")
     calls.set_muted.assert_called_once_with(1, True)
     press("D")
