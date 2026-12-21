@@ -63,11 +63,13 @@ import sounddevice as sd
 from nvgram.core.event_bus import EventBus
 from nvgram.core.events import (
     CallStateChanged,
+    ConnectionStateChanged,
     FileDownloadProgress,
     MessageSendSucceeded,
     NewMessageReceived,
     PlaybackStateChanged,
 )
+from nvgram.core.notifications import NotificationLimiter
 from nvgram.media.mpris import MPRISService
 from nvgram.media.native_player import NativePlayerBackend, create_native_player
 
@@ -91,6 +93,9 @@ class AudioService:
         self._preferences = preferences
         self._started_at: float = time.time()
         self._last_msg_sound_at: float = 0.0
+        self._notif_limiter = NotificationLimiter(
+            initial_state=str(getattr(client, "connection_state", "") or "")
+        )
         self._recording_stream: sd.RawInputStream | None = None
         self._recorded_chunks: list[bytes] = []
         self._record_start: float = 0.0
@@ -136,11 +141,15 @@ class AudioService:
         self._pcm_cache: dict[str, bytes] = {}
 
         self._unsubs = [
+            self._bus.subscribe(ConnectionStateChanged, self._on_connection_state, weak=False),
             self._bus.subscribe(NewMessageReceived, self._on_new_message, weak=False),
             self._bus.subscribe(MessageSendSucceeded, self._on_message_sent, weak=False),
             self._bus.subscribe(CallStateChanged, self._on_call_state, weak=False),
             self._bus.subscribe(FileDownloadProgress, self._on_file_progress, weak=False),
         ]
+
+    def _on_connection_state(self, event: ConnectionStateChanged) -> None:
+        self._notif_limiter.on_connection_state(event.state)
 
     def _on_file_progress(self, event: FileDownloadProgress) -> None:
         self._file_progress[event.file_id] = event
@@ -995,20 +1004,20 @@ class AudioService:
         msg = event.message
         if msg.get("is_outgoing", False):
             return
-        # Ignore historical/unread messages synced at startup
-        msg_date = int(msg.get("date", 0))
-        if msg_date > 0 and msg_date < self._started_at - 10:
-            return
         # Ignore muted chats
         if self._client is not None:
             chat = self._client.chats.get(event.chat_id, {})
             if int(chat.get("notification_settings", {}).get("mute_for", 0)) > 0:
                 return
-        # Coalesce message bursts so only the most recent message plays a sound
-        now = time.monotonic()
-        if now - self._last_msg_sound_at < 1.5:
+        # Suppress reconnect catch-up backlogs and rate-limit per-chat and global bursts
+        conn_state = (
+            str(getattr(self._client, "connection_state", "") or "")
+            if self._client is not None
+            else None
+        )
+        if not self._notif_limiter.allow(event.chat_id, msg, connection_state=conn_state):
             return
-        self._last_msg_sound_at = now
+        self._last_msg_sound_at = self._notif_limiter.last_allowed_at
 
         pcm = await self._load_sound_pcm("msg_incoming.mp3")
         if pcm:

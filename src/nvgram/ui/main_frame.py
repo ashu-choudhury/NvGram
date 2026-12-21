@@ -28,6 +28,7 @@ from nvgram.core.events import (
     PlaybackStateChanged,
     SpeechAnnounceRequested,
 )
+from nvgram.core.notifications import NotificationLimiter
 from nvgram.media.audio_service import AudioService
 from nvgram.media.call_service import CallService
 from nvgram.services.auth_service import AuthService
@@ -203,6 +204,9 @@ class MainFrame(wx.Frame):
         self._search_rows: list[_ChatRow] = []
         self._started_at: float = time.time()
         self._last_notif_at: float = 0.0
+        self._notif_limiter = NotificationLimiter(
+            initial_state=str(getattr(client, "connection_state", "") or "")
+        )
         self._dialing = False
         self._call_dialogs: dict[int, CallDialog] = {}
 
@@ -621,6 +625,8 @@ class MainFrame(wx.Frame):
         self.SetTitle(f"{base} ({state})" if state else base)
 
     def _connection_changed(self, event):
+        if getattr(self, "_notif_limiter", None) is not None:
+            self._notif_limiter.on_connection_state(event.state)
         state = {
             "connectionStateReady": "Connected",
             "connectionStateWaitingForNetwork": "Offline",
@@ -820,17 +826,14 @@ class MainFrame(wx.Frame):
             return
         if msg.get("is_outgoing", False):
             return
-        msg_date = int(msg.get("date", 0))
-        if msg_date > 0 and msg_date < self._started_at - 10:
-            return
         chat = self._client.chats.get(event.chat_id, {})
         if int(chat.get("notification_settings", {}).get("mute_for", 0)) > 0:
             return
-        reading = self.IsActive() and self._conv_panel.IsShown() and self._conv_panel._chat_id == event.chat_id
-        now = time.monotonic()
-        if now - self._last_notif_at < 1.5:
+        conn_state = str(getattr(self._client, "connection_state", "") or "")
+        if not self._notif_limiter.allow(event.chat_id, msg, connection_state=conn_state):
             return
-        self._last_notif_at = now
+        self._last_notif_at = self._notif_limiter.last_allowed_at
+        reading = self.IsActive() and self._conv_panel.IsShown() and self._conv_panel._chat_id == event.chat_id
         title = chat.get("title", "New Message")
         body = "New message" if self._settings_svc.prefs.private_previews else (self._format_last_message(msg) or "New message")
         if self._settings_svc.prefs.announce_incoming_messages and self.IsActive():
@@ -1508,6 +1511,7 @@ class _DesktopNotifier:
         self._proxy: Any = None
         self._sig_id: int = 0
         self._notif_chats: dict[int, int] = {}
+        self._chat_notif_ids: dict[int, int] = {}
         if sys.platform == "linux" and not os.environ.get("PYTEST_CURRENT_TEST"):
             self._init_dbus()
 
@@ -1549,6 +1553,8 @@ class _DesktopNotifier:
             notif_id, _action = params.unpack()
             chat_id = self._notif_chats.pop(int(notif_id), 0)
             if chat_id:
+                if self._chat_notif_ids.get(chat_id) == int(notif_id):
+                    self._chat_notif_ids.pop(chat_id, None)
                 wx.CallAfter(self._on_open_chat, chat_id)
         except Exception:
             pass
@@ -1556,13 +1562,14 @@ class _DesktopNotifier:
     def notify(self, title: str, body: str, chat_id: int) -> None:
         if self._proxy is not None:
             try:
+                replaces_id = self._chat_notif_ids.get(chat_id, 0)
                 res = self._proxy.call_sync(
                     "Notify",
                     self._glib.Variant(
                         "(susssasa{sv}i)",
                         (
                             "NVGram",
-                            0,
+                            replaces_id,
                             "in.ashuchoudhury.nvgram",
                             title,
                             body,
@@ -1576,7 +1583,14 @@ class _DesktopNotifier:
                     None,
                 )
                 nid = int(res.unpack()[0])
+                prev_id = self._chat_notif_ids.get(chat_id)
+                if prev_id is not None and prev_id != nid:
+                    self._notif_chats.pop(prev_id, None)
+                self._chat_notif_ids[chat_id] = nid
                 self._notif_chats[nid] = chat_id
+                if len(self._chat_notif_ids) > 200:
+                    oldest_chat = next(iter(self._chat_notif_ids))
+                    self._chat_notif_ids.pop(oldest_chat, None)
                 if len(self._notif_chats) > 100:
                     oldest = next(iter(self._notif_chats))
                     self._notif_chats.pop(oldest, None)

@@ -312,3 +312,79 @@ def test_tab_and_shift_tab_traverse_all_message_actions() -> None:
         for c in coros:
             c.close()
         frame.Destroy()
+
+
+def test_arrow_keys_stay_contained_in_message_actions() -> None:
+    app = wx.App.Get() or wx.App(False)
+    frame, panel, coros = _make_panel(app)
+    try:
+        frame.SetSize((900, 600))
+        frame.Show()
+        msg = {
+            "id": 11,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 42},
+            "content": {
+                "@type": "messageText",
+                "text": {
+                    "text": "Visit https://github.com/example/repo or email test@example.com",
+                    "entities": [
+                        {"offset": 6, "length": 31, "type": {"@type": "textEntityTypeUrl"}},
+                        {"offset": 47, "length": 16, "type": {"@type": "textEntityTypeEmailAddress"}},
+                    ],
+                },
+            },
+        }
+        panel._msg_list.set_messages([msg], select_index=0)
+        panel._on_message_selected(msg)
+        children = [
+            c for c in panel._msg_actions_panel.GetChildren() if c.IsShown() and c.AcceptsFocus()
+        ]
+        assert len(children) == 2
+
+        children[0].SetFocus()
+        for _ in range(5):
+            wx.Yield()
+        assert wx.Window.FindFocus() is children[0]
+
+        sim = wx.UIActionSimulator()
+        # Left at the first link must stay on the first link instead of escaping the panel.
+        sim.Char(wx.WXK_LEFT)
+        for _ in range(5):
+            wx.Yield()
+        assert wx.Window.FindFocus() is children[0]
+
+        # Right moves to the second link, and Right at the last link stays put.
+        sim.Char(wx.WXK_RIGHT)
+        for _ in range(5):
+            wx.Yield()
+        assert wx.Window.FindFocus() is children[1]
+
+        sim.Char(wx.WXK_RIGHT)
+        for _ in range(5):
+            wx.Yield()
+        assert wx.Window.FindFocus() is children[1]
+
+        # Left moves back to the first link.
+        sim.Char(wx.WXK_LEFT)
+        for _ in range(5):
+            wx.Yield()
+        assert wx.Window.FindFocus() is children[0]
+
+        # Up returns to the message list.
+        sim.Char(wx.WXK_UP)
+        for _ in range(5):
+            wx.Yield()
+        assert wx.Window.FindFocus() is panel._msg_list
+
+        # Down from a link moves forward to the message composer.
+        children[0].SetFocus()
+        for _ in range(5):
+            wx.Yield()
+        sim.Char(wx.WXK_DOWN)
+        for _ in range(5):
+            wx.Yield()
+        assert wx.Window.FindFocus() is panel._input_ctrl
+    finally:
+        for c in coros:
+            c.close()
+        frame.Destroy()

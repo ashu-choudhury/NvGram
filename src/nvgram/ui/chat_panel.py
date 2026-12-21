@@ -727,23 +727,24 @@ class ConversationPanel(wx.Panel):
             self._msg_list.SetFocus()
 
     def _on_actions_char_hook(self, event: wx.KeyEvent) -> None:
-        if event.GetKeyCode() == wx.WXK_ESCAPE:
+        code = event.GetKeyCode()
+        if code == wx.WXK_ESCAPE:
             self._msg_list.SetFocus()
             return
-        if event.GetKeyCode() == wx.WXK_TAB and not event.ControlDown():
-            children = [
-                c
-                for c in self._msg_actions_panel.GetChildren()
-                if c.IsShown() and c.AcceptsFocus()
-            ]
+        children = [
+            c
+            for c in self._msg_actions_panel.GetChildren()
+            if c.IsShown() and c.AcceptsFocus()
+        ]
+        focused = wx.Window.FindFocus()
+        idx = next((i for i, c in enumerate(children) if c is focused or c == focused), -1)
+        if code == wx.WXK_TAB and not event.ControlDown():
             if not children:
                 if event.ShiftDown():
                     self._msg_list.SetFocus()
                 else:
                     self._focus_after_actions()
                 return
-            focused = wx.Window.FindFocus()
-            idx = next((i for i, c in enumerate(children) if c is focused or c == focused), -1)
             if event.ShiftDown():
                 if idx > 0:
                     children[idx - 1].SetFocus()
@@ -755,6 +756,23 @@ class ConversationPanel(wx.Panel):
                 else:
                     self._focus_after_actions()
             return
+        if event.GetModifiers() == wx.MOD_NONE:
+            if code == wx.WXK_LEFT:
+                if idx > 0:
+                    children[idx - 1].SetFocus()
+                # Consume at boundary so GTK cannot jump focus out to the chat list or search bar.
+                return
+            if code == wx.WXK_RIGHT:
+                if 0 <= idx < len(children) - 1:
+                    children[idx + 1].SetFocus()
+                # Consume at boundary so GTK cannot jump focus to an unrelated panel.
+                return
+            if code == wx.WXK_UP:
+                self._msg_list.SetFocus()
+                return
+            if code == wx.WXK_DOWN:
+                self._focus_after_actions()
+                return
         event.Skip()
 
     def _on_message_selected(self, msg: dict[str, Any] | None) -> None:

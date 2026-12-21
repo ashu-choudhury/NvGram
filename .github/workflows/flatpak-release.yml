@@ -61,9 +61,17 @@ jobs:
             in.ashuchoudhury.nvgram \
             master
 
-          mkdir -p staging/nvgram/lib
-          cp -a build-dir/files/libexec/nvgram/. staging/nvgram/
-          cp -a build-dir/files/lib/libportaudio.so* build-dir/files/lib/libspeexdsp.so* staging/nvgram/lib/ || true
+          mkdir -p staging/nvgram
+          cp -a build-dir/files/bin build-dir/files/lib build-dir/files/share staging/nvgram/
+          cat > staging/nvgram/nvgram <<'EOF'
+          #!/bin/sh
+          APP_DIR="$(cd "$(dirname "$0")" && pwd)"
+          SITE_PACKAGES="$(find "${APP_DIR}/lib" -maxdepth 2 -type d -name site-packages | head -n 1)"
+          export PYTHONPATH="${SITE_PACKAGES}${PYTHONPATH:+:$PYTHONPATH}"
+          export LD_LIBRARY_PATH="${APP_DIR}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          exec python3 -m nvgram "$@"
+          EOF
+          chmod +x staging/nvgram/nvgram
           tar -C staging -czf "nvgram-linux-${{ matrix.arch }}.tar.gz" nvgram
 
       - name: Upload Flatpak bundle & tarball artifacts
