@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import sys
 import threading
 from typing import Any
@@ -15,6 +16,7 @@ from nvgram.a11y.speech import SpeechService
 from nvgram.core.credentials import CredentialStore
 from nvgram.core.event_bus import EventBus
 from nvgram.core.events import AuthStage, AuthStateChanged
+from nvgram.core.plugin_manager import PluginManager
 from nvgram.core.protocol import (
     SingleInstanceBridge,
     extract_urls_from_argv,
@@ -44,6 +46,8 @@ class NVGramApp:
             format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         )
         logging.getLogger("nvgram.media").setLevel(logging.DEBUG)
+        args = sys.argv[1:] if argv is None else argv
+        self._safe_mode = ("--safe-mode" in args) or (os.environ.get("NVGRAM_NO_PLUGINS") == "1")
         self._register_protocol_only, self._pending_urls = extract_urls_from_argv(argv)
         self.wx_app = wx.App(False)
         install_global_gtk_list_a11y()
@@ -82,6 +86,15 @@ class NVGramApp:
         self._main_frame: MainFrame | None = None
 
         self.bus.subscribe_ui(AuthStateChanged, self._on_auth_state)
+
+        self.plugin_manager = PluginManager(
+            app=self,
+            user_dir=self.creds.data_dir / "plugins",
+            data_root=self.creds.data_dir / "plugin_data",
+            state_path=self.creds.data_dir / "plugins.json",
+            safe_mode=self._safe_mode,
+        )
+        self.plugin_manager.load_all()
 
     def run_async(self, coro: Any) -> Any:
         """Schedule a coroutine on the background asyncio loop from the wxPython thread.
@@ -122,6 +135,7 @@ class NVGramApp:
                     apply_preferences=self._apply_preferences,
                 )
                 self._main_frame.Show()
+                self.plugin_manager.notify_main_frame_ready(self._main_frame)
                 if self._pending_urls:
                     pending = list(self._pending_urls)
                     self._pending_urls.clear()
@@ -241,6 +255,7 @@ class NVGramApp:
         return 0
 
     async def _shutdown_async(self) -> None:
+        self.plugin_manager.unload_all()
         self.audio_svc.close()
         self.speech_svc.close()
         self.call_svc.close()

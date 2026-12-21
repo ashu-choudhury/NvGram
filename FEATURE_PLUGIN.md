@@ -63,6 +63,16 @@ plugins/
 }
 ```
 
+### Phase 1 Regulations
+- **Plugin ID format**: Lowercase ASCII matching `^[a-z][a-z0-9_-]{1,63}$`.
+- **Two plugin sources**:
+  - `builtin`: shipped inside `src/nvgram/plugins/<plugin_id>/` (can be disabled, cannot be deleted).
+  - `user`: installed in `$XDG_DATA_HOME/nvgram/plugins/<plugin_id>/` (can be disabled, reloaded, or removed).
+- **Override precedence**: A `user` plugin with the same `id` overrides a `builtin` plugin cleanly.
+- **State persistence**: Enabled/disabled overrides are stored atomically in `<data_dir>/plugins.json` (separate from `preferences.json`).
+- **Archive safety**: Pure-Python `zipfile` installer accepts flat or single-top-level-folder `.zip`/`.nvgram-plugin` archives and rejects path-traversal (`..` or absolute path) entries.
+- **Load timing**: Plugins load during `NVGramApp.__init__` so they can hook auth, event bus, audio, and startup immediately; `on_main_frame_ready(main_frame)` fires once `AuthStage.READY` creates `MainFrame`.
+
 ### Native Library Bundling
 Plugins may freely ship native libraries inside `<plugin>/native/<os>-<arch>/` (or `<plugin>/lib/`):
 - Pure C/C++/Rust shared libraries (`.so`) loaded via `ctypes.CDLL`.
