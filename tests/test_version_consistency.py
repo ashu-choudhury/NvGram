@@ -65,3 +65,20 @@ def test_the_metainfo_newest_release_is_dated() -> None:
     )
     match = re.search(r'<release\s+version="[^"]+"\s+date="(\d{4}-\d{2}-\d{2})"', text)
     assert match, "the newest metainfo release has no date"
+
+
+def test_the_changelog_has_a_section_for_this_version() -> None:
+    """The Flatpak release workflow reads the release body from this heading.
+
+    It looks for a line starting "## [<version>]" and takes everything up to the
+    next "## [" as the body. If the heading is missing or written differently the
+    workflow silently falls back to a one-line body pointing at the changelog, so
+    the mistake would only show up on a published release. Catch it here, at the
+    moment the version is bumped.
+    """
+    version = _init_version()
+    text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    headings = re.findall(r"^## \[([^\]]*)\]", text, re.MULTILINE)
+    assert re.search(rf"^## \[{re.escape(version)}\]", text, re.MULTILINE), (
+        f"CHANGELOG.md has no '## [{version}]' heading; headings found: {headings}"
+    )

@@ -88,10 +88,28 @@ jobs:
           name: flatpak-repo-${{ matrix.arch }}
           path: flatpak-repo
 
+      - name: Extract release notes for this tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          notes="$RUNNER_TEMP/release-notes.md"
+          tag="${GITHUB_REF_NAME#v}"
+          if [ -f CHANGELOG.md ]; then
+            awk -v h="## [${tag}]" '
+              !f && index($0,h)==1 { f=1; print; next }
+              f && /^## \[/       { exit }
+              f && /^\[[^]]*\]: /  { next }
+              f                     { print }
+            ' CHANGELOG.md > "$notes"
+          fi
+          if [ ! -s "$notes" ]; then
+            printf 'See the [changelog](https://github.com/%s/blob/%s/CHANGELOG.md) for what changed in this release.\n' "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" > "$notes"
+          fi
+
       - name: Attach bundle & tarball to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          body_path: ${{ runner.temp }}/release-notes.md
           files: |
             nvgram-${{ matrix.arch }}.flatpak
             nvgram-linux-${{ matrix.arch }}.tar.gz
