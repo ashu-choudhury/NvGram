@@ -722,6 +722,13 @@ class ConversationPanel(wx.Panel):
         )
         root.Add(self._msg_list, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 8)
 
+        # 2a0. Held-back live messages: the newer side of the list, where they
+        # would have gone. The header is for connection status, not this.
+        self._newer_notice = wx.StaticText(self, label="")
+        self._newer_notice.SetName("New messages below")
+        self._newer_notice.Hide()
+        root.Add(self._newer_notice, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 8)
+
         # 2a. Selected Message Interactive Links & Buttons Bar (Unigram-style Tab target)
         self._msg_actions_panel = wx.Panel(self)
         self._msg_actions_panel.SetName("Message Links and Buttons")
@@ -1837,12 +1844,13 @@ class ConversationPanel(wx.Panel):
     def _note_newer_pending(self) -> None:
         """Say there are newer messages instead of growing a stale window."""
         self._pending_newer_count += 1
-        first = self._pending_newer_count == 1
-        self._active_action = (
-            f"{self._pending_newer_count} new message"
-            f"{'' if self._pending_newer_count == 1 else 's'}, press End to see them"
+        count = self._pending_newer_count
+        first = count == 1
+        self._newer_notice.SetLabel(
+            f"{count} new message{'' if count == 1 else 's'} below. Press End to see them."
         )
-        self._update_header()
+        self._newer_notice.Show()
+        self.Layout()
         if first:
             self._run_async(self._bus.publish(SpeechAnnounceRequested(
                 "New messages arrived. Press End to see them.", True,
@@ -1851,8 +1859,10 @@ class ConversationPanel(wx.Panel):
     def _clear_newer_pending(self) -> None:
         if self._pending_newer_count:
             self._pending_newer_count = 0
-            self._active_action = ""
-            self._update_header()
+        if self._newer_notice.IsShown():
+            self._newer_notice.SetLabel("")
+            self._newer_notice.Hide()
+            self.Layout()
 
     def _on_new_message(self, event: NewMessageReceived) -> None:
         if event.chat_id == self._chat_id:

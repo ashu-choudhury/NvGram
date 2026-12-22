@@ -295,7 +295,9 @@ def test_a_live_message_is_held_back_while_the_user_is_scrolled_back() -> None:
             "the window must not grow under the user"
         )
         assert panel._pending_newer_count == 1
-        assert "new message" in panel._active_action.lower()
+        assert panel._newer_notice.IsShown(), "the notice belongs beside the list"
+        assert "1 new message" in panel._newer_notice.GetLabel()
+        assert panel._active_action == "", "the header is for connection status, not this"
         assert int(panel._msg_list.get_selected_raw_message()["id"]) == 120, "focus untouched"
     finally:
         frame.Destroy()
