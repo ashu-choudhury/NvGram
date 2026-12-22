@@ -9,11 +9,22 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import os
 import sys
 import weakref
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# Escape hatch: NVGRAM_NO_GTK_LIST_A11Y=1 disables the whole ATK list patch, so
+# a session can be run with and without it when an accessibility problem needs
+# to be attributed to this code or to the toolkit.
+_A11Y_DISABLED = os.environ.get("NVGRAM_NO_GTK_LIST_A11Y", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 
 _libs: tuple[Any, Any, Any, int, int, int] | None = None
 _libs_failed = False
@@ -102,7 +113,7 @@ def apply_gtk_list_a11y(
     ctrl: Any, name: str | None = None, *, around_row: int | None = None
 ) -> bool:
     """Lock a wxGTK3 DataViewCtrl / ListBox / CheckListBox inner GtkTreeView to 'list' + 'list item'."""
-    if not hasattr(ctrl, "GetGtkWidget"):
+    if _A11Y_DISABLED or not hasattr(ctrl, "GetGtkWidget"):
         return False
     libs = _load_atk_libs()
     if libs is None:
@@ -187,6 +198,10 @@ def install_global_gtk_list_a11y() -> None:
     """Patch wx DataViewCtrl, DataViewVirtualListModel, ListBox, and CheckListBox globally on Linux."""
     global _installed
     if _installed or not sys.platform.startswith("linux"):
+        return
+    if _A11Y_DISABLED:
+        logger.warning("NVGRAM_NO_GTK_LIST_A11Y is set: GTK list accessibility patch disabled")
+        _installed = True
         return
     _installed = True
     try:
