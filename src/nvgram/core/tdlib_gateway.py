@@ -11,6 +11,7 @@ from typing import Any, Protocol
 import msgspec
 import tdjson
 
+from nvgram.core import send_diagnostics
 from nvgram.core.event_bus import EventBus
 from nvgram.core.events import RateLimited, TDLibUpdateEvent
 
@@ -164,7 +165,25 @@ class TDLibGateway:
         try once more. A second refusal is raised rather than looped, and waits
         longer than FLOOD_WAIT_MAX_SECONDS are raised immediately. Sends leave
         this off: a visible error is better than a possible duplicate message.
+
+        Every send is also written to the send-diagnostics log (see
+        ``nvgram.core.send_diagnostics``), which changes nothing about the call.
         """
+        diag = send_diagnostics.attempt(payload, retry_flood_wait)
+        try:
+            result = await self._request_with_flood_wait(payload, retry_flood_wait, diag)
+        except BaseException as err:
+            send_diagnostics.outcome(diag, error=err)
+            raise
+        send_diagnostics.outcome(diag, result=result)
+        return result
+
+    async def _request_with_flood_wait(
+        self,
+        payload: dict[str, Any],
+        retry_flood_wait: bool,
+        diag: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         try:
             return await self._request_once(payload)
         except TDLibError as err:
@@ -182,6 +201,7 @@ class TDLibGateway:
                 "TDLib rate limit: waiting %ss before retrying %s", wait, payload.get("@type")
             )
             await self._bus.publish(RateLimited(wait))
+            send_diagnostics.retried(diag)
             try:
                 await asyncio.sleep(wait)
                 return await self._request_once(payload)
