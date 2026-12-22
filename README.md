@@ -42,6 +42,17 @@ In your Linux desktop's custom keyboard shortcuts, assign an absolute command su
 
 Press F1 in the main window for searchable shortcut help. Use Ctrl+Shift+B on a selected message to toggle a star and Ctrl+Alt+B to browse, open or remove stars. This local feature follows the [Starred Messages suggestion](https://bugs.telegram.org/c/87/45). Only account, chat and message IDs are stored in preferences. References stay on this device across logout until removed. Previews are requested from Telegram when selected. Secret chats and self-destructing messages are excluded.
 
+## Plugins
+
+NVGram has an in-process Python plugin system in the style of NVDA add-ons: a
+plugin can import any `nvgram` module, patch any object, hook the event bus, add
+keyboard shortcuts and ship its own code and native libraries.
+
+Write one with [docs/PLUGIN_API.md](docs/PLUGIN_API.md). Copy
+[src/nvgram/plugins/message_counter/](src/nvgram/plugins/message_counter/), which
+is a complete working plugin in about a hundred lines. Start with `--safe-mode`
+(or `NVGRAM_NO_PLUGINS=1`) if a plugin ever breaks startup.
+
 ## Requirements
 
 - **Python** `>= 3.11`
