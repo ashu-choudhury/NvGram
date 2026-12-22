@@ -777,6 +777,9 @@ class ConversationPanel(wx.Panel):
 
     def _on_actions_char_hook(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
+        if code == wx.WXK_END:
+            self._go_to_newest_message()
+            return
         if code == wx.WXK_ESCAPE:
             self._msg_list.SetFocus()
             return
@@ -2967,11 +2970,13 @@ class ConversationPanel(wx.Panel):
         chat = self._client.chats.get(self._chat_id, {}) or {}
         last = chat.get("last_message") or {}
         newest_known = int(last.get("id", 0) or 0)
-        if needs_newest_fetch(messages, newest_known):
-            self._run_async(self._jump_to_most_recent(self._chat_id))
-            return
-        if messages:
+        # Only a known, loaded newest message is proof the cursor can just move.
+        # When the chat's last message id is not known here, the window may well
+        # be short of it, so reload rather than stopping at the last loaded row.
+        if messages and newest_known > 0 and newest_loaded_id(messages) >= newest_known:
             self._focus_message_row(len(messages) - 1)
+            return
+        self._run_async(self._jump_to_most_recent(self._chat_id))
 
     def _on_msg_context_menu(self, _event: wx.ContextMenuEvent) -> None:
         msg = self._msg_list.get_selected_message()

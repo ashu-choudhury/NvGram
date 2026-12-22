@@ -163,3 +163,32 @@ def test_end_only_moves_the_cursor_when_the_window_already_ends_at_the_newest() 
     finally:
         frame.Destroy()
         _pump()
+
+
+def test_end_reloads_the_newest_page_when_the_chat_last_message_is_unknown() -> None:
+    # chats[cid]["last_message"] is only filled from chat updates, so a chat
+    # opened by id can have no last_message at all. End must still jump.
+    frame, panel, pending, calls = _panel(0, [_message(i) for i in range(900, 1000)])
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 130)])
+        _select_first(panel)
+
+        _press_end(panel)
+
+        queued = _coros(pending)
+        assert queued, "End must fetch the newest page when it cannot prove the window is current"
+        for coro in queued:
+            asyncio.run(coro)
+        _pump()
+
+        assert int(panel._msg_list._model.messages[-1]["id"]) == 999
+        assert panel._msg_list.get_selected_index() == len(panel._msg_list._model.messages) - 1
+    finally:
+        frame.Destroy()
+        _pump()
+
+
+def _select_first(panel) -> None:
+    panel._msg_list.select_row(0)
+    panel._msg_list._notify_selection()
+    _pump()
