@@ -170,16 +170,12 @@ def _attach_list_a11y_hooks(ctrl: Any) -> None:
                 apply_gtk_list_a11y(ctrl)
             event.Skip()
 
-        def _on_sel(event: Any) -> None:
-            if ctrl:
-                apply_gtk_list_a11y(ctrl)
-            event.Skip()
-
+        # The roles live on the accessible objects themselves, so they survive a
+        # selection change. Re-walking every accessible child on every arrow key
+        # was pure cost, and it widened the window in which a child obtained by
+        # index can be one GTK is already tearing down. The model's Reset, which
+        # is a page change, still re-applies the roles.
         ctrl.Bind(wx.EVT_SHOW, _on_show)
-        if isinstance(ctrl, dv.DataViewCtrl):
-            ctrl.Bind(dv.EVT_DATAVIEW_SELECTION_CHANGED, _on_sel)
-        else:
-            ctrl.Bind(wx.EVT_LISTBOX, _on_sel)
         wx.CallAfter(lambda: ctrl and apply_gtk_list_a11y(ctrl))
     except Exception:
         pass
