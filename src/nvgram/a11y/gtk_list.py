@@ -286,5 +286,25 @@ def install_global_gtk_list_a11y() -> None:
             return res
 
         dv.DataViewVirtualListModel.Reset = _wrapped_reset
+
+        # A row that arrives live is appended, not reset, so it was the one case
+        # that never got its list role: the screen reader met a table cell with
+        # nothing readable behind it ("unavailable") until the next movement
+        # happened to trigger a refresh.
+        orig_row_appended = dv.DataViewVirtualListModel.RowAppended
+        orig_row_deleted = dv.DataViewVirtualListModel.RowDeleted
+
+        def _wrapped_row_appended(self: Any, *args: Any) -> Any:
+            res = orig_row_appended(self, *args)
+            _refresh_model_views(self)
+            return res
+
+        def _wrapped_row_deleted(self: Any, *args: Any) -> Any:
+            res = orig_row_deleted(self, *args)
+            _refresh_model_views(self)
+            return res
+
+        dv.DataViewVirtualListModel.RowAppended = _wrapped_row_appended
+        dv.DataViewVirtualListModel.RowDeleted = _wrapped_row_deleted
     except Exception:
         logger.debug("Could not install global GTK list role patch", exc_info=True)

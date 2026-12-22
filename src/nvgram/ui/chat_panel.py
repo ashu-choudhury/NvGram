@@ -1890,32 +1890,33 @@ class ConversationPanel(wx.Panel):
         return None
 
     def _at_newest_end(self) -> bool:
-        """Whether the loaded window reaches the newest message of the chat."""
+        """Whether the user is sitting at the live end of the chat.
+
+        Decided by where the cursor is. Comparing the window's newest id with
+        the chat's last_message id was wrong both ways: last_message lags the
+        window, so a live message was inserted into a window the user had
+        scrolled back through, and when it lagged the other way the "new
+        messages below" notice appeared while he sat at the bottom.
+        """
         messages = self._msg_list._model.messages
         if not messages:
             return True
-        chat = self._client.chats.get(self._chat_id or 0, {}) or {}
-        newest_known = int((chat.get("last_message") or {}).get("id", 0) or 0)
-        if newest_known > 0:
-            return newest_loaded_id(messages) >= newest_known
-        # Without a known newest id, standing on the last row is the best
-        # evidence that the user is at the live end.
-        return self._msg_list.get_selected_index() >= len(messages) - 1
+        idx = self._msg_list.get_selected_index()
+        return idx < 0 or idx >= len(messages) - 1
 
     def _note_newer_pending(self) -> None:
-        """Say there are newer messages instead of growing a stale window."""
+        """Note newer messages quietly instead of growing a stale window.
+
+        Silent on purpose: it is something to read if he looks for it, and
+        speaking it interrupted him in the middle of dictating a message.
+        """
         self._pending_newer_count += 1
         count = self._pending_newer_count
-        first = count == 1
         self._newer_notice.SetLabel(
             f"{count} new message{'' if count == 1 else 's'} below. Press End to see them."
         )
         self._newer_notice.Show()
         self.Layout()
-        if first:
-            self._run_async(self._bus.publish(SpeechAnnounceRequested(
-                "New messages arrived. Press End to see them.", True,
-            )))
 
     def _clear_newer_pending(self) -> None:
         if self._pending_newer_count:
