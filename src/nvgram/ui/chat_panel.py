@@ -18,7 +18,7 @@ import wx
 import wx.adv
 import wx.dataview as dv
 
-from nvgram.a11y.gtk_list import apply_gtk_list_a11y
+from nvgram.a11y.gtk_list import apply_gtk_list_a11y, move_list_cursor
 from nvgram.ui.message_window import needs_newest_fetch, newest_loaded_id
 from nvgram.ui.prefetch_window import needs_more
 from nvgram.ui.scroll_anchor import anchor_entry, anchor_row, is_stale
@@ -504,6 +504,12 @@ class _VirtualMessageList(dv.DataViewCtrl):
                 if self.get_selected_index() != row:
                     self.Select(item)
                 self.EnsureVisible(item)
+                # wx moves its own current row and the GTK selection, but not
+                # GtkTreeView's cursor, and the cursor is what a screen reader
+                # follows: a jump announced the row while the cursor stayed
+                # behind, so the next arrow key carried on from the old place.
+                if self.IsShownOnScreen() and self._model.GetCount() > 0:
+                    move_list_cursor(self, row)
             finally:
                 self._suppress_select_event = False
 
@@ -3194,24 +3200,28 @@ class ConversationPanel(wx.Panel):
         self._run_async(self._jump_to_beginning(self._chat_id))
 
     async def _jump_to_beginning(self, chat_id: int) -> None:
-        # Fast path: message ids start at 1 and increase, so history from id 1
-        # is the beginning of the chat. TDLib normalises offset 0 to "before
-        # this message" and asks the server for what precedes it
-        # (MessagesManager::get_history_impl); when the server answers for a
-        # non-existent id we get the earliest messages in one request.
-        try:
-            earliest = await self._msg_svc.get_chat_history(
-                chat_id, from_message_id=1, offset=0, limit=_PAGE_SIZE
+        # Fast paths, in order of preference. Message ids start at 1 and
+        # increase, so message 1 is the beginning of the chat.
+        #
+        # Offset 0 means "the messages before message 1" (TDLib normalises it to
+        # offset -1 in MessagesManager::get_history_impl), which is empty on
+        # exactly the chat where the jump matters. Offset -99 means "message 1
+        # plus the 99 after it", which is the first message and a page forward
+        # from it in one legal request. Both are tried once before walking.
+        for offset in (_NEWER_OFFSET, 0):
+            try:
+                page = await self._msg_svc.get_chat_history(
+                    chat_id, from_message_id=1, offset=offset, limit=_PAGE_SIZE
+                )
+            except Exception:
+                page = []
+            earliest = sorted(
+                [m for m in page if int(m.get("id", 0) or 0) > 0],
+                key=lambda m: int(m["id"]),
             )
-        except Exception:
-            earliest = []
-        earliest = sorted(
-            [m for m in earliest if int(m.get("id", 0) or 0) > 0],
-            key=lambda m: int(m["id"]),
-        )
-        if earliest:
-            wx.CallAfter(self._apply_beginning, chat_id, earliest)
-            return
+            if earliest:
+                wx.CallAfter(self._apply_beginning, chat_id, earliest)
+                return
         # Otherwise walk back a page at a time.
         oldest = self._msg_list.oldest_message_id()
         for _ in range(_HOME_MAX_PAGES):

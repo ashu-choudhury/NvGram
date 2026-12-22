@@ -82,6 +82,83 @@ def _load_atk_libs() -> tuple[Any, Any, Any, int, int, int] | None:
         return None
 
 
+_cursor_libs: tuple[Any, Any] | None = None
+_cursor_failed = False
+
+
+def _load_cursor_libs() -> tuple[Any, Any] | None:
+    """libgobject + libgtk with the cursor calls bound, or None."""
+    global _cursor_libs, _cursor_failed
+    if _cursor_libs is not None:
+        return _cursor_libs
+    if _cursor_failed or not sys.platform.startswith("linux"):
+        return None
+    try:
+        gobj = ctypes.CDLL("libgobject-2.0.so.0")
+        gtk = ctypes.CDLL("libgtk-3.so.0")
+        gobj.g_type_name_from_instance.restype = ctypes.c_char_p
+        gobj.g_type_name_from_instance.argtypes = [ctypes.c_void_p]
+        gtk.gtk_bin_get_child.restype = ctypes.c_void_p
+        gtk.gtk_bin_get_child.argtypes = [ctypes.c_void_p]
+        gtk.gtk_tree_path_new_from_string.restype = ctypes.c_void_p
+        gtk.gtk_tree_path_new_from_string.argtypes = [ctypes.c_char_p]
+        gtk.gtk_tree_path_free.argtypes = [ctypes.c_void_p]
+        gtk.gtk_tree_view_set_cursor.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        _cursor_libs = (gobj, gtk)
+        return _cursor_libs
+    except Exception:
+        _cursor_failed = True
+        logger.debug("Could not load GTK for the list cursor", exc_info=True)
+        return None
+
+
+def move_list_cursor(ctrl: Any, row: int) -> bool:
+    """Put the GtkTreeView keyboard cursor on *row*, not just the selection.
+
+    wxDataViewCtrl's SetCurrentItem and Select move wx's own current row and the
+    GTK selection, but leave GtkTreeView's cursor where it was. The cursor is
+    what a screen reader follows, so a programmatic jump announced the new row
+    while the cursor stayed behind and the next arrow key carried on from the
+    old place. Returns whether the cursor was moved.
+    """
+    if row < 0 or not hasattr(ctrl, "GetGtkWidget"):
+        return False
+    libs = _load_cursor_libs()
+    if libs is None:
+        return False
+    gobj, gtk = libs
+    try:
+        ptr = ctrl.GetGtkWidget()
+        if not ptr:
+            return False
+        target = int(ptr)
+        name = gobj.g_type_name_from_instance(target)
+        if name and b"TreeView" not in name:
+            child = gtk.gtk_bin_get_child(target)
+            if not child:
+                return False
+            target = int(child)
+            name = gobj.g_type_name_from_instance(target)
+        if not name or b"TreeView" not in name:
+            return False
+        path = gtk.gtk_tree_path_new_from_string(str(int(row)).encode("ascii"))
+        if not path:
+            return False
+        try:
+            gtk.gtk_tree_view_set_cursor(target, path, None, 0)
+        finally:
+            gtk.gtk_tree_path_free(path)
+        return True
+    except Exception:
+        logger.debug("Failed to move the list cursor to row %s", row, exc_info=True)
+        return False
+
+
 def _relabel_cells_to_list_items(
     gobj: Any,
     atk: Any,
