@@ -11,6 +11,11 @@ from nvgram.core.tdlib_gateway import TDLibGateway
 REPEAT_DAYS = {0: "Once", 1: "Daily", 7: "Weekly", 14: "Every two weeks", 30: "Every 30 days", 91: "Every 91 days", 182: "Every 182 days", 365: "Every 365 days"}
 
 
+def _message_count(messages: list[Any]) -> int:
+    """How many real messages came back; older TDLib builds returned nulls."""
+    return sum(1 for message in messages if message)
+
+
 def retryable(message):
     state = message.get("sending_state") or {}
     return bool(state.get("@type") == "messageSendingStateFailed" and state.get("can_retry")
@@ -42,6 +47,33 @@ class MessageService:
         offset: int = 0,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
+        """Return a page of history, from the local database first.
+
+        TDLib keeps a message database, so the page is usually already on disk
+        and does not need the network at all. When the local answer is short,
+        the same request is repeated once with only_local false to let TDLib
+        fetch the rest. Never more than one network attempt per page.
+        """
+        local = await self._history_page(
+            chat_id, from_message_id, offset, limit, only_local=True
+        )
+        if _message_count(local) >= limit:
+            return local
+        # Short locally: ask once more, and take whatever comes back, even if
+        # that is still short, rather than raising on a page we cannot fill.
+        return await self._history_page(
+            chat_id, from_message_id, offset, limit, only_local=False
+        )
+
+    async def _history_page(
+        self,
+        chat_id: int,
+        from_message_id: int,
+        offset: int,
+        limit: int,
+        *,
+        only_local: bool,
+    ) -> list[dict[str, Any]]:
         res = await self._gateway.request(
             {
                 "@type": "getChatHistory",
@@ -49,9 +81,10 @@ class MessageService:
                 "from_message_id": from_message_id,
                 "offset": offset,
                 "limit": limit,
-                "only_local": False,
+                "only_local": only_local,
             },
-            retry_flood_wait=True,
+            # A local read cannot be rate limited; only the network half retries.
+            retry_flood_wait=not only_local,
         )
         return list(res.get("messages", []))
 
