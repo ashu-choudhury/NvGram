@@ -681,6 +681,9 @@ class ConversationPanel(wx.Panel):
         self._selected_ids: set[int] = set()
         self._message_thread_id: int = 0
         self._optimistic_counter: int = 0
+        # Final messages that arrived (succeeded or failed) before the send's own
+        # response did, keyed by the temporary id the row will carry.
+        self._send_replacements: dict[int, dict[str, Any]] = {}
         self._reply_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
         self._pending_reply_fetches: set[tuple[int, int]] = set()
 
@@ -1899,6 +1902,15 @@ class ConversationPanel(wx.Panel):
         if not temp_id or not isinstance(message, dict):
             return
         mid = int(message.get("id", 0) or 0)
+        # A fast ack can deliver the succeeded (or failed) update before the
+        # send's response does. Installing the pending message then left the row
+        # saying "Sending..." for good, because the update had already passed.
+        final = self._send_replacements.pop(mid, None)
+        if final is None:
+            final = self._send_replacements.pop(int(temp_id), None)
+        if isinstance(final, dict):
+            message = final
+            mid = int(message.get("id", 0) or 0)
         if not mid:
             self._remove_optimistic_message(temp_id)
             return
@@ -1945,22 +1957,29 @@ class ConversationPanel(wx.Panel):
             self.Layout()
 
     def _on_new_message(self, event: NewMessageReceived) -> None:
-        if event.chat_id == self._chat_id:
-            if not self._at_newest_end():
-                # Scrolled back: inserting here would shift the window under the
-                # user and destroy the row their focus is on. Hold it and say so.
-                self._note_newer_pending()
-                return
-            added = self._msg_list.append_message(event.message)
-            if added and event.message.get("is_outgoing"):
-                self._msg_list.ensure_visible_row(len(self._msg_list._model.messages) - 1)
-            self._prefetch_missing_replies([event.message])
-            self._start_bot_btn.Hide()
-            rm = event.message.get("reply_markup", {})
-            if rm.get("@type") == "replyMarkupShowKeyboard":
-                self._update_reply_keyboard(rm)
-            elif rm.get("@type") == "replyMarkupRemoveKeyboard":
-                self._update_reply_keyboard(None)
+        if event.chat_id != self._chat_id:
+            return
+        message = event.message
+        known = self._send_replacements.pop(int(message.get("id", 0) or 0), None)
+        if isinstance(known, dict):
+            message = known
+        if not message.get("is_outgoing") and not self._at_newest_end():
+            # Scrolled back: inserting here would shift the window under the
+            # user and destroy the row their focus is on. Hold it and say so.
+            # Our own messages are never held: the row he just sent belongs in
+            # the list whatever the cursor is doing.
+            self._note_newer_pending()
+            return
+        added = self._msg_list.append_message(message)
+        if added and message.get("is_outgoing"):
+            self._msg_list.ensure_visible_row(len(self._msg_list._model.messages) - 1)
+        self._prefetch_missing_replies([message])
+        self._start_bot_btn.Hide()
+        rm = message.get("reply_markup", {})
+        if rm.get("@type") == "replyMarkupShowKeyboard":
+            self._update_reply_keyboard(rm)
+        elif rm.get("@type") == "replyMarkupRemoveKeyboard":
+            self._update_reply_keyboard(None)
 
     def _on_message_edited(self, event: MessageEdited) -> None:
         if event.chat_id != self._chat_id:
@@ -2000,6 +2019,12 @@ class ConversationPanel(wx.Panel):
                     self._selected_ids.add(mid)
                 model.refresh_message_id(mid)
                 return
+        # No row carries that id yet: the send's own response has not landed, so
+        # remember the final message and install it when the row appears.
+        try:
+            self._send_replacements[int(old_id)] = message
+        except (TypeError, ValueError):
+            return
 
     def _on_message_send_failed(self, event: MessageSendFailed) -> None:
         if event.chat_id != self._chat_id:
