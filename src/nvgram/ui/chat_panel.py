@@ -19,6 +19,13 @@ import wx.adv
 import wx.dataview as dv
 
 from nvgram.a11y.gtk_list import apply_gtk_list_a11y
+from nvgram.ui.action_panel_plan import (
+    FOCUS_FALLBACK,
+    FOCUS_RESTORE,
+    ActionPanelPlan,
+    control_class,
+    plan_action_panel,
+)
 from nvgram.services.integrated import draft_text as read_draft
 from nvgram.core.event_bus import EventBus
 from nvgram.core.events import (
@@ -536,6 +543,11 @@ class ConversationPanel(wx.Panel):
         self._on_open_chat = on_open_chat
         self._preferences = preferences
         self.download_names: dict[int, str] = {}
+        # Controls currently on the message action bar, in draw order, and the
+        # items they stand for. Kept in step by _apply_action_plan so a control
+        # can be relabelled instead of destroyed when its state changes.
+        self._action_items: list[dict[str, Any]] = []
+        self._action_ctrls: list[wx.Window] = []
         self.jump_history: list[int] = []
         self._chat_id: int | None = None
         self._reply_to_id: int = 0
@@ -731,11 +743,7 @@ class ConversationPanel(wx.Panel):
         if code == wx.WXK_ESCAPE:
             self._msg_list.SetFocus()
             return
-        children = [
-            c
-            for c in self._msg_actions_panel.GetChildren()
-            if c.IsShown() and c.AcceptsFocus()
-        ]
+        children = self._action_focus_children()
         focused = wx.Window.FindFocus()
         idx = next((i for i, c in enumerate(children) if c is focused or c == focused), -1)
         if code == wx.WXK_TAB and not event.ControlDown():
@@ -795,7 +803,7 @@ class ConversationPanel(wx.Panel):
                 completed = (prog is not None and prog.is_downloading_completed) or bool(local.get("is_downloading_completed"))
                 active = (prog is not None and prog.is_downloading_active) or bool(local.get("is_downloading_active"))
                 if completed and path and Path(path).is_file():
-                    items.append({"kind": "file_open", "label": "Open", "value": path})
+                    items.append({"kind": "file_open", "label": "Open", "value": path, "file_id": fid})
                 elif active and fid:
                     items.append({"kind": "file_cancel", "label": "Cancel download", "value": str(fid), "file_id": fid})
                 elif fid:
@@ -822,41 +830,127 @@ class ConversationPanel(wx.Panel):
                         fname = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip() or f"User {fuid}"
                         items.append({"kind": "open_forward", "label": f"Forwarded from {fname}", "value": str(fuid), "user_id": fuid})
         items.sort(key=lambda it: it["kind"] != "url")
-        if items == getattr(self, "_action_items", None) and self._msg_actions_panel.IsShown() == bool(items):
+        if items == self._action_items and self._msg_actions_panel.IsShown() == bool(items):
             return
-        self._action_items = items
-        self._msg_actions_sizer.Clear(delete_windows=True)
-        if not items:
-            self._msg_actions_panel.Hide()
-            self.Layout()
-            return
-        for item in items:
-            if item.get("kind") in ("jump_reply", "url", "open_forward"):
-                ctrl: wx.Control = wx.adv.HyperlinkCtrl(
-                    self._msg_actions_panel,
-                    label=wx.Control.Ellipsize(item["label"].replace("\n", " "), wx.ClientDC(self), wx.ELLIPSIZE_MIDDLE, 420).replace("&","&&"),
-                    url=str(item.get("value") or "#"),
-                )
-                ctrl.SetName(item["label"])
-                if item["kind"] == "url":
-                    ctrl.SetToolTip(item["value"])
-                    ctrl.Bind(wx.EVT_KEY_DOWN, lambda e, it=item: self._link_key(e, it))
-                ctrl.Bind(
-                    wx.adv.EVT_HYPERLINK,
-                    lambda _e, it=item: self._activate_interactive_item(it),
-                )
-            else:
-                ctrl = wx.Button(self._msg_actions_panel, label=item["label"])
-                ctrl.SetName(item["label"])
-                ctrl.Bind(
-                    wx.EVT_BUTTON,
-                    lambda _e, it=item: self._activate_interactive_item(it),
-                )
-            self._msg_actions_sizer.Add(ctrl, 0, wx.RIGHT | wx.BOTTOM, 4)
-        self._msg_actions_panel.Show()
-        self.Layout()
+        if self._msg_actions_panel.IsShown():
+            focused_index = self._focused_action_index()
+            old_items = list(self._action_items)
+        else:
+            # Hidden bar: its controls are stale, nothing in it can hold focus.
+            focused_index = None
+            old_items = []
+            self._clear_action_controls()
+        self._apply_action_plan(plan_action_panel(old_items, items, focused_index))
 
-    def _link_key(self, event, item):
+    def _clear_action_controls(self) -> None:
+        self._msg_actions_sizer.Clear(delete_windows=True)
+        self._action_ctrls = []
+        self._action_items = []
+
+    def _focused_action_index(self) -> int | None:
+        focus = wx.Window.FindFocus()
+        if focus is None:
+            return None
+        for idx, ctrl in enumerate(self._action_ctrls):
+            if ctrl is focus or ctrl == focus:
+                return idx
+        return None
+
+    def _action_focus_children(self) -> list[wx.Window]:
+        """Focusable controls of the action bar, in the order they are drawn."""
+        out = []
+        for ctrl in self._action_ctrls:
+            if ctrl and ctrl.IsShown() and ctrl.AcceptsFocus():
+                out.append(ctrl)
+        return out
+
+    def _action_label(self, item: dict[str, Any]) -> str:
+        if control_class(item) == "link":
+            return wx.Control.Ellipsize(
+                item["label"].replace("\n", " "),
+                wx.ClientDC(self),
+                wx.ELLIPSIZE_MIDDLE,
+                420,
+            ).replace("&", "&&")
+        return item["label"]
+
+    def _create_action_control(self, index: int, item: dict[str, Any]) -> wx.Window:
+        if control_class(item) == "link":
+            ctrl: wx.Window = wx.adv.HyperlinkCtrl(
+                self._msg_actions_panel,
+                label=self._action_label(item),
+                url=str(item.get("value") or "#"),
+            )
+            if item["kind"] == "url":
+                ctrl.SetToolTip(str(item.get("value") or ""))
+                ctrl.Bind(wx.EVT_KEY_DOWN, lambda e, i=index: self._link_key(e, i))
+            ctrl.Bind(wx.adv.EVT_HYPERLINK, lambda _e, i=index: self._activate_action_index(i))
+        else:
+            ctrl = wx.Button(self._msg_actions_panel, label=self._action_label(item))
+            ctrl.Bind(wx.EVT_BUTTON, lambda _e, i=index: self._activate_action_index(i))
+        # The accessible name is the plain label, not the ellipsised one.
+        ctrl.SetName(item["label"])
+        return ctrl
+
+    def _update_action_control(self, ctrl: wx.Window, item: dict[str, Any]) -> None:
+        """Relabel a surviving control, so it is never destroyed under the user."""
+        label = self._action_label(item)
+        if ctrl.GetLabel() != label:
+            ctrl.SetLabel(label)
+        if isinstance(ctrl, wx.adv.HyperlinkCtrl):
+            url = str(item.get("value") or "#")
+            if ctrl.GetURL() != url:
+                ctrl.SetURL(url)
+            if item.get("kind") == "url":
+                ctrl.SetToolTip(str(item.get("value") or ""))
+        ctrl.SetName(item["label"])
+
+    def _apply_action_plan(self, plan: ActionPanelPlan) -> None:
+        for idx in sorted(plan.drop, reverse=True):
+            ctrl = self._action_ctrls[idx]
+            self._msg_actions_sizer.Detach(ctrl)
+            ctrl.Destroy()
+        ctrls: list[wx.Window] = []
+        for slot in plan.slots:
+            if slot.action == "reuse":
+                ctrl = self._action_ctrls[slot.index]
+                self._update_action_control(ctrl, dict(slot.item))
+            else:
+                ctrl = self._create_action_control(slot.index, dict(slot.item))
+            ctrls.append(ctrl)
+        self._action_ctrls = ctrls
+        self._action_items = [dict(slot.item) for slot in plan.slots]
+        # Re-add in order without destroying anything: reused controls keep focus.
+        self._msg_actions_sizer.Clear(delete_windows=False)
+        for ctrl in ctrls:
+            self._msg_actions_sizer.Add(ctrl, 0, wx.RIGHT | wx.BOTTOM, 4)
+        if ctrls:
+            self._msg_actions_panel.Show()
+        else:
+            self._msg_actions_panel.Hide()
+        self.Layout()
+        if plan.focus_action == FOCUS_RESTORE and plan.focus_index is not None:
+            wx.CallAfter(self._focus_action_control, plan.focus_index)
+        elif plan.focus_action == FOCUS_FALLBACK:
+            wx.CallAfter(self._focus_message_list)
+
+    def _focus_action_control(self, index: int) -> None:
+        if not self or not (0 <= index < len(self._action_ctrls)):
+            return
+        ctrl = self._action_ctrls[index]
+        if ctrl and ctrl.IsShown():
+            ctrl.SetFocus()
+
+    def _focus_message_list(self) -> None:
+        if self and self._msg_list:
+            self._msg_list.SetFocus()
+
+    def _activate_action_index(self, index: int) -> None:
+        if 0 <= index < len(self._action_items):
+            self._activate_interactive_item(self._action_items[index])
+
+    def _link_key(self, event, index):
+        item = self._action_items[index] if 0 <= index < len(self._action_items) else {}
         if event.GetKeyCode() == ord("C") and event.GetModifiers() == wx.MOD_CONTROL:
             self._put_clipboard_and_announce(item["value"], "Link address copied")
         else:
@@ -1727,7 +1821,7 @@ class ConversationPanel(wx.Panel):
                     kb_children[-1].SetFocus()
                     return
             if self._msg_actions_panel.IsShown():
-                act_children = [c for c in self._msg_actions_panel.GetChildren() if c.IsShown() and c.AcceptsFocus()]
+                act_children = self._action_focus_children()
                 if act_children:
                     act_children[-1].SetFocus()
                     return
@@ -2608,7 +2702,7 @@ class ConversationPanel(wx.Panel):
             return
         if code == wx.WXK_TAB and not event.ShiftDown() and not event.ControlDown():
             self._on_message_selected(self._msg_list.get_selected_raw_message())
-            children = self._msg_actions_panel.GetChildren()
+            children = self._action_focus_children()
             if children:
                 children[0].SetFocus()
                 return
