@@ -101,30 +101,6 @@ def _press(panel, code: int) -> None:
     _pump()
 
 
-def test_home_reaches_the_first_message_of_the_chat() -> None:
-    # Two pages back, then the start of the history.
-    pages = [
-        [_message(i) for i in range(199, 99, -1)],
-        [_message(i) for i in range(99, 0, -1)],
-        [],
-    ]
-    frame, panel, msg_svc, pending = _panel(pages)
-    try:
-        panel._msg_list._model.set_messages([_message(i) for i in range(200, 400)])
-        _select(panel, 150)
-
-        _press(panel, wx.WXK_HOME)
-        _run_pending(pending)
-
-        assert int(panel._msg_list._model.messages[0]["id"]) == 1, "the very first message"
-        assert panel._msg_list.get_selected_index() == 0
-        assert len(msg_svc.calls) == 3, msg_svc.calls
-        assert all(call["limit"] == 100 for call in msg_svc.calls)
-    finally:
-        frame.Destroy()
-        _pump()
-
-
 def test_home_moves_within_the_window_when_the_start_is_already_loaded() -> None:
     frame, panel, msg_svc, pending = _panel([])
     try:
@@ -231,6 +207,45 @@ def test_home_moves_the_cursor_before_the_older_pages_arrive() -> None:
         _run_pending(pending)
         assert int(panel._msg_list._model.messages[0]["id"]) == 100
         assert panel._msg_list.get_selected_index() == 0
+    finally:
+        frame.Destroy()
+        _pump()
+
+
+def test_home_uses_the_beginning_of_the_chat_in_one_request() -> None:
+    # Message ids start at 1, so history from id 1 is the start of the chat.
+    first_page = [_message(i) for i in range(1, 101)]
+    frame, panel, msg_svc, pending = _panel([first_page])
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(500, 600)])
+        _select(panel, 50)
+
+        _press(panel, wx.WXK_HOME)
+        _run_pending(pending)
+
+        assert msg_svc.calls[0]["from"] == 1, "the fast path asks from id 1"
+        assert msg_svc.calls[0]["offset"] == 0
+        assert len(msg_svc.calls) == 1, "one request, not a walk"
+        assert int(panel._msg_list._model.messages[0]["id"]) == 1
+        assert panel._msg_list.get_selected_index() == 0
+    finally:
+        frame.Destroy()
+        _pump()
+
+
+def test_home_falls_back_to_the_walk_when_id_one_returns_nothing() -> None:
+    pages = [[], [_message(i) for i in range(400, 500)], []]
+    frame, panel, msg_svc, pending = _panel(pages)
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(500, 600)])
+        _select(panel, 50)
+
+        _press(panel, wx.WXK_HOME)
+        _run_pending(pending)
+
+        assert msg_svc.calls[0]["from"] == 1, "it tries the fast path first"
+        assert len(msg_svc.calls) > 1, "then walks back"
+        assert int(panel._msg_list._model.messages[0]["id"]) == 400
     finally:
         frame.Destroy()
         _pump()

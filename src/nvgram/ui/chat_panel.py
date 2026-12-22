@@ -3193,6 +3193,25 @@ class ConversationPanel(wx.Panel):
         self._run_async(self._jump_to_beginning(self._chat_id))
 
     async def _jump_to_beginning(self, chat_id: int) -> None:
+        # Fast path: message ids start at 1 and increase, so history from id 1
+        # is the beginning of the chat. TDLib normalises offset 0 to "before
+        # this message" and asks the server for what precedes it
+        # (MessagesManager::get_history_impl); when the server answers for a
+        # non-existent id we get the earliest messages in one request.
+        try:
+            earliest = await self._msg_svc.get_chat_history(
+                chat_id, from_message_id=1, offset=0, limit=_PAGE_SIZE
+            )
+        except Exception:
+            earliest = []
+        earliest = sorted(
+            [m for m in earliest if int(m.get("id", 0) or 0) > 0],
+            key=lambda m: int(m["id"]),
+        )
+        if earliest:
+            wx.CallAfter(self._apply_beginning, chat_id, earliest)
+            return
+        # Otherwise walk back a page at a time.
         oldest = self._msg_list.oldest_message_id()
         for _ in range(_HOME_MAX_PAGES):
             if chat_id != self._chat_id or oldest <= 0:
@@ -3208,6 +3227,20 @@ class ConversationPanel(wx.Panel):
             oldest = int(fresh[0]["id"])
             wx.CallAfter(self._msg_list.prepend_messages, fresh)
         wx.CallAfter(self._finish_jump_to_beginning, chat_id)
+
+    def _apply_beginning(self, chat_id: int, earliest: list[dict[str, Any]]) -> None:
+        """Land on the start of the chat from the id-1 fast path."""
+        if chat_id != self._chat_id:
+            return
+        present = {m["id"] for m in self._msg_list._model.messages}
+        fresh = [m for m in earliest if m["id"] not in present]
+        if fresh:
+            self._msg_list.prepend_messages(fresh)
+        self._older_exhausted = True
+        self._focus_message_row(0)
+        self._run_async(self._bus.publish(SpeechAnnounceRequested(
+            "Beginning of the chat.", True,
+        )))
 
     def _finish_jump_to_beginning(self, chat_id: int) -> None:
         if chat_id != self._chat_id or not self._msg_list._model.messages:
