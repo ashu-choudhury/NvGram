@@ -634,6 +634,7 @@ class ConversationPanel(wx.Panel):
         self._edge_announced = False
         self._pending_jump = 0
         self._last_edge_check = 0.0
+        self._pending_newer_count = 0
         self._active_action: str = ""
         self._last_typing_sent: float = 0.0
         self._draft_timer: wx.CallLater | None = None
@@ -1219,6 +1220,7 @@ class ConversationPanel(wx.Panel):
         self._loading_newer = False
         self._newer_exhausted = False
         self._pending_jump = 0
+        self._pending_newer_count = 0
         self._msg_list.set_messages([], select_last=False)
 
         # Load existing cloud draft synced from phone/other devices
@@ -1498,6 +1500,7 @@ class ConversationPanel(wx.Panel):
         self._msg_list.append_messages(fresh)
         self._prefetch_missing_replies(fresh)
         self._continue_pending_direction()
+        self._clear_newer_pending()
         wx.CallAfter(self._check_edges, force=True)
 
     async def _load_older(self, chat_id: int, from_message_id: int) -> None:
@@ -1818,8 +1821,46 @@ class ConversationPanel(wx.Panel):
                 return idx
         return None
 
+    def _at_newest_end(self) -> bool:
+        """Whether the loaded window reaches the newest message of the chat."""
+        messages = self._msg_list._model.messages
+        if not messages:
+            return True
+        chat = self._client.chats.get(self._chat_id or 0, {}) or {}
+        newest_known = int((chat.get("last_message") or {}).get("id", 0) or 0)
+        if newest_known > 0:
+            return newest_loaded_id(messages) >= newest_known
+        # Without a known newest id, standing on the last row is the best
+        # evidence that the user is at the live end.
+        return self._msg_list.get_selected_index() >= len(messages) - 1
+
+    def _note_newer_pending(self) -> None:
+        """Say there are newer messages instead of growing a stale window."""
+        self._pending_newer_count += 1
+        first = self._pending_newer_count == 1
+        self._active_action = (
+            f"{self._pending_newer_count} new message"
+            f"{'' if self._pending_newer_count == 1 else 's'}, press End to see them"
+        )
+        self._update_header()
+        if first:
+            self._run_async(self._bus.publish(SpeechAnnounceRequested(
+                "New messages arrived. Press End to see them.", True,
+            )))
+
+    def _clear_newer_pending(self) -> None:
+        if self._pending_newer_count:
+            self._pending_newer_count = 0
+            self._active_action = ""
+            self._update_header()
+
     def _on_new_message(self, event: NewMessageReceived) -> None:
         if event.chat_id == self._chat_id:
+            if not self._at_newest_end():
+                # Scrolled back: inserting here would shift the window under the
+                # user and destroy the row their focus is on. Hold it and say so.
+                self._note_newer_pending()
+                return
             match_idx = self._match_optimistic_index(event.message)
             if match_idx is not None:
                 model = self._msg_list._model

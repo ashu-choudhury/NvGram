@@ -276,3 +276,46 @@ def test_a_list_too_short_to_scroll_keeps_asking_for_more() -> None:
     finally:
         frame.Destroy()
         _pump()
+
+
+def test_a_live_message_is_held_back_while_the_user_is_scrolled_back() -> None:
+    from nvgram.core.events import NewMessageReceived
+
+    newer = [_message(i) for i in range(400, 500)]
+    frame, panel, msg_svc, pending = _panel([newer], last_message_id=499)
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 300)])
+        _select(panel, 20)
+        assert panel._at_newest_end() is False
+
+        panel._on_new_message(NewMessageReceived(chat_id=100, message=_message(500)))
+        _pump()
+
+        assert [int(m["id"]) for m in panel._msg_list._model.messages][-1] == 299, (
+            "the window must not grow under the user"
+        )
+        assert panel._pending_newer_count == 1
+        assert "new message" in panel._active_action.lower()
+        assert int(panel._msg_list.get_selected_raw_message()["id"]) == 120, "focus untouched"
+    finally:
+        frame.Destroy()
+        _pump()
+
+
+def test_a_live_message_is_inserted_when_the_user_is_at_the_newest_end() -> None:
+    from nvgram.core.events import NewMessageReceived
+
+    frame, panel, msg_svc, pending = _panel([], last_message_id=299)
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 300)])
+        _select(panel, 199)
+        assert panel._at_newest_end() is True
+
+        panel._on_new_message(NewMessageReceived(chat_id=100, message=_message(300)))
+        _pump()
+
+        assert [int(m["id"]) for m in panel._msg_list._model.messages][-1] == 300
+        assert panel._pending_newer_count == 0
+    finally:
+        frame.Destroy()
+        _pump()
