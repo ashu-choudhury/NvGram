@@ -27,6 +27,7 @@ FILE_ACTION_KINDS = frozenset({"file_download", "file_cancel", "file_open"})
 FOCUS_NONE = "none"          # nothing had focus, leave focus alone
 FOCUS_KEEP = "keep"          # the focused control survives, do not touch focus
 FOCUS_RESTORE = "restore"    # the focused item was replaced, focus it again
+FOCUS_RESTORE_SLOT = "restore_slot"  # the focused item is gone, its place is not
 FOCUS_FALLBACK = "fallback"  # the focused item is gone, focus the message list
 
 
@@ -82,12 +83,17 @@ def plan_action_panel(
     old_items: Sequence[Mapping[str, Any]] | None,
     new_items: Sequence[Mapping[str, Any]] | None,
     focused_index: int | None = None,
+    *,
+    keep_slot: bool = False,
 ) -> ActionPanelPlan:
     """Work out the update from the items on screen to the items wanted.
 
     ``old_items`` are the items the bar currently shows, in order;
     ``focused_index`` is the index in that list whose control has keyboard
-    focus, or ``None`` when focus is somewhere else entirely.
+    focus, or ``None`` when focus is somewhere else entirely. ``keep_slot``
+    says the bar's positions mean something on their own, as in the bot reply
+    keyboard: a button whose text changed is a different action, but the user
+    is still standing in the same place and focus should stay there.
     """
     old = list(old_items or ())
     new = list(new_items or ())
@@ -98,7 +104,7 @@ def plan_action_panel(
     slots = tuple(
         Slot(idx, "reuse" if reuse[idx] else "create", new[idx]) for idx in range(len(new))
     )
-    focus_action, focus_index = _focus_plan(old, new, reuse, focused_index)
+    focus_action, focus_index = _focus_plan(old, new, reuse, focused_index, keep_slot)
     return ActionPanelPlan(slots=slots, drop=drop, focus_action=focus_action, focus_index=focus_index)
 
 
@@ -107,6 +113,7 @@ def _focus_plan(
     new: list[Mapping[str, Any]],
     reuse: list[bool],
     focused_index: int | None,
+    keep_slot: bool = False,
 ) -> tuple[str, int | None]:
     if focused_index is None or not (0 <= focused_index < len(old)):
         return FOCUS_NONE, None
@@ -119,6 +126,8 @@ def _focus_plan(
             return FOCUS_KEEP, idx
         # The same thing is now drawn by another control: focus it once it exists.
         return FOCUS_RESTORE, idx
+    if keep_slot and focused_index < len(new):
+        return FOCUS_RESTORE_SLOT, focused_index
     # Whatever the user was standing on is no longer on the bar. Never let focus
     # fall through to the composer; the wx layer sends it to the message list.
     return FOCUS_FALLBACK, None

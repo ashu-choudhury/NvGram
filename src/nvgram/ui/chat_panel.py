@@ -23,6 +23,7 @@ from nvgram.ui.message_window import needs_newest_fetch
 from nvgram.ui.action_panel_plan import (
     FOCUS_FALLBACK,
     FOCUS_RESTORE,
+    FOCUS_RESTORE_SLOT,
     ActionPanelPlan,
     control_class,
     plan_action_panel,
@@ -549,6 +550,8 @@ class ConversationPanel(wx.Panel):
         # can be relabelled instead of destroyed when its state changes.
         self._action_items: list[dict[str, Any]] = []
         self._action_ctrls: list[wx.Window] = []
+        self._reply_kb_items: list[dict[str, Any]] = []
+        self._reply_kb_ctrls: list[wx.Window] = []
         self.jump_history: list[int] = []
         self._chat_id: int | None = None
         self._reply_to_id: int = 0
@@ -730,7 +733,7 @@ class ConversationPanel(wx.Panel):
 
     def _focus_after_actions(self) -> None:
         if self._reply_kb_panel.IsShown():
-            kb_children = [c for c in self._reply_kb_panel.GetChildren() if c.IsShown() and c.AcceptsFocus()]
+            kb_children = self._focusable(self._reply_kb_ctrls)
             if kb_children:
                 kb_children[0].SetFocus()
                 return
@@ -834,36 +837,47 @@ class ConversationPanel(wx.Panel):
         if items == self._action_items and self._msg_actions_panel.IsShown() == bool(items):
             return
         if self._msg_actions_panel.IsShown():
-            focused_index = self._focused_action_index()
+            focused_index = self._focused_index(self._action_ctrls)
             old_items = list(self._action_items)
         else:
             # Hidden bar: its controls are stale, nothing in it can hold focus.
             focused_index = None
             old_items = []
             self._clear_action_controls()
-        self._apply_action_plan(plan_action_panel(old_items, items, focused_index))
+        plan = plan_action_panel(old_items, items, focused_index)
+        self._action_ctrls = self._apply_bar_plan(
+            plan,
+            self._msg_actions_panel,
+            self._msg_actions_sizer,
+            self._action_ctrls,
+            self._create_action_control,
+        )
+        self._action_items = [dict(slot.item) for slot in plan.slots]
 
     def _clear_action_controls(self) -> None:
         self._msg_actions_sizer.Clear(delete_windows=True)
         self._action_ctrls = []
         self._action_items = []
 
-    def _focused_action_index(self) -> int | None:
+    def _focused_index(self, ctrls: list[wx.Window]) -> int | None:
         focus = wx.Window.FindFocus()
         if focus is None:
             return None
-        for idx, ctrl in enumerate(self._action_ctrls):
+        for idx, ctrl in enumerate(ctrls):
             if ctrl is focus or ctrl == focus:
                 return idx
         return None
 
-    def _action_focus_children(self) -> list[wx.Window]:
-        """Focusable controls of the action bar, in the order they are drawn."""
+    def _focusable(self, ctrls: list[wx.Window]) -> list[wx.Window]:
+        """Controls that can take focus, in the order they are drawn."""
         out = []
-        for ctrl in self._action_ctrls:
+        for ctrl in ctrls:
             if ctrl and ctrl.IsShown() and ctrl.AcceptsFocus():
                 out.append(ctrl)
         return out
+
+    def _action_focus_children(self) -> list[wx.Window]:
+        return self._focusable(self._action_ctrls)
 
     def _action_label(self, item: dict[str, Any]) -> str:
         if control_class(item) == "link":
@@ -906,39 +920,49 @@ class ConversationPanel(wx.Panel):
                 ctrl.SetToolTip(str(item.get("value") or ""))
         ctrl.SetName(item["label"])
 
-    def _apply_action_plan(self, plan: ActionPanelPlan) -> None:
+    def _apply_bar_plan(
+        self,
+        plan: ActionPanelPlan,
+        panel: wx.Panel,
+        sizer: wx.Sizer,
+        ctrls: list[wx.Window],
+        create: Callable[[int, dict[str, Any]], wx.Window],
+        *,
+        flags: int = wx.RIGHT | wx.BOTTOM,
+        border: int = 4,
+    ) -> list[wx.Window]:
+        """Apply a plan to one button bar, keeping surviving controls alive."""
         for idx in sorted(plan.drop, reverse=True):
-            ctrl = self._action_ctrls[idx]
-            self._msg_actions_sizer.Detach(ctrl)
+            ctrl = ctrls[idx]
+            sizer.Detach(ctrl)
             ctrl.Destroy()
-        ctrls: list[wx.Window] = []
+        new_ctrls: list[wx.Window] = []
         for slot in plan.slots:
             if slot.action == "reuse":
-                ctrl = self._action_ctrls[slot.index]
+                ctrl = ctrls[slot.index]
                 self._update_action_control(ctrl, dict(slot.item))
             else:
-                ctrl = self._create_action_control(slot.index, dict(slot.item))
-            ctrls.append(ctrl)
-        self._action_ctrls = ctrls
-        self._action_items = [dict(slot.item) for slot in plan.slots]
+                ctrl = create(slot.index, dict(slot.item))
+            new_ctrls.append(ctrl)
         # Re-add in order without destroying anything: reused controls keep focus.
-        self._msg_actions_sizer.Clear(delete_windows=False)
-        for ctrl in ctrls:
-            self._msg_actions_sizer.Add(ctrl, 0, wx.RIGHT | wx.BOTTOM, 4)
-        if ctrls:
-            self._msg_actions_panel.Show()
+        sizer.Clear(delete_windows=False)
+        for ctrl in new_ctrls:
+            sizer.Add(ctrl, 0, flags, border)
+        if new_ctrls:
+            panel.Show()
         else:
-            self._msg_actions_panel.Hide()
+            panel.Hide()
         self.Layout()
-        if plan.focus_action == FOCUS_RESTORE and plan.focus_index is not None:
-            wx.CallAfter(self._focus_action_control, plan.focus_index)
+        if plan.focus_action in (FOCUS_RESTORE, FOCUS_RESTORE_SLOT) and plan.focus_index is not None:
+            wx.CallAfter(self._focus_bar_control, new_ctrls, plan.focus_index)
         elif plan.focus_action == FOCUS_FALLBACK:
             wx.CallAfter(self._focus_message_list)
+        return new_ctrls
 
-    def _focus_action_control(self, index: int) -> None:
-        if not self or not (0 <= index < len(self._action_ctrls)):
+    def _focus_bar_control(self, ctrls: list[wx.Window], index: int) -> None:
+        if not self or not (0 <= index < len(ctrls)):
             return
-        ctrl = self._action_ctrls[index]
+        ctrl = ctrls[index]
         if ctrl and ctrl.IsShown():
             ctrl.SetFocus()
 
@@ -1817,7 +1841,7 @@ class ConversationPanel(wx.Panel):
             return
         if code == wx.WXK_TAB and event.ShiftDown() and not event.ControlDown():
             if self._reply_kb_panel.IsShown():
-                kb_children = [c for c in self._reply_kb_panel.GetChildren() if c.IsShown() and c.AcceptsFocus()]
+                kb_children = self._focusable(self._reply_kb_ctrls)
                 if kb_children:
                     kb_children[-1].SetFocus()
                     return
@@ -2168,24 +2192,55 @@ class ConversationPanel(wx.Panel):
             )
         )
 
-    def _update_reply_keyboard(self, markup: dict[str, Any] | None) -> None:
-        self._reply_kb_sizer.Clear(delete_windows=True)
+    def _reply_keyboard_items(self, markup: dict[str, Any] | None) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
         if not markup or markup.get("@type") != "replyMarkupShowKeyboard":
-            self._reply_kb_panel.Hide()
-            self.Layout()
-            return
+            return items
         for row in markup.get("rows", ())[:3]:
             for btn in row[:4]:
                 lbl = str(btn.get("text", "Button"))
-                b = wx.Button(self._reply_kb_panel, label=lbl)
-                self.Bind(
-                    wx.EVT_BUTTON,
-                    lambda _e, txt=lbl: self._send_quick_text(txt),
-                    b,
-                )
-                self._reply_kb_sizer.Add(b, 0, wx.RIGHT, 6)
-        self._reply_kb_panel.Show()
-        self.Layout()
+                items.append({"kind": "quick_text", "label": lbl, "value": lbl})
+        return items
+
+    def _create_quick_text_control(self, index: int, item: dict[str, Any]) -> wx.Window:
+        ctrl = wx.Button(self._reply_kb_panel, label=item["label"])
+        ctrl.SetName(item["label"])
+        ctrl.Bind(wx.EVT_BUTTON, lambda _e, i=index: self._send_quick_text_at(i))
+        return ctrl
+
+    def _send_quick_text_at(self, index: int) -> None:
+        if 0 <= index < len(self._reply_kb_items):
+            self._send_quick_text(str(self._reply_kb_items[index].get("value", "")))
+
+    def _update_reply_keyboard(self, markup: dict[str, Any] | None) -> None:
+        """Show the bot's reply keyboard, relabelling buttons in place.
+
+        Every new message in a bot chat carries the markup, so rebuilding the
+        bar each time destroyed whichever button the user was standing on.
+        """
+        items = self._reply_keyboard_items(markup)
+        if items == self._reply_kb_items and self._reply_kb_panel.IsShown() == bool(items):
+            return
+        if self._reply_kb_panel.IsShown():
+            focused_index = self._focused_index(self._reply_kb_ctrls)
+            old_items = list(self._reply_kb_items)
+        else:
+            focused_index = None
+            old_items = []
+            self._reply_kb_sizer.Clear(delete_windows=True)
+            self._reply_kb_ctrls = []
+            self._reply_kb_items = []
+        plan = plan_action_panel(old_items, items, focused_index, keep_slot=True)
+        self._reply_kb_ctrls = self._apply_bar_plan(
+            plan,
+            self._reply_kb_panel,
+            self._reply_kb_sizer,
+            self._reply_kb_ctrls,
+            self._create_quick_text_control,
+            flags=wx.RIGHT,
+            border=6,
+        )
+        self._reply_kb_items = [dict(slot.item) for slot in plan.slots]
 
     def _send_quick_text(self, text: str) -> None:
         if self._chat_id is not None and text:
