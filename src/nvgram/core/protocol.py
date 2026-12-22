@@ -15,6 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from nvgram.services.link_service import is_telegram_url
+from nvgram.core.user_message import plain
 
 logger = logging.getLogger(__name__)
 
@@ -230,7 +231,7 @@ def register_tg_protocol(
                 )
             return True, f"Registered tg:// handler at {desktop_file}"
         except Exception as err:
-            return False, f"Failed to register Linux tg:// handler: {err}"
+            return False, f"Failed to register the Linux tg:// handler. {plain(err)}"
 
     if sys.platform == "win32":
         try:
@@ -244,7 +245,7 @@ def register_tg_protocol(
                 winreg.SetValueEx(key, "", 0, winreg.REG_SZ, f'{cmd} "%1"')
             return True, "Registered tg:// handler in Windows Registry (HKCU)"
         except Exception as err:
-            return False, f"Failed to register Windows tg:// handler: {err}"
+            return False, f"Failed to register the Windows tg:// handler. {plain(err)}"
 
     return False, f"OS protocol registration is not supported on {sys.platform}."
 

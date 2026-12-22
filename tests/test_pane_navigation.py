@@ -2,6 +2,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+pytest.importorskip("wx")
+
 from nvgram.services.message_service import MessageService, SEARCH_TYPES
 from nvgram.ui.chat_panel import _VirtualMessageList
 from nvgram.ui.main_frame import _ChatRow

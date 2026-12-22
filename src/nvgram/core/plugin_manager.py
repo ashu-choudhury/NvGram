@@ -240,8 +240,9 @@ class PluginManager:
             try:
                 manifest = PluginManifest.from_file(manifest_path)
             except Exception as exc:
+                logger.warning("Skipping plugin %s: invalid manifest: %s", child.name, exc,
+                               exc_info=True)
                 msg = f"{child.name}: invalid manifest: {exc}"
-                logger.warning("Skipping plugin %s", msg)
                 self.errors[child.name] = msg
                 continue
             enabled = self._enabled_overrides.get(manifest.id, manifest.enabled_by_default)
@@ -397,6 +398,8 @@ class PluginManager:
         exc: BaseException | None = None,
         message: str | None = None,
     ) -> None:
+        if exc is not None:
+            logger.warning("Plugin %s failed in %s: %s", rec.manifest.id, phase, exc, exc_info=True)
         text = message or (f"{type(exc).__name__}: {exc}" if exc is not None else "unknown error")
         failure = PluginFailure(
             plugin_id=rec.manifest.id,

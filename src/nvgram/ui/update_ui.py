@@ -6,6 +6,7 @@ import wx
 
 from nvgram import APP_TITLE
 from nvgram.services import updater
+from nvgram.core.user_message import plain
 
 
 class UpdateUI:
@@ -52,7 +53,7 @@ class UpdateUI:
         try:
             result = future.result()
         except Exception as exc:
-            text = f"Update failed. {exc}"
+            text = f"Update failed. {plain(exc)}"
             self.frame.SetStatusText(text)
             if not self.automatic:
                 wx.MessageBox(text, APP_TITLE, wx.OK | wx.ICON_ERROR, self.frame)

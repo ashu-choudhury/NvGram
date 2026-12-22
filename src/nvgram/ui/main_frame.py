@@ -768,7 +768,7 @@ class MainFrame(wx.Frame):
         try:
             fut.result()
         except Exception as exc:
-            message = f"Could not place call. {exc}"
+            message = f"Could not place call. {plain(exc)}"
             self._bus.publish_soon(SpeechAnnounceRequested(message, True))
             wx.MessageBox(message, "Call failed", wx.OK | wx.ICON_ERROR, self)
 

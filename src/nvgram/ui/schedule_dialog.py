@@ -8,6 +8,7 @@ import wx.adv
 
 from nvgram.services.message_service import REPEAT_DAYS
 from nvgram.ui.message_formatting import format_message_preview
+from nvgram.core.user_message import plain
 
 
 def scheduled_label(msg):
@@ -161,7 +162,7 @@ class ScheduledQueueDialog(wx.Dialog):
         try:
             self.messages = future.result()
         except Exception as exc:
-            self.status.SetLabel(f"Refresh to check the queue. {exc}")
+            self.status.SetLabel(f"Refresh to check the queue. {plain(exc)}")
             return
         self.list.Set([scheduled_label(m) for m in self.messages])
         self.status.SetLabel(f"{len(self.messages)} scheduled messages")

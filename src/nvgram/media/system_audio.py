@@ -28,6 +28,7 @@ from typing import Any
 
 from nvgram.media.call_mixer import mix_pcm16
 from nvgram.media.denoise import RATE, SAMPLES
+from nvgram.core.user_message import plain
 
 logger = logging.getLogger(__name__)
 
@@ -486,7 +487,7 @@ class SystemAudioCapture:
             logger.info("System audio sharing started (stereo %d Hz, excluding PID %d)", SYS_AUDIO_RATE, self._own_pid)
             return True
         except Exception as exc:
-            self.last_error = str(exc)
+            self.last_error = plain(exc)
             logger.warning("Failed to start system audio sharing", exc_info=True)
             return False
         finally:

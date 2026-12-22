@@ -3889,7 +3889,7 @@ class ConversationPanel(wx.Panel):
             await action(chat_id, mid, emoji)
             message = "Reaction removed" if remove else "Reaction added"
         except Exception as exc:
-            message = f"Reaction failed. {exc}"
+            message = f"Reaction failed. {plain(exc)}"
         await self._bus.publish(SpeechAnnounceRequested(message, True))
 
     def _react_selected(self, emoji: str) -> None:
@@ -4116,9 +4116,10 @@ class ConversationPanel(wx.Panel):
                 return
             exc = fut.exception()
             if exc is not None:
-                err_msg = f"Failed to send file: {exc}"
-                logger.error(err_msg)
-                self._bus.publish_soon(SpeechAnnounceRequested(err_msg, True))
+                logger.error("Failed to send file: %s", exc)
+                self._bus.publish_soon(
+                    SpeechAnnounceRequested(f"Failed to send file. {plain(exc)}", True)
+                )
                 wx.MessageBox(plain(exc), "File not sent", wx.OK | wx.ICON_ERROR, self)
             else:
                 self._bus.publish_soon(SpeechAnnounceRequested("Sending file", False))

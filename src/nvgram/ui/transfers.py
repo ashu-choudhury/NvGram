@@ -2,6 +2,7 @@
 from pathlib import Path
 import wx
 from nvgram.core.events import SpeechAnnounceRequested
+from nvgram.core.user_message import plain
 
 
 def describe_transfer(progress, name):
@@ -102,5 +103,5 @@ class Transfers(wx.Frame):
             future.result()
             self.status.SetLabel("Request accepted. Progress updates automatically.")
         except Exception as exc:
-            self.status.SetLabel(f"Transfer request failed. {exc}")
+            self.status.SetLabel(f"Transfer request failed. {plain(exc)}")
         self.refresh()
