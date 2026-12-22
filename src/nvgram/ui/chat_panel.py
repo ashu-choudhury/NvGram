@@ -3411,7 +3411,12 @@ class ConversationPanel(wx.Panel):
         can_delete = bool(msg.get("can_be_deleted_only_for_self", True)) or bool(
             msg.get("can_be_deleted_for_all_users", False)
         )
-        can_viewers = not is_channel and bool(msg.get("can_get_read_date", True))
+        # getMessageViewers may only be called when TDLib says the viewers are
+        # available (td_api.tl: "can be called if messageProperties.can_get_viewers
+        # == true"). It is false for a chat too large to list readers, which is
+        # where "Chat is too big" came from, so the action is absent rather than
+        # offered and then refused.
+        can_viewers = not is_channel and bool(msg.get("can_get_viewers", False))
 
         m_reply = menu.Append(wx.ID_ANY, "&Reply\tCtrl+Shift+R")
         m_quote_reply = menu.Append(wx.ID_ANY, "Reply with &Quote...")
