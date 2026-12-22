@@ -134,3 +134,67 @@ def test_the_read_by_item_is_absent_not_disabled(monkeypatch) -> None:
         frame.Destroy()
         _pump()
 
+
+def _mnemonic(label: str) -> str | None:
+    """The letter wx would use for the keyboard mnemonic, if there is one."""
+    for idx, char in enumerate(label):
+        if char == "&" and idx + 1 < len(label) and label[idx + 1] != "&":
+            return label[idx + 1].lower()
+    return None
+
+
+def test_the_top_level_is_the_agreed_five_actions_and_two_doors(monkeypatch) -> None:
+    frame, panel = _panel()
+    try:
+        items = _menus(panel, _message(), monkeypatch)
+        assert _texts(items) == [
+            "Reply",
+            "Reply with Quote...",
+            "Copy text",
+            "Forward...",
+            "React",
+            "More actions",
+            "Delete",
+        ], _texts(items)
+    finally:
+        frame.Destroy()
+        _pump()
+
+
+def test_every_entry_has_a_mnemonic_and_none_collide(monkeypatch) -> None:
+    frame, panel = _panel()
+    try:
+        items = _menus(panel, _message(can_get_viewers=True, can_be_edited=True, reply_to={
+            "@type": "messageReplyToMessage", "chat_id": 100, "message_id": 3,
+        }), monkeypatch)
+
+        def check(labels: list[str], where: str) -> None:
+            keys = [_mnemonic(label) for label in labels]
+            assert all(keys), f"{where}: an entry has no mnemonic: {labels}"
+            duplicates = {key for key in keys if keys.count(key) > 1}
+            assert not duplicates, f"{where}: repeated mnemonic {duplicates} in {labels}"
+
+        check([item["label"] for item in items], "top level")
+        for item in items:
+            if item["sub"]:
+                check(item["sub"], item["text"])
+    finally:
+        frame.Destroy()
+        _pump()
+
+
+def test_the_read_by_label_carries_the_count_once_known(monkeypatch) -> None:
+    frame, panel = _panel()
+    try:
+        panel._viewer_counts[7] = 4
+        items = _menus(panel, _message(can_get_viewers=True), monkeypatch)
+        more = next(item for item in items if item["text"] == "More actions")
+        assert any("Read by 4" in label for label in more["sub"]), more["sub"]
+
+        panel._viewer_counts.clear()
+        items = _menus(panel, _message(can_get_viewers=True), monkeypatch)
+        more = next(item for item in items if item["text"] == "More actions")
+        assert any("Read by..." in label for label in more["sub"]), more["sub"]
+    finally:
+        frame.Destroy()
+        _pump()
