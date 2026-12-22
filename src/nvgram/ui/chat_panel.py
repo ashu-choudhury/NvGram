@@ -389,6 +389,12 @@ class _MessageListModel(dv.DataViewVirtualListModel):
                 break
 
 
+# How close the cursor has to get to an edge of the loaded window before the
+# next page is fetched. Arriving exactly at the edge means the data is never
+# there in time and the cursor stops against a wall.
+_LOAD_MARGIN = 10
+
+
 class _VirtualMessageList(dv.DataViewCtrl):
     """Native virtual message list (GtkTreeView on Linux) with lazy pagination."""
 
@@ -470,7 +476,7 @@ class _VirtualMessageList(dv.DataViewCtrl):
 
     def _notify_selection(self) -> None:
         idx = self.get_selected_index()
-        if idx == 0 and self._model.messages:
+        if self._model.messages and 0 <= idx <= _LOAD_MARGIN:
             self._on_reach_top()
         if 0 <= idx < len(self._model.messages) and self._on_message_viewed is not None:
             mid = int(self._model.messages[idx].get("id", 0))
@@ -557,6 +563,7 @@ class ConversationPanel(wx.Panel):
         self._reply_to_id: int = 0
         self._reply_quote: str = ""
         self._loading_older = False
+        self._older_exhausted = False
         self._active_action: str = ""
         self._last_typing_sent: float = 0.0
         self._draft_timer: wx.CallLater | None = None
@@ -1123,6 +1130,7 @@ class ConversationPanel(wx.Panel):
         self._reply_banner.Hide()
         self._msg_label.SetLabel("&Message:")
         self._loading_older = False
+        self._older_exhausted = False
         self._msg_list.set_messages([], select_last=False)
 
         # Load existing cloud draft synced from phone/other devices
@@ -1317,7 +1325,7 @@ class ConversationPanel(wx.Panel):
         return list(seen.values())
 
     def _on_reach_top(self) -> None:
-        if self._chat_id is None or self._loading_older:
+        if self._chat_id is None or self._loading_older or self._older_exhausted:
             return
         oldest = self._msg_list.oldest_message_id()
         if oldest <= 0:
@@ -1335,11 +1343,16 @@ class ConversationPanel(wx.Panel):
             self._loading_older = False
 
     def _apply_older(self, chat_id: int, older: list[dict[str, Any]]) -> None:
-        if chat_id == self._chat_id and older:
-            present = {m["id"] for m in self._msg_list._model.messages}
-            older = [m for m in older if m["id"] not in present]
-            self._msg_list.prepend_messages(older)
-            self._prefetch_missing_replies(older)
+        if chat_id != self._chat_id:
+            return
+        present = {m["id"] for m in self._msg_list._model.messages}
+        fresh = [m for m in older if m["id"] not in present]
+        if not fresh:
+            # The top of the history has been reached; stop asking for more.
+            self._older_exhausted = True
+            return
+        self._msg_list.prepend_messages(fresh)
+        self._prefetch_missing_replies(fresh)
 
     def _update_header(self) -> None:
         if self._chat_id is None:
