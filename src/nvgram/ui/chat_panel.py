@@ -399,6 +399,9 @@ _LOAD_MARGIN = 40
 # instead of dribbling in a message at a time.
 _PAGE_SIZE = 100
 
+# How many pages Home may walk back in one press before it stops and says so.
+_HOME_MAX_PAGES = 40
+
 
 class _VirtualMessageList(dv.DataViewCtrl):
     """Native virtual message list (GtkTreeView on Linux) with lazy pagination."""
@@ -779,6 +782,9 @@ class ConversationPanel(wx.Panel):
         code = event.GetKeyCode()
         if code == wx.WXK_END:
             self._go_to_newest_message()
+            return
+        if code == wx.WXK_HOME:
+            self._go_to_first_message()
             return
         if code == wx.WXK_ESCAPE:
             self._msg_list.SetFocus()
@@ -2885,6 +2891,16 @@ class ConversationPanel(wx.Panel):
         """
         self._pending_direction = 0
         self._edge_announced = False
+        delta = self._pending_jump
+        if not delta:
+            return
+        messages = self._msg_list._model.messages
+        if not messages:
+            return
+        idx = self._msg_list.get_selected_index()
+        target = max(0, min(len(messages) - 1, idx + delta))
+        if target != idx:
+            self._focus_message_row(target)
 
     def _on_msg_list_key(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
@@ -2933,6 +2949,8 @@ class ConversationPanel(wx.Panel):
             self._run_async(self._bus.publish(SpeechAnnounceRequested(f"Speed {spd}x", True)))
         elif code == wx.WXK_END:
             self._go_to_newest_message()
+        elif code == wx.WXK_HOME:
+            self._go_to_first_message()
         elif code == wx.WXK_DELETE:
             self._delete_selected()
         elif code == wx.WXK_F2 or (event.ControlDown() and code == ord("E")):
@@ -2956,6 +2974,43 @@ class ConversationPanel(wx.Panel):
             self._open_bot_buttons()
         else:
             event.Skip()
+
+    def _go_to_first_message(self) -> None:
+        """Home: reach the first message of the chat, loading back to it if needed."""
+        if self._chat_id is None or not self._msg_list._model.messages:
+            return
+        if self._older_exhausted or self._loading_older:
+            self._focus_message_row(0)
+            return
+        self._run_async(self._jump_to_beginning(self._chat_id))
+
+    async def _jump_to_beginning(self, chat_id: int) -> None:
+        oldest = self._msg_list.oldest_message_id()
+        for _ in range(_HOME_MAX_PAGES):
+            if chat_id != self._chat_id or oldest <= 0:
+                break
+            page = await self._msg_svc.get_chat_history(
+                chat_id, from_message_id=oldest, limit=_PAGE_SIZE
+            )
+            fresh = [m for m in page if int(m.get("id", 0)) < oldest]
+            if not fresh:
+                self._older_exhausted = True
+                break
+            fresh.sort(key=lambda m: int(m["id"]))
+            oldest = int(fresh[0]["id"])
+            wx.CallAfter(self._msg_list.prepend_messages, fresh)
+        wx.CallAfter(self._finish_jump_to_beginning, chat_id)
+
+    def _finish_jump_to_beginning(self, chat_id: int) -> None:
+        if chat_id != self._chat_id or not self._msg_list._model.messages:
+            return
+        if not self._older_exhausted:
+            self._run_async(self._bus.publish(SpeechAnnounceRequested(
+                f"Loaded the previous {_HOME_MAX_PAGES * _PAGE_SIZE} messages. "
+                "Press Home again for earlier ones.",
+                True,
+            )))
+        self._focus_message_row(0)
 
     def _go_to_newest_message(self) -> None:
         """End: reach the newest message, fetching it when the window is stale.
