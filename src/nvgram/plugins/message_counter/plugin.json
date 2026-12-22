@@ -1,0 +1,13 @@
+{
+  "id": "message_counter",
+  "name": "Message Counter",
+  "version": "1.0.0",
+  "description": "Counts incoming messages per chat, remembers the totals across restarts, and speaks them on a keyboard shortcut. Ships with NVGram as the reference plugin.",
+  "author": "NVGram",
+  "homepage": "https://github.com/ashu-choudhury/NvGram",
+  "entry": "plugin:MessageCounter",
+  "api_version": 1,
+  "min_nvgram_version": "2.0.5",
+  "enabled_by_default": true,
+  "permissions": ["telegram_read", "notifications"]
+}
