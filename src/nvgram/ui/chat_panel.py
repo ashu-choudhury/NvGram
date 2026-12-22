@@ -44,6 +44,7 @@ from nvgram.core.events import (
     NewMessageReceived,
     OpenUrlRequested,
     PlaybackStateChanged,
+    RateLimited,
     SpeechAnnounceRequested,
     UserStatusChanged,
 )
@@ -770,6 +771,7 @@ class ConversationPanel(wx.Panel):
             self._bus.subscribe_ui(UserStatusChanged, self._on_user_status),
             self._bus.subscribe_ui(PlaybackStateChanged, self._on_playback_state),
             self._bus.subscribe_ui(FileDownloadProgress, self._on_file_progress),
+            self._bus.subscribe_ui(RateLimited, self._on_rate_limited),
         ]
 
     def _on_message_viewed(self, message_id: int) -> None:
@@ -2855,6 +2857,17 @@ class ConversationPanel(wx.Panel):
             await self._bus.publish(SpeechAnnounceRequested(f"Playback error: {err}", True))
 
     # --- Keyboard Shortcuts & Application Context Menu ---
+
+    def _on_rate_limited(self, event: RateLimited) -> None:
+        """Say that Telegram asked us to wait, and clear it when the wait ends."""
+        if event.seconds > 0:
+            self._active_action = f"Rate limited by Telegram, waiting {event.seconds}s"
+            self._run_async(self._bus.publish(SpeechAnnounceRequested(
+                f"Telegram is rate limiting. Waiting {event.seconds} seconds.", True,
+            )))
+        else:
+            self._active_action = ""
+        self._update_header()
 
     def _on_file_progress(self, event: FileDownloadProgress) -> None:
         self._msg_list._model.file_progress[event.file_id] = event

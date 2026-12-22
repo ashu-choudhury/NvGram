@@ -50,7 +50,8 @@ class MessageService:
                 "offset": offset,
                 "limit": limit,
                 "only_local": False,
-            }
+            },
+            retry_flood_wait=True,
         )
         return list(res.get("messages", []))
 

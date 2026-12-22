@@ -26,6 +26,17 @@ class DomainEvent:
 
 
 @dataclass(slots=True, frozen=True)
+class RateLimited(DomainEvent):
+    """Telegram asked us to wait before trying again.
+
+    ``seconds`` is the wait; 0 means the wait is over, whether the retry
+    succeeded or failed, so a "waiting" state can never be left behind.
+    """
+
+    seconds: int
+
+
+@dataclass(slots=True, frozen=True)
 class TDLibUpdateEvent(DomainEvent):
     """Raw TDLib update packet decoded into a Python dict."""
 

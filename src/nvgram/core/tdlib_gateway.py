@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import uuid
 from typing import Any, Protocol
 
@@ -11,9 +12,14 @@ import msgspec
 import tdjson
 
 from nvgram.core.event_bus import EventBus
-from nvgram.core.events import TDLibUpdateEvent
+from nvgram.core.events import RateLimited, TDLibUpdateEvent
 
 logger = logging.getLogger(__name__)
+
+
+# Longest FLOOD_WAIT we will sit on inside one request. Anything longer is
+# surfaced instead: a list that sits dead for minutes is worse than an error.
+FLOOD_WAIT_MAX_SECONDS = 60
 
 
 class TDLibError(Exception):
@@ -23,6 +29,24 @@ class TDLibError(Exception):
         super().__init__(f"TDLib error {code}: {message}")
         self.code = code
         self.message = message
+
+    @property
+    def flood_wait_seconds(self) -> int | None:
+        """Seconds Telegram asked us to wait, per its own error, or None.
+
+        Telegram's documented rate-limit error carries the wait in the message,
+        for example "Too Many Requests: retry after 12". We use that number and
+        nothing of our own.
+        """
+        if self.code != 429:
+            return None
+        match = re.search(r"retry after (\d+)", self.message)
+        if match is None:
+            return None
+        try:
+            return int(match.group(1))
+        except ValueError:
+            return None
 
 
 class TDLibTransport(Protocol):
@@ -127,8 +151,46 @@ class TDLibGateway:
             raise RuntimeError("TDLibGateway has not been started")
         self._transport.send(self._client_id, msgspec.json.encode(payload))
 
-    async def request(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """Send a TDLib command and await its correlated response via @extra."""
+    async def request(
+        self,
+        payload: dict[str, Any],
+        *,
+        retry_flood_wait: bool = False,
+    ) -> dict[str, Any]:
+        """Send a TDLib command and await its correlated response via @extra.
+
+        ``retry_flood_wait`` is for read-only calls: when Telegram answers with
+        its documented rate-limit error, wait exactly as long as it asked and
+        try once more. A second refusal is raised rather than looped, and waits
+        longer than FLOOD_WAIT_MAX_SECONDS are raised immediately. Sends leave
+        this off: a visible error is better than a possible duplicate message.
+        """
+        try:
+            return await self._request_once(payload)
+        except TDLibError as err:
+            wait = err.flood_wait_seconds
+            if not retry_flood_wait or wait is None:
+                raise
+            if wait > FLOOD_WAIT_MAX_SECONDS:
+                logger.warning(
+                    "TDLib rate limit asks for %ss on %s; surfacing it instead of waiting",
+                    wait,
+                    payload.get("@type"),
+                )
+                raise
+            logger.warning(
+                "TDLib rate limit: waiting %ss before retrying %s", wait, payload.get("@type")
+            )
+            await self._bus.publish(RateLimited(wait))
+            try:
+                await asyncio.sleep(wait)
+                return await self._request_once(payload)
+            finally:
+                # Cleared whether the retry worked or not, so nothing is left
+                # showing a wait that is over.
+                await self._bus.publish(RateLimited(0))
+
+    async def _request_once(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self._client_id is None:
             raise RuntimeError("TDLibGateway has not been started")
         req_id = uuid.uuid4().hex
