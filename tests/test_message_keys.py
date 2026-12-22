@@ -193,3 +193,21 @@ def test_page_up_at_the_top_fetches_and_then_moves() -> None:
     finally:
         frame.Destroy()
         _pump()
+
+
+def test_scrolling_is_skipped_when_the_list_has_nothing_to_scroll() -> None:
+    # Asking a DataViewCtrl to scroll before its tree exists trips GTK's
+    # gtk_tree_view_scroll_to_cell assertion, so the call is guarded.
+    frame, panel, msg_svc, pending = _panel([], last_message_id=0)
+    try:
+        panel._msg_list._model.set_messages([])
+        panel._msg_list.ensure_visible_row(0)      # empty model
+        panel._msg_list.ensure_visible_row(-1)     # nonsense row
+        panel._msg_list.ensure_visible_row(10**6)  # past the end
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 110)])
+        panel._msg_list.Hide()
+        _pump()
+        panel._msg_list.ensure_visible_row(3)      # rows exist, list is hidden
+    finally:
+        frame.Destroy()
+        _pump()

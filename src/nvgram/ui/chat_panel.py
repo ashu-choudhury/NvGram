@@ -547,6 +547,21 @@ class _VirtualMessageList(dv.DataViewCtrl):
         for msg in newer:
             self._model.append_message(msg)
 
+    def ensure_visible_row(self, row: int) -> None:
+        """Scroll to a row only when there is a realised tree to scroll.
+
+        Asking a DataViewCtrl to scroll before its tree exists trips GTK's
+        gtk_tree_view_scroll_to_cell assertion, which is noise in the terminal
+        and nothing the user can act on.
+        """
+        if not (0 <= row < len(self._model.messages)):
+            return
+        if not self.IsShownOnScreen() or self._model.GetCount() <= 0:
+            return
+        item = self._model.GetItem(row)
+        if item.IsOk():
+            self.EnsureVisible(item)
+
     def oldest_message_id(self) -> int:
         return int(self._model.messages[0]["id"]) if self._model.messages else 0
 
@@ -1726,10 +1741,7 @@ class ConversationPanel(wx.Panel):
                 "message_id": reply_id,
             }
         self._msg_list.append_message(msg)
-        row = len(self._msg_list._model.messages) - 1
-        if row >= 0:
-            item = self._msg_list._model.GetItem(row)
-            self._msg_list.EnsureVisible(item)
+        self._msg_list.ensure_visible_row(len(self._msg_list._model.messages) - 1)
         return temp_id
 
     def _remove_optimistic_message(self, temp_id: int) -> None:
@@ -1778,9 +1790,7 @@ class ConversationPanel(wx.Panel):
             else:
                 self._msg_list.append_message(event.message)
                 if event.message.get("is_outgoing"):
-                    row = len(self._msg_list._model.messages) - 1
-                    if row >= 0:
-                        self._msg_list.EnsureVisible(self._msg_list._model.GetItem(row))
+                    self._msg_list.ensure_visible_row(len(self._msg_list._model.messages) - 1)
             self._prefetch_missing_replies([event.message])
             self._start_bot_btn.Hide()
             rm = event.message.get("reply_markup", {})
