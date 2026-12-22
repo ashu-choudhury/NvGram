@@ -1,9 +1,14 @@
 """Tests for the process and desktop identity.
 
-The failure mode this guards against is drift: the kernel name, the command line,
-the window class and the desktop file each drifting apart, so the window stops
-being grouped with its launcher icon and the process shows up as "Python 3".
-The most useful test here is the one that checks all of them against each other.
+The failure mode this guards against is drift: the kernel name, the window class
+and the desktop file each drifting apart, so the window stops being grouped with
+its launcher icon and the process shows up as "Python 3". The most useful test
+here is the one that checks all of them against each other.
+
+Nothing in this file touches the process command line. Rewriting argv by hand is
+memory the interpreter owns, and it crashed the application inside the Flatpak
+runtime, so it is gone and test_no_command_line_rewriting_creeps_back keeps it
+gone.
 """
 
 from __future__ import annotations
@@ -37,7 +42,7 @@ def _desktop_entry() -> dict[str, str]:
 
 
 def test_names_agree_across_every_layer() -> None:
-    """One test, not four: what actually breaks is the names disagreeing."""
+    """One test, not several: what actually breaks is the names disagreeing."""
     assert APP_NAME == APP_TITLE, "the window name and the app title must match"
     assert PROCESS_NAME.islower() and PROCESS_NAME.isalnum()
     assert len(PROCESS_NAME) <= PROCESS_NAME_MAX
@@ -57,10 +62,18 @@ def test_names_agree_across_every_layer() -> None:
     assert f"id: {WM_CLASS}" in manifest_lines, "the Flatpak id and the window class must match"
 
 
+def test_no_command_line_rewriting_creeps_back() -> None:
+    """Guard: writing into the interpreter's argv block crashed the app once."""
+    for name in ("set_command_line", "rewrite_argv", "_argv_bounds", "_rewrite_raw_argv"):
+        assert not hasattr(identity, name), f"{name} writes to memory the interpreter owns"
+    source = (REPO_ROOT / "src" / "nvgram" / "core" / "identity.py").read_text(encoding="utf-8")
+    for forbidden in ("/proc/self/stat", "Py_GetArgcArgv", "memmove"):
+        assert forbidden not in source, f"{forbidden} has no place in the identity module"
+
+
 def test_apply_identity_runs_each_layer_once(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[str] = []
     monkeypatch.setattr(identity, "set_process_name", lambda name=None: calls.append("comm") or True)
-    monkeypatch.setattr(identity, "set_command_line", lambda name=None: calls.append("argv") or True)
     monkeypatch.setattr(
         identity, "set_desktop_identity", lambda **kwargs: calls.append("desktop") or True
     )
@@ -71,15 +84,14 @@ def test_apply_identity_runs_each_layer_once(monkeypatch: pytest.MonkeyPatch) ->
     finally:
         identity.reset_for_tests()
 
-    assert first == {"process_name": True, "command_line": True, "desktop": True}
+    assert first == {"process_name": True, "desktop": True}
     assert second == first
-    assert calls == ["comm", "argv", "desktop"], "each layer must be applied exactly once"
+    assert calls == ["comm", "desktop"], "each layer must be applied exactly once"
 
 
 def test_unsupported_platform_is_a_quiet_no_op(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "platform", "win32")
     assert identity.set_process_name() is False
-    assert identity.set_command_line() is False
 
     identity.reset_for_tests()
     try:
@@ -87,12 +99,6 @@ def test_unsupported_platform_is_a_quiet_no_op(monkeypatch: pytest.MonkeyPatch) 
     finally:
         identity.reset_for_tests()
     assert result["process_name"] is False
-    assert result["command_line"] is False
-
-
-def test_argv_bounds_rejects_nonsense() -> None:
-    assert identity._argv_bounds(b"123 (nvgram) S 1") is None
-    assert identity._argv_bounds(b"123 (a b) S " + b" ".join(b"0" for _ in range(50))) is None
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux process identity only")
@@ -106,7 +112,6 @@ result = module.apply_identity()
 print(json.dumps({{
     "result": result,
     "comm": open("/proc/self/comm").read().strip(),
-    "cmdline": open("/proc/self/cmdline", "rb").read().decode("latin-1"),
     "argv": sys.argv,
 }}))
 """
@@ -120,8 +125,5 @@ print(json.dumps({{
     payload = json.loads(proc.stdout.strip().splitlines()[-1])
 
     assert payload["comm"] == PROCESS_NAME, "the kernel name is what a system monitor reads"
-    assert payload["cmdline"].split("\x00")[0] == PROCESS_NAME, "ps shows this"
-    assert "alpha" not in payload["cmdline"], "the old arguments must not survive in ps"
-    assert payload["argv"][1:] == ["alpha", "beta"], "argument parsing must still work"
+    assert payload["argv"] == ["-c", "alpha", "beta"], "arguments must be left alone"
     assert payload["result"]["process_name"] is True
-    assert payload["result"]["command_line"] is True
