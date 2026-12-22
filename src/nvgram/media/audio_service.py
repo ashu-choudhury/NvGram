@@ -16,6 +16,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+#: How long a single ffmpeg decode or encode may run before it is treated as a
+#: failure. Without a bound, a malformed or truncated media file leaves the worker
+#: thread blocked inside ffmpeg for as long as ffmpeg feels like staying there.
+FFMPEG_DECODE_TIMEOUT_S = 120
+FFMPEG_ENCODE_TIMEOUT_S = 120
+
+
 def _ensure_portaudio_find_library() -> None:
     """Fallback for ctypes.util.find_library('portaudio') in stripped runtimes."""
     import ctypes.util
@@ -799,27 +806,36 @@ class AudioService:
     def _decode_to_pcm_sync(file_path: str, sample_rate: int = 48000) -> bytes:
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg:
-            res = subprocess.run(
-                [
-                    ffmpeg,
-                    "-v",
-                    "error",
-                    "-i",
+            try:
+                res = subprocess.run(
+                    [
+                        ffmpeg,
+                        "-v",
+                        "error",
+                        "-i",
+                        file_path,
+                        "-f",
+                        "s16le",
+                        "-acodec",
+                        "pcm_s16le",
+                        "-ar",
+                        str(sample_rate),
+                        "-ac",
+                        "1",
+                        "pipe:1",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=FFMPEG_DECODE_TIMEOUT_S,
+                )
+            except subprocess.TimeoutExpired:
+                logger.warning(
+                    "ffmpeg did not finish decoding %s within %ss; giving up on it",
                     file_path,
-                    "-f",
-                    "s16le",
-                    "-acodec",
-                    "pcm_s16le",
-                    "-ar",
-                    str(sample_rate),
-                    "-ac",
-                    "1",
-                    "pipe:1",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-            )
-            if res.returncode == 0 and res.stdout:
+                    FFMPEG_DECODE_TIMEOUT_S,
+                )
+                res = None
+            if res is not None and res.returncode == 0 and res.stdout:
                 return res.stdout
         if file_path.lower().endswith(".wav"):
             with wave.open(file_path, "rb") as wf:
@@ -900,26 +916,35 @@ class AudioService:
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg:
             ogg_path = tmp_dir / "voice.ogg"
-            res = subprocess.run(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-i",
-                    str(wav_path),
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    "1",
-                    "-c:a",
-                    "libopus",
-                    "-b:a",
-                    "32k",
-                    str(ogg_path),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            if res.returncode == 0 and ogg_path.exists():
+            try:
+                res = subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-i",
+                        str(wav_path),
+                        "-ar",
+                        "48000",
+                        "-ac",
+                        "1",
+                        "-c:a",
+                        "libopus",
+                        "-b:a",
+                        "32k",
+                        str(ogg_path),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=FFMPEG_ENCODE_TIMEOUT_S,
+                )
+            except subprocess.TimeoutExpired:
+                # Fall through to the WAV file rather than losing the recording.
+                logger.warning(
+                    "ffmpeg did not finish encoding the voice note within %ss; sending WAV",
+                    FFMPEG_ENCODE_TIMEOUT_S,
+                )
+                res = None
+            if res is not None and res.returncode == 0 and ogg_path.exists():
                 wav_path.unlink(missing_ok=True)
                 return str(ogg_path)
         return str(wav_path)

@@ -3,6 +3,8 @@
 from array import array
 import math
 import random
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -307,3 +309,32 @@ def test_global_call_bar_incoming_active_and_group():
     bar.refresh()
     assert not bar.IsShown()
     frame.Destroy()
+
+
+def test_decode_gives_up_when_ffmpeg_hangs(monkeypatch):
+    """A hanging ffmpeg used to block the decode thread for as long as it liked."""
+    from nvgram.media import audio_service
+
+    def _hang(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd="ffmpeg", timeout=1)
+
+    monkeypatch.setattr(audio_service.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(audio_service.subprocess, "run", _hang)
+
+    assert audio_service.AudioService._decode_to_pcm_sync("/tmp/clip.mp3") == b""
+
+
+def test_encode_falls_back_to_wav_when_ffmpeg_hangs(monkeypatch):
+    """A recording must not be lost because the encoder stopped responding."""
+    from nvgram.media import audio_service
+
+    def _hang(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd="ffmpeg", timeout=1)
+
+    monkeypatch.setattr(audio_service.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(audio_service.subprocess, "run", _hang)
+
+    path = audio_service.AudioService._encode_audio_sync([b"\x00\x00" * 480], 48000)
+
+    assert path.endswith(".wav"), "the recording should fall back to WAV, not vanish"
+    assert Path(path).is_file()
