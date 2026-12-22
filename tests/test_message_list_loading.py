@@ -53,11 +53,12 @@ class _FakeMessages:
         return self.pages.pop(0) if self.pages else []
 
 
-def _panel(pages: list[list[dict]]):
+def _panel(pages: list[list[dict]], last_message_id: int = 0):
     _app()
     frame = wx.Frame(None)
     bus = EventBus()
-    client = SimpleNamespace(users={}, chats={100: {"title": "T"}},
+    client = SimpleNamespace(users={}, chats={100: {"title": "T",
+                                                   "last_message": {"id": last_message_id}}},
                              supergroups={}, basic_groups={}, online_counts={})
     msg_svc = _FakeMessages(pages)
     noop = SimpleNamespace(playing_message_id=None, can_start_or_join_call=lambda _c: False,
@@ -150,3 +151,39 @@ def test_reaching_the_top_of_history_does_not_start_a_fetch_loop() -> None:
     finally:
         frame.Destroy()
         _pump()
+
+
+def test_the_next_newer_page_is_fetched_before_the_bottom() -> None:
+    newer = [_message(i) for i in range(130, 170)]
+    frame, panel, msg_svc, pending = _panel([newer], last_message_id=169)
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 130)])
+        _select(panel, 15)
+        assert msg_svc.calls == [], "no fetch while the cursor is far from the bottom"
+
+        _select(panel, 25)
+        queued = [item for item in pending if inspect.iscoroutine(item)]
+        assert len(queued) == 1, "arriving within the margin starts one fetch"
+        _run_pending(pending)
+
+        assert msg_svc.calls == [{"from": 129, "offset": -40, "limit": 40}]
+        assert int(panel._msg_list._model.messages[-1]["id"]) == 169
+        assert int(panel._msg_list.get_selected_raw_message()["id"]) == 125
+    finally:
+        frame.Destroy()
+        _pump()
+
+
+def test_a_window_that_reaches_the_newest_message_never_asks_again() -> None:
+    frame, panel, msg_svc, pending = _panel([], last_message_id=129)
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 130)])
+        for row in (25, 26, 27, 28, 29, 24, 29):
+            _select(panel, row)
+        _run_pending(pending)
+
+        assert msg_svc.calls == [], "the newest message is loaded, nothing to fetch"
+    finally:
+        frame.Destroy()
+        _pump()
+

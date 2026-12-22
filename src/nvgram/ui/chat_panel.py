@@ -19,7 +19,7 @@ import wx.adv
 import wx.dataview as dv
 
 from nvgram.a11y.gtk_list import apply_gtk_list_a11y
-from nvgram.ui.message_window import needs_newest_fetch
+from nvgram.ui.message_window import needs_newest_fetch, newest_loaded_id
 from nvgram.ui.action_panel_plan import (
     FOCUS_FALLBACK,
     FOCUS_RESTORE,
@@ -405,6 +405,7 @@ class _VirtualMessageList(dv.DataViewCtrl):
         on_reach_top: Callable[[], None],
         on_message_viewed: Callable[[int], None] | None = None,
         on_message_selected: Callable[[dict[str, Any] | None], None] | None = None,
+        on_reach_bottom: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent, style=dv.DV_SINGLE | dv.DV_NO_HEADER)
         self.SetName("Messages")
@@ -412,6 +413,7 @@ class _VirtualMessageList(dv.DataViewCtrl):
         self.AssociateModel(self._model)
         self._col = self.AppendTextColumn("", 0, width=780)
         self._on_reach_top = on_reach_top
+        self._on_reach_bottom = on_reach_bottom
         self._on_message_viewed = on_message_viewed
         self._on_message_selected = on_message_selected
         self._suppress_select_event = False
@@ -478,6 +480,12 @@ class _VirtualMessageList(dv.DataViewCtrl):
         idx = self.get_selected_index()
         if self._model.messages and 0 <= idx <= _LOAD_MARGIN:
             self._on_reach_top()
+        if (
+            self._on_reach_bottom is not None
+            and self._model.messages
+            and idx >= len(self._model.messages) - 1 - _LOAD_MARGIN
+        ):
+            self._on_reach_bottom()
         if 0 <= idx < len(self._model.messages) and self._on_message_viewed is not None:
             mid = int(self._model.messages[idx].get("id", 0))
             if mid > 0:
@@ -514,6 +522,12 @@ class _VirtualMessageList(dv.DataViewCtrl):
 
     def append_message(self, msg: dict[str, Any]) -> None:
         self._model.append_message(msg)
+
+    def append_messages(self, newer: list[dict[str, Any]]) -> None:
+        if not newer:
+            return
+        for msg in newer:
+            self._model.append_message(msg)
 
     def oldest_message_id(self) -> int:
         return int(self._model.messages[0]["id"]) if self._model.messages else 0
@@ -564,6 +578,8 @@ class ConversationPanel(wx.Panel):
         self._reply_quote: str = ""
         self._loading_older = False
         self._older_exhausted = False
+        self._loading_newer = False
+        self._newer_exhausted = False
         self._active_action: str = ""
         self._last_typing_sent: float = 0.0
         self._draft_timer: wx.CallLater | None = None
@@ -646,6 +662,7 @@ class ConversationPanel(wx.Panel):
             on_reach_top=self._on_reach_top,
             on_message_viewed=self._on_message_viewed,
             on_message_selected=self._on_message_selected,
+            on_reach_bottom=self._on_reach_bottom,
         )
         root.Add(self._msg_list, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 8)
 
@@ -1131,6 +1148,8 @@ class ConversationPanel(wx.Panel):
         self._msg_label.SetLabel("&Message:")
         self._loading_older = False
         self._older_exhausted = False
+        self._loading_newer = False
+        self._newer_exhausted = False
         self._msg_list.set_messages([], select_last=False)
 
         # Load existing cloud draft synced from phone/other devices
@@ -1332,6 +1351,47 @@ class ConversationPanel(wx.Panel):
             return
         self._loading_older = True
         self._run_async(self._load_older(self._chat_id, oldest))
+
+    def _on_reach_bottom(self) -> None:
+        """Fetch the messages newer than the loaded window, before the cursor stops.
+
+        The list only ever extended backwards, so a chat opened at the unread
+        boundary ended short of the newest message and Down went into a wall
+        with no request behind it.
+        """
+        if self._chat_id is None or self._loading_newer or self._newer_exhausted:
+            return
+        messages = self._msg_list._model.messages
+        chat = self._client.chats.get(self._chat_id, {}) or {}
+        newest_known = int((chat.get("last_message") or {}).get("id", 0) or 0)
+        if not needs_newest_fetch(messages, newest_known):
+            self._newer_exhausted = True
+            return
+        newest_loaded = newest_loaded_id(messages)
+        if newest_loaded <= 0:
+            return
+        self._loading_newer = True
+        self._run_async(self._load_newer(self._chat_id, newest_loaded))
+
+    async def _load_newer(self, chat_id: int, from_message_id: int) -> None:
+        try:
+            newer = await self._msg_svc.get_chat_history(
+                chat_id, from_message_id=from_message_id, offset=-40, limit=40
+            )
+            wx.CallAfter(self._apply_newer, chat_id, sorted(newer, key=lambda m: int(m["id"])))
+        finally:
+            self._loading_newer = False
+
+    def _apply_newer(self, chat_id: int, newer: list[dict[str, Any]]) -> None:
+        if chat_id != self._chat_id:
+            return
+        present = {m["id"] for m in self._msg_list._model.messages}
+        fresh = [m for m in newer if m["id"] not in present]
+        if not fresh:
+            self._newer_exhausted = True
+            return
+        self._msg_list.append_messages(fresh)
+        self._prefetch_missing_replies(fresh)
 
     async def _load_older(self, chat_id: int, from_message_id: int) -> None:
         try:
