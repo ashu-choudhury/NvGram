@@ -1,4 +1,4 @@
-"""The newer-messages notice is silent and decided by the cursor."""
+"""Newer messages are held invisibly and arrive when he asks for them."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import pytest
 
 wx = pytest.importorskip("wx")
 
-from nvgram.core.events import NewMessageReceived, SpeechAnnounceRequested
+from nvgram.core.events import ChatUpdated, MessageSendSucceeded, NewMessageReceived, SpeechAnnounceRequested
 from nvgram.ui.chat_panel import ConversationPanel
 
 _APP: wx.App | None = None
@@ -167,37 +167,63 @@ def _rows(panel) -> list[dict]:
     return panel._msg_list._model.messages
 
 
-def test_the_notice_is_silent_and_holds_only_when_scrolled_back() -> None:
-    frame, panel, bus, pending = _panel(_FakeMessages())
+
+
+
+
+def test_a_held_message_shows_nothing_and_speaks_nothing() -> None:
+    frame, panel, bus, pending_jobs = _panel(_FakeMessages())
     try:
         panel._msg_list._model.set_messages([_message(i) for i in range(190, 201)])
         panel._msg_list.select_row(0)          # reading history, not at the live end
         panel._input_ctrl.SetFocus()
 
         panel._on_new_message(NewMessageReceived(chat_id=100, message=_message(201)))
-        _run_pending(pending)
+        _run_pending(pending_jobs)
 
-        assert panel._pending_newer_count == 1, "held rather than inserted"
-        assert panel._newer_notice.IsShown()
-        assert bus.spoken() == [], "the notice must not speak"
+        assert panel._pending_newer_count == 1, "it is held"
         assert len(_rows(panel)) == 11, "nothing was inserted under the cursor"
+        assert not hasattr(panel, "_newer_notice"), "there is no notice widget at all"
+        assert bus.spoken() == [], "and nothing is spoken"
     finally:
         frame.Destroy()
         _pump()
 
 
-def test_no_notice_when_the_cursor_is_on_the_last_row() -> None:
-    frame, panel, bus, pending = _panel(_FakeMessages())
+def test_no_held_message_when_the_cursor_is_on_the_last_row() -> None:
+    frame, panel, bus, pending_jobs = _panel(_FakeMessages())
     try:
         panel._msg_list._model.set_messages([_message(i) for i in range(190, 201)])
         panel._msg_list.select_row(len(_rows(panel)) - 1)
 
         panel._on_new_message(NewMessageReceived(chat_id=100, message=_message(201)))
-        _run_pending(pending)
+        _run_pending(pending_jobs)
 
         assert panel._pending_newer_count == 0
-        assert not panel._newer_notice.IsShown()
         assert [m["id"] for m in _rows(panel)][-1] == 201
+    finally:
+        frame.Destroy()
+        _pump()
+
+
+def test_pressing_end_brings_the_held_message_in() -> None:
+    held = [_message(i) for i in range(190, 202)]
+    frame, panel, bus, pending_jobs = _panel(_FakeMessages(history=[held]))
+    try:
+        panel._older_exhausted = True
+        panel._msg_list._model.set_messages([_message(i) for i in range(190, 201)])
+        panel._msg_list.select_row(0)
+        panel._on_new_message(NewMessageReceived(chat_id=100, message=_message(201)))
+        assert panel._pending_newer_count == 1
+
+        panel._msg_list.select_row(len(_rows(panel)) - 1)
+        panel._on_go_to_most_recent(None)
+        _run_pending(pending_jobs)
+
+        ids = [int(m["id"]) for m in _rows(panel)]
+        assert 201 in ids, "the held message is there once he asks for it"
+        assert panel._pending_newer_count == 0
+        assert not hasattr(panel, "_newer_notice")
     finally:
         frame.Destroy()
         _pump()

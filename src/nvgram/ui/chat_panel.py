@@ -759,10 +759,6 @@ class ConversationPanel(wx.Panel):
 
         # 2a0. Held-back live messages: the newer side of the list, where they
         # would have gone. The header is for connection status, not this.
-        self._newer_notice = wx.StaticText(self, label="")
-        self._newer_notice.SetName("New messages below")
-        self._newer_notice.Hide()
-        root.Add(self._newer_notice, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 8)
 
         # 2a. Selected Message Interactive Links & Buttons Bar (Unigram-style Tab target)
         self._msg_actions_panel = wx.Panel(self)
@@ -1400,6 +1396,8 @@ class ConversationPanel(wx.Panel):
             select_last=(select_idx is None),
             select_index=select_idx,
         )
+        # A window loaded from the newest page holds nothing back any more.
+        self._clear_newer_pending()
         self._prefetch_missing_replies(ordered)
         restored = self._restore_anchor(chat_id, ordered)
         if restored:
@@ -1925,8 +1923,8 @@ class ConversationPanel(wx.Panel):
         Decided by where the cursor is. Comparing the window's newest id with
         the chat's last_message id was wrong both ways: last_message lags the
         window, so a live message was inserted into a window the user had
-        scrolled back through, and when it lagged the other way the "new
-        messages below" notice appeared while he sat at the bottom.
+        scrolled back through, and when it lagged the other way a message was
+        held back while he was sitting at the bottom of the chat.
         """
         messages = self._msg_list._model.messages
         if not messages:
@@ -1935,26 +1933,16 @@ class ConversationPanel(wx.Panel):
         return idx < 0 or idx >= len(messages) - 1
 
     def _note_newer_pending(self) -> None:
-        """Note newer messages quietly instead of growing a stale window.
+        """Hold newer messages instead of growing a stale window.
 
-        Silent on purpose: it is something to read if he looks for it, and
-        speaking it interrupted him in the middle of dictating a message.
+        Entirely invisible: nothing on screen, nothing spoken. The held messages
+        arrive when he presses End or scrolls to the bottom, and the count is
+        only here so the window knows something is waiting.
         """
         self._pending_newer_count += 1
-        count = self._pending_newer_count
-        self._newer_notice.SetLabel(
-            f"{count} new message{'' if count == 1 else 's'} below. Press End to see them."
-        )
-        self._newer_notice.Show()
-        self.Layout()
 
     def _clear_newer_pending(self) -> None:
-        if self._pending_newer_count:
-            self._pending_newer_count = 0
-        if self._newer_notice.IsShown():
-            self._newer_notice.SetLabel("")
-            self._newer_notice.Hide()
-            self.Layout()
+        self._pending_newer_count = 0
 
     def _on_new_message(self, event: NewMessageReceived) -> None:
         if event.chat_id != self._chat_id:
