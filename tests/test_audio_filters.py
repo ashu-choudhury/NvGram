@@ -4,12 +4,50 @@ from array import array
 import math
 import random
 import subprocess
+import sys
+import types
 from pathlib import Path
 
 import pytest
 
-from nvgram.media import denoise
-from nvgram.services.settings_service import SettingsService
+
+class _Any:
+    """Permissive stand-in used only when a native dependency is absent."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __call__(self, *args, **kwargs):
+        return _Any()
+
+    def __getattr__(self, name):
+        return _Any()
+
+    def __iter__(self):
+        return iter(())
+
+
+def _stub_absent_audio_dependencies() -> None:
+    """Let the audio module import where PortAudio or the ntgcalls wheel is missing.
+
+    audio_service imports sounddevice directly and ntgcalls through call_service.
+    On a machine without libportaudio or the native wheel, importing it raises
+    before any test can run, so these tests could not run at all there. The real
+    modules are used whenever they import cleanly, which is what happens in CI.
+    """
+    for name in ("sounddevice", "ntgcalls"):
+        try:
+            __import__(name)
+        except Exception:
+            module = types.ModuleType(name)
+            module.__getattr__ = lambda attribute: _Any()  # type: ignore[attr-defined]
+            sys.modules[name] = module
+
+
+_stub_absent_audio_dependencies()
+
+from nvgram.media import denoise  # noqa: E402 - after the stub, so the import cannot fail
+from nvgram.services.settings_service import SettingsService  # noqa: E402
 
 
 def test_off_and_unavailable_bypass(monkeypatch):
