@@ -224,7 +224,7 @@ def test_home_uses_the_beginning_of_the_chat_in_one_request() -> None:
         _run_pending(pending)
 
         assert msg_svc.calls[0]["from"] == 1, "the fast path asks from id 1"
-        assert msg_svc.calls[0]["offset"] == 0
+        assert msg_svc.calls[0]["offset"] == -99, "message 1 plus the page after it"
         assert len(msg_svc.calls) == 1, "one request, not a walk"
         assert int(panel._msg_list._model.messages[0]["id"]) == 1
         assert panel._msg_list.get_selected_index() == 0
@@ -233,8 +233,8 @@ def test_home_uses_the_beginning_of_the_chat_in_one_request() -> None:
         _pump()
 
 
-def test_home_falls_back_to_the_walk_when_id_one_returns_nothing() -> None:
-    pages = [[], [_message(i) for i in range(400, 500)], []]
+def test_home_tries_offset_zero_before_walking() -> None:
+    pages = [[], [_message(i) for i in range(1, 101)]]
     frame, panel, msg_svc, pending = _panel(pages)
     try:
         panel._msg_list._model.set_messages([_message(i) for i in range(500, 600)])
@@ -243,8 +243,26 @@ def test_home_falls_back_to_the_walk_when_id_one_returns_nothing() -> None:
         _press(panel, wx.WXK_HOME)
         _run_pending(pending)
 
-        assert msg_svc.calls[0]["from"] == 1, "it tries the fast path first"
-        assert len(msg_svc.calls) > 1, "then walks back"
+        assert [call["offset"] for call in msg_svc.calls] == [-99, 0]
+        assert len(msg_svc.calls) == 2, "the second anchor answered, so no walk"
+        assert int(panel._msg_list._model.messages[0]["id"]) == 1
+    finally:
+        frame.Destroy()
+        _pump()
+
+
+def test_home_falls_back_to_the_walk_when_both_anchors_return_nothing() -> None:
+    pages = [[], [], [_message(i) for i in range(400, 500)], []]
+    frame, panel, msg_svc, pending = _panel(pages)
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(500, 600)])
+        _select(panel, 50)
+
+        _press(panel, wx.WXK_HOME)
+        _run_pending(pending)
+
+        assert [call["from"] for call in msg_svc.calls[:2]] == [1, 1], "both anchors first"
+        assert len(msg_svc.calls) > 2, "then it walks back"
         assert int(panel._msg_list._model.messages[0]["id"]) == 400
     finally:
         frame.Destroy()
