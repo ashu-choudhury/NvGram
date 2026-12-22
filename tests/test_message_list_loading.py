@@ -1,4 +1,4 @@
-"""The message list fetches the next page before the cursor reaches the edge."""
+"""The message list keeps a real buffer of history on both sides of the cursor."""
 
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ def _message(mid: int) -> dict:
 
 
 class _FakeMessages:
-    """Records each history request and answers with a fixed page."""
+    """Records each history request and answers with the queued pages."""
 
     def __init__(self, pages: list[list[dict]]) -> None:
         self.pages = pages
@@ -76,11 +76,7 @@ def _panel(pages: list[list[dict]], last_message_id: int = 0):
 
 
 def _select(panel, row: int) -> None:
-    """Move the cursor the way a real selection change does.
-
-    select_row suppresses the widget's own selection event so it can position
-    the list without side effects, so the notification is made here.
-    """
+    """Move the cursor the way a real selection change does."""
     panel._msg_list.select_row(row)
     panel._msg_list._notify_selection()
     _pump()
@@ -94,56 +90,52 @@ def _run_pending(pending: list) -> None:
     _pump()
 
 
-def test_the_next_page_is_fetched_ten_rows_before_the_top() -> None:
-    older = [_message(i) for i in range(99, 89, -1)]  # TDLib returns newest first
+def test_older_history_is_fetched_a_full_page_before_the_top() -> None:
+    older = [_message(i) for i in range(299, 199, -1)]  # TDLib returns newest first
     frame, panel, msg_svc, pending = _panel([older])
     try:
-        panel._msg_list._model.set_messages([_message(i) for i in range(100, 130)])
-        _select(panel, 20)
-        assert msg_svc.calls == [], "no fetch while the cursor is far from the top"
+        panel._msg_list._model.set_messages([_message(i) for i in range(300, 500)])
+        _select(panel, 60)
+        assert msg_svc.calls == [], "no fetch while the cursor is away from the edge"
 
-        _select(panel, 10)
-
+        _select(panel, 40)
         queued = [item for item in pending if inspect.iscoroutine(item)]
-        assert len(queued) == 1, "arriving within the margin starts one fetch"
+        assert len(queued) == 1, "arriving within the buffer starts one fetch"
         _run_pending(pending)
-        assert len(msg_svc.calls) == 1
-        assert int(panel._msg_list._model.messages[0]["id"]) == 90
+
+        assert msg_svc.calls == [{"from": 300, "offset": 0, "limit": 100}]
+        assert int(panel._msg_list._model.messages[0]["id"]) == 200, "a whole page arrives"
     finally:
         frame.Destroy()
         _pump()
 
 
 def test_the_cursor_does_not_move_when_older_rows_are_inserted() -> None:
-    older = [_message(i) for i in range(99, 89, -1)]  # TDLib returns newest first
+    older = [_message(i) for i in range(299, 199, -1)]
     frame, panel, msg_svc, pending = _panel([older])
     try:
-        panel._msg_list._model.set_messages([_message(i) for i in range(100, 130)])
-        _select(panel, 10)
-        selected = panel._msg_list.get_selected_raw_message()
-        assert int(selected["id"]) == 110
+        panel._msg_list._model.set_messages([_message(i) for i in range(300, 500)])
+        _select(panel, 40)
+        assert int(panel._msg_list.get_selected_raw_message()["id"]) == 340
 
         _run_pending(pending)
 
-        after = panel._msg_list.get_selected_raw_message()
-        assert int(after["id"]) == 110, "the user must stay on the message they were on"
+        assert int(panel._msg_list.get_selected_raw_message()["id"]) == 340
     finally:
         frame.Destroy()
         _pump()
 
 
 def test_reaching_the_top_of_history_does_not_start_a_fetch_loop() -> None:
-    # The page comes back with nothing new, which means the history is exhausted.
     frame, panel, msg_svc, pending = _panel([[]])
     try:
-        panel._msg_list._model.set_messages([_message(i) for i in range(100, 130)])
-        _select(panel, 5)
+        panel._msg_list._model.set_messages([_message(i) for i in range(300, 500)])
+        _select(panel, 30)
         _run_pending(pending)
         assert len(msg_svc.calls) == 1
         assert panel._older_exhausted is True
 
-        # Arrow around the top of the list: no further requests.
-        for row in (4, 3, 2, 1, 0, 1, 2, 0):
+        for row in (29, 20, 5, 0, 1, 0, 30):
             _select(panel, row)
         _run_pending(pending)
 
@@ -153,32 +145,70 @@ def test_reaching_the_top_of_history_does_not_start_a_fetch_loop() -> None:
         _pump()
 
 
-def test_the_next_newer_page_is_fetched_before_the_bottom() -> None:
-    newer = [_message(i) for i in range(130, 170)]
-    frame, panel, msg_svc, pending = _panel([newer], last_message_id=169)
+def test_newer_history_arrives_as_a_full_page_and_the_cursor_stays() -> None:
+    newer = [_message(i) for i in range(300, 500)]
+    frame, panel, msg_svc, pending = _panel([newer], last_message_id=499)
     try:
-        panel._msg_list._model.set_messages([_message(i) for i in range(100, 130)])
-        _select(panel, 15)
-        assert msg_svc.calls == [], "no fetch while the cursor is far from the bottom"
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 300)])
+        _select(panel, 100)
+        assert msg_svc.calls == [], "no fetch while the cursor is away from the edge"
 
-        _select(panel, 25)
+        _select(panel, 160)
         queued = [item for item in pending if inspect.iscoroutine(item)]
-        assert len(queued) == 1, "arriving within the margin starts one fetch"
+        assert len(queued) == 1
         _run_pending(pending)
 
-        assert msg_svc.calls == [{"from": 129, "offset": -40, "limit": 40}]
-        assert int(panel._msg_list._model.messages[-1]["id"]) == 169
-        assert int(panel._msg_list.get_selected_raw_message()["id"]) == 125
+        assert msg_svc.calls == [{"from": 299, "offset": -100, "limit": 100}]
+        ids = [int(m["id"]) for m in panel._msg_list._model.messages]
+        assert len(ids) == 400, "the whole page is appended, not a message at a time"
+        assert ids[-1] == 499
+        assert int(panel._msg_list.get_selected_raw_message()["id"]) == 260, "cursor stays put"
+    finally:
+        frame.Destroy()
+        _pump()
+
+
+def test_successive_downs_after_a_page_need_no_further_fetches() -> None:
+    newer = [_message(i) for i in range(300, 500)]
+    frame, panel, msg_svc, pending = _panel([newer], last_message_id=499)
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 300)])
+        _select(panel, 160)
+        _run_pending(pending)
+        assert len(msg_svc.calls) == 1
+
+        # Walk thirty rows down through what the page just added.
+        for row in range(161, 191):
+            _select(panel, row)
+        _run_pending(pending)
+
+        assert len(msg_svc.calls) == 1, f"the buffer should cover this walk: {msg_svc.calls}"
+    finally:
+        frame.Destroy()
+        _pump()
+
+
+def test_a_page_that_adds_nothing_falls_back_to_the_newest_page() -> None:
+    newest = [_message(i) for i in range(400, 500)]
+    frame, panel, msg_svc, pending = _panel([[], newest], last_message_id=499)
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 300)])
+        _select(panel, 160)
+        _run_pending(pending)
+
+        assert [c["from"] for c in msg_svc.calls] == [299, 0], msg_svc.calls
+        ids = [int(m["id"]) for m in panel._msg_list._model.messages]
+        assert ids[-1] == 499, "the fallback still moves the window forward"
     finally:
         frame.Destroy()
         _pump()
 
 
 def test_a_window_that_reaches_the_newest_message_never_asks_again() -> None:
-    frame, panel, msg_svc, pending = _panel([], last_message_id=129)
+    frame, panel, msg_svc, pending = _panel([], last_message_id=299)
     try:
-        panel._msg_list._model.set_messages([_message(i) for i in range(100, 130)])
-        for row in (25, 26, 27, 28, 29, 24, 29):
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 300)])
+        for row in (160, 170, 190, 199, 150, 199):
             _select(panel, row)
         _run_pending(pending)
 
@@ -188,38 +218,37 @@ def test_a_window_that_reaches_the_newest_message_never_asks_again() -> None:
         _pump()
 
 
-def test_a_down_at_the_bottom_says_it_is_loading_and_then_continues() -> None:
-    newer = [_message(i) for i in range(130, 170)]
-    frame, panel, msg_svc, pending = _panel([newer], last_message_id=169)
+def test_a_down_at_the_bottom_says_it_is_loading_once_per_fetch() -> None:
+    newer = [_message(i) for i in range(300, 500)]
+    frame, panel, msg_svc, pending = _panel([newer], last_message_id=499)
     try:
-        panel._msg_list._model.set_messages([_message(i) for i in range(100, 130)])
-        _select(panel, 25)          # starts the fetch of the newer page
-        _select(panel, 29)          # cursor now sits on the last loaded row
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 300)])
+        _select(panel, 160)
+        _select(panel, 199)
         assert panel._loading_newer is True
 
-        key = wx.KeyEvent(wx.wxEVT_KEY_DOWN)
-        handled = panel._edge_is_waiting(wx.WXK_DOWN)
-        assert handled is True, "Down at the bottom must not be silently dropped"
+        assert panel._edge_is_waiting(wx.WXK_DOWN) is True
         assert panel._pending_direction == 1
         assert panel._edge_announced is True
-        assert any(inspect.iscoroutine(item) for item in pending), "it should be announced"
+        announced = [item for item in pending if inspect.iscoroutine(item)]
+        assert announced, "it should be announced"
 
         _run_pending(pending)
 
-        assert int(panel._msg_list._model.messages[-1]["id"]) == 169
-        assert panel._msg_list.get_selected_index() == 30, "the cursor continues one row"
         assert panel._pending_direction == 0
         assert panel._edge_announced is False
+        assert int(panel._msg_list.get_selected_raw_message()["id"]) == 299, "cursor stayed put"
+        assert int(panel._msg_list._model.messages[-1]["id"]) == 499
     finally:
         frame.Destroy()
         _pump()
 
 
 def test_an_arrow_away_from_the_edge_is_left_alone() -> None:
-    frame, panel, msg_svc, pending = _panel([], last_message_id=129)
+    frame, panel, msg_svc, pending = _panel([], last_message_id=299)
     try:
-        panel._msg_list._model.set_messages([_message(i) for i in range(100, 130)])
-        _select(panel, 15)
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 300)])
+        _select(panel, 150)
         assert panel._edge_is_waiting(wx.WXK_DOWN) is False
         assert panel._pending_direction == 0
         assert panel._edge_announced is False

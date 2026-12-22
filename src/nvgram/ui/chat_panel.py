@@ -391,8 +391,13 @@ class _MessageListModel(dv.DataViewVirtualListModel):
 
 # How close the cursor has to get to an edge of the loaded window before the
 # next page is fetched. Arriving exactly at the edge means the data is never
-# there in time and the cursor stops against a wall.
-_LOAD_MARGIN = 10
+# there in time and the cursor stops against a wall. The margin is also the
+# buffer the user always has in each direction.
+_LOAD_MARGIN = 40
+
+# One page of history. Big enough that a fetch always makes visible progress
+# instead of dribbling in a message at a time.
+_PAGE_SIZE = 100
 
 
 class _VirtualMessageList(dv.DataViewCtrl):
@@ -1379,10 +1384,22 @@ class ConversationPanel(wx.Panel):
 
     async def _load_newer(self, chat_id: int, from_message_id: int) -> None:
         try:
-            newer = await self._msg_svc.get_chat_history(
-                chat_id, from_message_id=from_message_id, offset=-40, limit=40
+            page = await self._msg_svc.get_chat_history(
+                chat_id,
+                from_message_id=from_message_id,
+                offset=-_PAGE_SIZE,
+                limit=_PAGE_SIZE,
             )
-            wx.CallAfter(self._apply_newer, chat_id, sorted(newer, key=lambda m: int(m["id"])))
+            fresh = [m for m in page if int(m.get("id", 0)) > from_message_id]
+            if not fresh:
+                # TDLib chose to return nothing usable for that window. Fall
+                # back to the newest page so a fetch always moves the window
+                # forward instead of dribbling.
+                page = await self._msg_svc.get_chat_history(
+                    chat_id, from_message_id=0, limit=_PAGE_SIZE
+                )
+                fresh = [m for m in page if int(m.get("id", 0)) > from_message_id]
+            wx.CallAfter(self._apply_newer, chat_id, sorted(fresh, key=lambda m: int(m["id"])))
         finally:
             self._loading_newer = False
 
@@ -1401,7 +1418,7 @@ class ConversationPanel(wx.Panel):
     async def _load_older(self, chat_id: int, from_message_id: int) -> None:
         try:
             older = await self._msg_svc.get_chat_history(
-                chat_id, from_message_id=from_message_id, limit=30
+                chat_id, from_message_id=from_message_id, limit=_PAGE_SIZE
             )
             wx.CallAfter(self._apply_older, chat_id, list(reversed(older)))
         finally:
@@ -2857,17 +2874,14 @@ class ConversationPanel(wx.Panel):
         return True
 
     def _continue_pending_direction(self) -> None:
-        """Move one row the way the user was trying to go, once a page lands."""
-        direction = self._pending_direction
+        """Clear the edge state once a page lands, leaving the cursor alone.
+
+        Moving the cursor for the user turned a fetch into a crawl: each row it
+        moved was one more edge, which asked for another page. The rows are
+        simply there now and the user moves through them.
+        """
         self._pending_direction = 0
         self._edge_announced = False
-        if not direction:
-            return
-        messages = self._msg_list._model.messages
-        idx = self._msg_list.get_selected_index()
-        target = idx + direction
-        if 0 <= target < len(messages):
-            self._focus_message_row(target)
 
     def _on_msg_list_key(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
