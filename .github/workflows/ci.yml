@@ -26,16 +26,35 @@ jobs:
       - name: Install Python dependencies
         run: uv sync --no-install-project
 
-      - name: Run core and credential unit tests
+      # Toolkit-free modules only. A module that imports wx or nvgram.ui is
+      # deliberately absent: pyproject installs wxpython only when
+      # sys_platform != "linux", so those modules cannot run on a Linux runner and
+      # need a job that installs wx itself. test_tdlib_live_smoke.py is absent for
+      # a different reason - it needs a real account - so do not add it to make the
+      # list look longer. Everything named here runs on this runner with no extra
+      # setup beyond what the steps above already install.
+      - name: Run toolkit-free unit tests
         run: |
           PYTHONPATH=.:src uv run pytest \
-            tests/test_credentials.py \
-            tests/test_event_bus.py \
-            tests/test_tdlib_gateway_and_services.py \
+            tests/test_a11y_kill_switch.py \
             tests/test_audio_filters.py \
             tests/test_call_service.py \
-            tests/test_version_consistency.py \
-            tests/test_user_message.py
+            tests/test_credentials.py \
+            tests/test_event_bus.py \
+            tests/test_flood_wait.py \
+            tests/test_history_local_first.py \
+            tests/test_identity.py \
+            tests/test_plugin_api.py \
+            tests/test_plugin_manager.py \
+            tests/test_reference_plugin.py \
+            tests/test_send_diagnostics.py \
+            tests/test_settings_service.py \
+            tests/test_speech_service.py \
+            tests/test_system_audio.py \
+            tests/test_tdlib_gateway_and_services.py \
+            tests/test_tdlib_request_schema.py \
+            tests/test_user_message.py \
+            tests/test_version_consistency.py
 
       - name: Validate Flatpak JSON/YAML manifests
         run: |
