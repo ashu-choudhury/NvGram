@@ -20,6 +20,7 @@ import wx.dataview as dv
 
 from nvgram.a11y.gtk_list import apply_gtk_list_a11y
 from nvgram.ui.message_window import needs_newest_fetch, newest_loaded_id
+from nvgram.ui.prefetch_window import needs_more
 from nvgram.ui.action_panel_plan import (
     FOCUS_FALLBACK,
     FOCUS_RESTORE,
@@ -390,12 +391,6 @@ class _MessageListModel(dv.DataViewVirtualListModel):
                 break
 
 
-# How close the cursor has to get to an edge of the loaded window before the
-# next page is fetched. Arriving exactly at the edge means the data is never
-# there in time and the cursor stops against a wall. The margin is also the
-# buffer the user always has in each direction.
-_LOAD_MARGIN = 40
-
 # One page of history. 100 is TDLib's documented maximum for getChatHistory,
 # not a tuning constant: "limit ... must be positive and can't be greater than
 # 100" (td_api.tl v1.8.71).
@@ -408,6 +403,9 @@ _NEWER_OFFSET = -99
 
 # One Page Up / Page Down press moves this many messages.
 _PAGE_STEP = 100
+
+# Edge checks are throttled, so a fast scroll does not become a request storm.
+_EDGE_CHECK_THROTTLE_S = 0.15
 
 # How many pages Home may walk back in one press before it stops and says so.
 _HOME_MAX_PAGES = 40
@@ -424,6 +422,7 @@ class _VirtualMessageList(dv.DataViewCtrl):
         on_message_viewed: Callable[[int], None] | None = None,
         on_message_selected: Callable[[dict[str, Any] | None], None] | None = None,
         on_reach_bottom: Callable[[], None] | None = None,
+        on_scroll_activity: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent, style=dv.DV_SINGLE | dv.DV_NO_HEADER)
         self.SetName("Messages")
@@ -432,6 +431,7 @@ class _VirtualMessageList(dv.DataViewCtrl):
         self._col = self.AppendTextColumn("", 0, width=780)
         self._on_reach_top = on_reach_top
         self._on_reach_bottom = on_reach_bottom
+        self._on_scroll_activity = on_scroll_activity
         self._on_message_viewed = on_message_viewed
         self._on_message_selected = on_message_selected
         self._suppress_select_event = False
@@ -441,6 +441,7 @@ class _VirtualMessageList(dv.DataViewCtrl):
         self.Bind(wx.EVT_SIZE, self._on_resize)
         self.Bind(dv.EVT_DATAVIEW_SELECTION_CHANGED, self._on_selection_changed)
         self.Bind(wx.EVT_SHOW, self._on_show_a11y)
+        self.Bind(wx.EVT_MOUSEWHEEL, self._on_scroll_activity_event)
 
     def _ensure_list_a11y(self) -> None:
         if self:
@@ -450,6 +451,24 @@ class _VirtualMessageList(dv.DataViewCtrl):
         if event.IsShown():
             self._ensure_list_a11y()
         event.Skip()
+
+    def _on_scroll_activity_event(self, event: wx.Event) -> None:
+        if self._on_scroll_activity is not None:
+            self._on_scroll_activity()
+        event.Skip()
+
+    def cursor_metrics(self) -> tuple[int, int, int, int] | None:
+        """(count, cursor row, row height, cursor top) in pixels, or None."""
+        count = len(self._model.messages)
+        idx = self.get_selected_index()
+        if count <= 0 or idx < 0:
+            return None
+        item = self._model.GetItem(idx)
+        if not item.IsOk():
+            return None
+        rect = self.GetItemRect(item)
+        row_height = rect.height or 24
+        return count, idx, row_height, rect.y
 
     def _on_resize(self, event: wx.SizeEvent) -> None:
         w = max(200, self.GetClientSize().width - 24)
@@ -496,14 +515,10 @@ class _VirtualMessageList(dv.DataViewCtrl):
 
     def _notify_selection(self) -> None:
         idx = self.get_selected_index()
-        if self._model.messages and 0 <= idx <= _LOAD_MARGIN:
-            self._on_reach_top()
-        if (
-            self._on_reach_bottom is not None
-            and self._model.messages
-            and idx >= len(self._model.messages) - 1 - _LOAD_MARGIN
-        ):
-            self._on_reach_bottom()
+        if self._on_scroll_activity is not None and self._model.messages and idx >= 0:
+            # Distance in pixels, not rows: a short list cannot scroll at all
+            # and a row-count rule never asks for more there.
+            self._on_scroll_activity()
         if 0 <= idx < len(self._model.messages) and self._on_message_viewed is not None:
             mid = int(self._model.messages[idx].get("id", 0))
             if mid > 0:
@@ -618,6 +633,7 @@ class ConversationPanel(wx.Panel):
         self._pending_direction = 0
         self._edge_announced = False
         self._pending_jump = 0
+        self._last_edge_check = 0.0
         self._active_action: str = ""
         self._last_typing_sent: float = 0.0
         self._draft_timer: wx.CallLater | None = None
@@ -701,6 +717,7 @@ class ConversationPanel(wx.Panel):
             on_message_viewed=self._on_message_viewed,
             on_message_selected=self._on_message_selected,
             on_reach_bottom=self._on_reach_bottom,
+            on_scroll_activity=self._check_edges,
         )
         root.Add(self._msg_list, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 8)
 
@@ -1404,6 +1421,30 @@ class ConversationPanel(wx.Panel):
         self._loading_older = True
         self._run_async(self._load_older(self._chat_id, oldest))
 
+    def _check_edges(self, *, force: bool = False) -> None:
+        """Ask for a page when either end is within the pixel threshold."""
+        if self._chat_id is None:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_edge_check < _EDGE_CHECK_THROTTLE_S:
+            return
+        self._last_edge_check = now
+        metrics = self._msg_list.cursor_metrics()
+        if metrics is None:
+            return
+        count, idx, row_height, cursor_top = metrics
+        want_older, want_newer = needs_more(
+            count=count,
+            cursor_row=idx,
+            row_height=row_height,
+            cursor_top=cursor_top,
+            viewport_px=self._msg_list.GetClientSize().height,
+        )
+        if want_older:
+            self._on_reach_top()
+        if want_newer:
+            self._on_reach_bottom()
+
     def _on_reach_bottom(self) -> None:
         """Fetch the messages newer than the loaded window, before the cursor stops.
 
@@ -1457,6 +1498,7 @@ class ConversationPanel(wx.Panel):
         self._msg_list.append_messages(fresh)
         self._prefetch_missing_replies(fresh)
         self._continue_pending_direction()
+        wx.CallAfter(self._check_edges, force=True)
 
     async def _load_older(self, chat_id: int, from_message_id: int) -> None:
         try:
@@ -1479,6 +1521,7 @@ class ConversationPanel(wx.Panel):
         self._msg_list.prepend_messages(fresh)
         self._prefetch_missing_replies(fresh)
         self._continue_pending_direction()
+        wx.CallAfter(self._check_edges, force=True)
 
     def _update_header(self) -> None:
         if self._chat_id is None:

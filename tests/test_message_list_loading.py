@@ -255,3 +255,24 @@ def test_an_arrow_away_from_the_edge_is_left_alone() -> None:
     finally:
         frame.Destroy()
         _pump()
+
+
+def test_a_list_too_short_to_scroll_keeps_asking_for_more() -> None:
+    # The row-count trigger went quiet here: with three rows on screen there is
+    # no scrollbar and no distance to the edge, so nothing ever asked for the
+    # next page. This is the dead end in a long chat.
+    older = [_message(i) for i in range(99, -1, -1)]
+    newer = [_message(i) for i in range(100, 200)]
+    frame, panel, msg_svc, pending = _panel([older, newer], last_message_id=199)
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 103)])
+        _select(panel, 1)
+        _run_pending(pending)
+
+        asked = {(call["from"], call["offset"]) for call in msg_svc.calls}
+        assert (100, 0) in asked, "it must ask for older messages"
+        assert any(call["offset"] < 0 for call in msg_svc.calls), "and for newer ones"
+        assert len(panel._msg_list._model.messages) > 3, "the list grows out of the dead end"
+    finally:
+        frame.Destroy()
+        _pump()
