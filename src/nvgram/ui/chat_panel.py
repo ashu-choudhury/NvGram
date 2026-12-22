@@ -1394,6 +1394,7 @@ class ConversationPanel(wx.Panel):
             ordered,
             select_idx,
             target_message_id > 0,
+            target_message_id,
         )
 
     def _apply_initial_messages(
@@ -1402,6 +1403,7 @@ class ConversationPanel(wx.Panel):
         ordered: list[dict[str, Any]],
         select_idx: int | None,
         focus_message_list: bool = False,
+        jump_to: int = 0,
     ) -> None:
         if chat_id != self._chat_id:
             return
@@ -1413,9 +1415,21 @@ class ConversationPanel(wx.Panel):
         # A window loaded from the newest page holds nothing back any more.
         self._clear_newer_pending()
         self._prefetch_missing_replies(ordered)
-        restored = self._restore_anchor(chat_id, ordered)
-        if restored:
+        # A jump to a specific message outranks the remembered position: the
+        # anchor is where he was reading, and he has just asked to go somewhere
+        # else. Restoring it here is what made clicking a reply header do
+        # nothing, because the row he was on was inside the new window too.
+        if jump_to <= 0:
+            if self._restore_anchor(chat_id, ordered):
+                select_idx = self._msg_list.get_selected_index()
+        elif select_idx is None:
+            # The window came back without the message he asked for, which means
+            # it is gone rather than merely unloaded. Say so instead of landing
+            # him somewhere he did not ask to be.
             select_idx = self._msg_list.get_selected_index()
+            self._bus.publish_soon(
+                SpeechAnnounceRequested("That message is no longer available.", True)
+            )
         self._start_bot_btn.Show(self._bot_user_id > 0 and len(ordered) == 0)
         if ordered:
             for m in reversed(ordered):
@@ -3639,6 +3653,10 @@ class ConversationPanel(wx.Panel):
         self._msg_list.SetFocus()
         self._msg_list.select_row(idx)
         self._on_message_selected(msg)
+        # Where the cursor is now becomes the position this chat remembers.
+        # Without this the next open restores the place the jump came from and
+        # undoes it, which is the other half of the same complaint.
+        self._remember_anchor()
         if msg is not None:
             text = self._format_message(msg)
             wx.CallLater(
