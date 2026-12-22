@@ -380,9 +380,21 @@ class _MessageListModel(dv.DataViewVirtualListModel):
         self._text_cache.clear()
         self.Reset(len(self.messages))
 
-    def append_message(self, msg: dict[str, Any]) -> None:
+    def append_message(self, msg: dict[str, Any]) -> bool:
+        """Append a message unless that id is already in the list.
+
+        A live update and a page fetch can both carry the same message, and one
+        row per id is the rule. It lives here so no caller can forget it, the
+        way the paging paths already filtered. Returns whether a row was added.
+        """
+        mid = int(msg.get("id", 0) or 0)
+        if mid > 0:
+            for existing in self.messages:
+                if int(existing.get("id", 0) or 0) == mid:
+                    return False
         self.messages.append(msg)
         self.RowAppended()
+        return True
 
     def refresh_message_id(self, message_id: int) -> None:
         self._text_cache.pop(message_id, None)
@@ -571,8 +583,8 @@ class _VirtualMessageList(dv.DataViewCtrl):
         self._model.prepend_messages(older)
         self.select_row(prev_idx + len(older))
 
-    def append_message(self, msg: dict[str, Any]) -> None:
-        self._model.append_message(msg)
+    def append_message(self, msg: dict[str, Any]) -> bool:
+        return self._model.append_message(msg)
 
     def append_messages(self, newer: list[dict[str, Any]]) -> None:
         if not newer:
@@ -1950,8 +1962,8 @@ class ConversationPanel(wx.Panel):
                 model._text_cache.pop(new_id, None)
                 model.RowChanged(match_idx)
             else:
-                self._msg_list.append_message(event.message)
-                if event.message.get("is_outgoing"):
+                added = self._msg_list.append_message(event.message)
+                if added and event.message.get("is_outgoing"):
                     self._msg_list.ensure_visible_row(len(self._msg_list._model.messages) - 1)
             self._prefetch_missing_replies([event.message])
             self._start_bot_btn.Hide()
