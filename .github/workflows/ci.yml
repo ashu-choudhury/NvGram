@@ -33,7 +33,8 @@ jobs:
             tests/test_event_bus.py \
             tests/test_tdlib_gateway_and_services.py \
             tests/test_audio_filters.py \
-            tests/test_call_service.py
+            tests/test_call_service.py \
+            tests/test_version_consistency.py
 
       - name: Validate Flatpak JSON/YAML manifests
         run: |

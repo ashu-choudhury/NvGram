@@ -1,4 +1,4 @@
-# NVGram Integrated 2.0.2
+# NVGram Integrated 2.1.0
 
 Read the [20 new features, fixes and updater guide](RELEASE-2.0.2.md).
 
