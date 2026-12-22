@@ -340,6 +340,21 @@ def extract_message_interactive_items(
     return items
 
 
+def open_focus_target(
+    *, composer_shown: bool, composer_enabled: bool, join_prompt_shown: bool
+) -> str:
+    """Where keyboard focus belongs when a chat opens: "composer" or "messages".
+
+    A read-only channel keeps its composer on screen but disabled, and a disabled
+    control cannot take keyboard focus, so asking only whether the composer was
+    shown left focus nowhere at all. Whatever the reason he cannot type there,
+    focus has to land somewhere he can read.
+    """
+    if join_prompt_shown or not composer_shown or not composer_enabled:
+        return "messages"
+    return "composer"
+
+
 class _MessageListModel(dv.DataViewVirtualListModel):
     """Virtual model for native GtkTreeView / DataViewCtrl message list."""
 
@@ -1236,10 +1251,8 @@ class ConversationPanel(wx.Panel):
         if same:
             if self._join_panel_btn.IsShownOnScreen():
                 self._join_panel_btn.SetFocus()
-            elif self._input_ctrl.IsShownOnScreen():
-                self._input_ctrl.SetFocus()
             else:
-                self._msg_list.SetFocus()
+                self._focus_open_target()
             return
         self._chat_id = chat_id
         self._message_thread_id = message_thread_id
@@ -1278,10 +1291,7 @@ class ConversationPanel(wx.Panel):
             self._run_async(self._load_chat(chat_id, target_message_id=message_id))
             self._run_async(self._load_bot_commands(chat_id))
             if message_id <= 0:
-                if self._input_ctrl.IsShown():
-                    self._input_ctrl.SetFocus()
-                else:
-                    self._msg_list.SetFocus()
+                self._focus_open_target()
 
     async def _load_bot_commands(self, chat_id: int) -> None:
         chat = self._client.chats.get(chat_id, {})
@@ -1411,6 +1421,12 @@ class ConversationPanel(wx.Panel):
         self.Layout()
         if focus_message_list and select_idx is not None and 0 <= select_idx < len(ordered):
             self._focus_message_row(select_idx)
+        elif not focus_message_list:
+            focus = wx.Window.FindFocus()
+            if focus is None or not self.IsDescendant(focus):
+                # The composer was hidden or disabled while the chat loaded, so
+                # whatever focus we set on open no longer exists.
+                self._focus_open_target()
 
     async def _fetch_latest_messages(self, chat_id: int) -> list[dict[str, Any]]:
         """Fetch up to 30 of the most recent messages in *chat_id*."""
@@ -1721,6 +1737,23 @@ class ConversationPanel(wx.Panel):
             return status_type == "chatMemberStatusLeft", is_channel, title
         return False, False, title
 
+    def _focus_open_target(self) -> None:
+        """Put keyboard focus where it can actually be used in this chat.
+
+        Read-only, restricted and banned all end the same way: the composer is
+        shown but disabled, or hidden behind the join prompt, so it cannot take
+        focus. The message list always can.
+        """
+        target = open_focus_target(
+            composer_shown=self._input_ctrl.IsShown(),
+            composer_enabled=self._input_ctrl.IsEnabled(),
+            join_prompt_shown=self._join_panel.IsShown(),
+        )
+        if target == "composer":
+            self._input_ctrl.SetFocus()
+        else:
+            self._msg_list.SetFocus()
+
     def _composer_restriction_reason(self) -> str:
         if self._chat_id is None:
             return ""
@@ -1736,6 +1769,10 @@ class ConversationPanel(wx.Panel):
                 "chatMemberStatusAdministrator",
             ):
                 return "This channel is read-only."
+            if stype == "chatMemberStatusBanned":
+                # Banned is as read-only as it gets, and it used to leave the
+                # composer enabled and focus on a field he could not use.
+                return "You cannot send messages in this group."
             if stype == "chatMemberStatusRestricted" and not status.get("permissions", {}).get(
                 "can_send_basic_messages", True
             ):
