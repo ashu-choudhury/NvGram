@@ -17,6 +17,7 @@ from nvgram.services.client_service import ClientService, format_user_status
 from nvgram.ui.message_formatting import format_message_preview
 from nvgram.services.message_service import MessageService
 from nvgram.services.secret_chat_service import SecretChatService
+from nvgram.core.user_message import plain
 
 
 class _LazyRowsModel(dv.DataViewVirtualListModel):
@@ -777,7 +778,7 @@ class ProfileDialog(wx.Dialog):
                 await self._chat_svc.set_chat_member_status(self._chat_id, uid, status)
                 await self._bus.publish(SpeechAnnounceRequested("Member updated", True))
             except Exception as exc:
-                await self._bus.publish(SpeechAnnounceRequested(f"Action failed: {exc}", True))
+                await self._bus.publish(SpeechAnnounceRequested(f"Action failed. {plain(exc)}", True))
 
         self._run_async(_apply())
 

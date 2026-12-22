@@ -11,6 +11,7 @@ from nvgram.core.event_bus import EventBus
 from nvgram.core.events import CallStateChanged, SpeechAnnounceRequested
 from nvgram.media.call_service import CallService
 from nvgram.services.client_service import ClientService
+from nvgram.core.user_message import plain
 
 
 class AddPeopleToCallDialog(wx.Dialog):
@@ -485,7 +486,7 @@ class CallDialog(wx.Frame):
             future.result()
         except Exception as exc:
             self._refresh_if_open()
-            self._bus.publish_soon(SpeechAnnounceRequested(f"Answer failed. {exc}", True))
+            self._bus.publish_soon(SpeechAnnounceRequested(f"Answer failed. {plain(exc)}", True))
 
     def _on_mute(self, _e: wx.CommandEvent) -> None:
         cid = self._current_call_id()
@@ -511,7 +512,7 @@ class CallDialog(wx.Frame):
         try:
             future.result()
         except Exception as exc:
-            self._bus.publish_soon(SpeechAnnounceRequested(f"Merge failed. {exc}", True))
+            self._bus.publish_soon(SpeechAnnounceRequested(f"Merge failed. {plain(exc)}", True))
         self._refresh()
 
     def _on_hangup(self, _e: wx.CommandEvent) -> None:

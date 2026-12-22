@@ -8,6 +8,7 @@ from typing import Any
 import wx
 
 from nvgram.services.message_service import MessageService
+from nvgram.core.user_message import plain
 
 
 class CreatePollDialog(wx.Dialog):
@@ -92,7 +93,7 @@ class CreatePollDialog(wx.Dialog):
         if future.cancelled():
             return
         if exc := future.exception():
-            wx.MessageBox(f"Could not create poll: {exc}", "Poll", wx.OK | wx.ICON_ERROR, self.GetParent())
+            wx.MessageBox(f"Could not create poll. {plain(exc)}", "Poll", wx.OK | wx.ICON_ERROR, self.GetParent())
 
 
 class ViewPollDialog(wx.Dialog):

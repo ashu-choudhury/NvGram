@@ -17,6 +17,7 @@ from nvgram.services.integrated import (
 from nvgram.services.message_service import retryable
 from nvgram.ui.transfers import Transfers
 from nvgram.ui.message_formatting import format_message_body
+from nvgram.core.user_message import plain
 
 
 class Picker(wx.Dialog):
@@ -184,7 +185,7 @@ class Integrated:
         try:
             fn()
         except OSError as exc:
-            self.report(f"Could not save changes. {exc}")
+            self.report(f"Could not save changes. {plain(exc)}")
 
     def report(self, text):
         self.frame.SetStatusText(text)
@@ -290,7 +291,7 @@ class Integrated:
         try:
             message = future.result()
         except Exception as exc:
-            return self.report(f"Retry failed. {exc}")
+            return self.report(f"Retry failed. {plain(exc)}")
         if key[0] == self.cid:
             self.panel.replace_outgoing(key[1],message)
         self.report("Retry submitted.")

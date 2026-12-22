@@ -50,6 +50,7 @@ from nvgram.ui.media_bar import GlobalMediaBar
 from nvgram.ui.message_formatting import format_chat_last_message
 from nvgram.ui.settings_dialog import SettingsDialog
 from nvgram.ui.topics_panel import TopicsDialog
+from nvgram.core.user_message import plain
 
 
 @dataclass(slots=True, frozen=True)
@@ -705,7 +706,7 @@ class MainFrame(wx.Frame):
         try:
             await self._call_svc.add_person_to_call(user_id)
         except Exception as exc:
-            self._bus.publish_soon(SpeechAnnounceRequested(f"Could not add participant: {exc}", True))
+            self._bus.publish_soon(SpeechAnnounceRequested(f"Could not add participant. {plain(exc)}", True))
 
     def _search_call_users(self, dlg: AddPeopleToCallDialog, query: str) -> None:
         seq = dlg._search_seq

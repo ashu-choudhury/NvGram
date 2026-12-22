@@ -18,6 +18,7 @@ from nvgram import APP_TITLE
 from nvgram.core.event_bus import EventBus
 from nvgram.core.events import AuthErrorEvent, AuthStage, AuthStateChanged, SpeechAnnounceRequested
 from nvgram.services.auth_service import AuthService
+from nvgram.core.user_message import plain
 
 
 def get_all_country_dial_codes() -> list[tuple[str, str, str]]:
@@ -207,9 +208,9 @@ class LoginFrame(wx.Frame):
         self._apply_stage(event)
 
     def _on_auth_error(self, event: AuthErrorEvent) -> None:
-        self._status_label.SetLabel(f"Error: {event.message}")
+        self._status_label.SetLabel(f"Sign-in error. {plain(event.message)}")
         self._next_btn.Enable(True)
-        self._run_async(self._bus.publish(SpeechAnnounceRequested(f"Error: {event.message}", True)))
+        self._run_async(self._bus.publish(SpeechAnnounceRequested(f"Sign-in error. {plain(event.message)}", True)))
 
     def _apply_stage(self, event: AuthStateChanged) -> None:
         prev_stage = self._stage

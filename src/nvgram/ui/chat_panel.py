@@ -72,6 +72,7 @@ from nvgram.ui.profile_dialog import ProfileDialog
 from nvgram.ui.schedule_dialog import ScheduledQueueDialog, ScheduleSendDialog
 from nvgram.ui.sticker_dialog import StickerDialog
 from nvgram.ui.topics_panel import TopicsDialog
+from nvgram.core.user_message import plain
 
 logger = logging.getLogger(__name__)
 
@@ -1221,7 +1222,7 @@ class ConversationPanel(wx.Panel):
             if text:
                 await self._bus.publish(SpeechAnnounceRequested(text, True))
         except Exception as err:
-            await self._bus.publish(SpeechAnnounceRequested(f"Button error: {err}", True))
+            await self._bus.publish(SpeechAnnounceRequested(f"Button error. {plain(err)}", True))
 
     def close_current_chat(self) -> None:
         self.jump_history.clear()
@@ -2057,7 +2058,7 @@ class ConversationPanel(wx.Panel):
         self.replace_outgoing(event.old_message_id, event.message)
         self._run_async(
             self._bus.publish(
-                SpeechAnnounceRequested(f"Message not sent: {event.error}", True)
+                SpeechAnnounceRequested(f"Message not sent. {plain(event.error)}", True)
             )
         )
 
@@ -2620,7 +2621,7 @@ class ConversationPanel(wx.Panel):
             await self._load_chat(chat_id)
             await self._load_bot_commands(chat_id)
         except Exception as err:
-            await self._bus.publish(SpeechAnnounceRequested(f"Could not join: {err}", True))
+            await self._bus.publish(SpeechAnnounceRequested(f"Could not join. {plain(err)}", True))
 
     def _finish_join_onboarding(self, chat_id: int) -> None:
         if self._chat_id != chat_id:
@@ -2685,7 +2686,7 @@ class ConversationPanel(wx.Panel):
             if target_cid:
                 wx.CallAfter(self.open_chat, target_cid, message_thread_id=thread_id)
         except Exception as err:
-            await self._bus.publish(SpeechAnnounceRequested(f"Comments unavailable: {err}", True))
+            await self._bus.publish(SpeechAnnounceRequested(f"Comments unavailable. {plain(err)}", True))
 
     def _get_sender_name(self, msg: dict[str, Any]) -> str:
         sender = msg.get("sender_id", {})
@@ -3063,7 +3064,7 @@ class ConversationPanel(wx.Panel):
                 path = str(s_local.get("path", "")) or path
                 is_completed = bool(s_local.get("is_downloading_completed"))
             except Exception as err:
-                await self._bus.publish(SpeechAnnounceRequested(f"Could not start media download: {err}", True))
+                await self._bus.publish(SpeechAnnounceRequested(f"Could not start media download. {plain(err)}", True))
                 return
 
         try:
@@ -3077,7 +3078,7 @@ class ConversationPanel(wx.Panel):
                 duration_hint=duration_hint,
             )
         except Exception as err:
-            await self._bus.publish(SpeechAnnounceRequested(f"Playback error: {err}", True))
+            await self._bus.publish(SpeechAnnounceRequested(f"Playback error. {plain(err)}", True))
 
     # --- Keyboard Shortcuts & Application Context Menu ---
 
@@ -3691,7 +3692,7 @@ class ConversationPanel(wx.Panel):
             msg = "Read by: " + (", ".join(names) if names else "Nobody yet")
             wx.CallAfter(wx.MessageBox, msg, "Message Viewers", wx.OK | wx.ICON_INFORMATION, self)
         except Exception as err:
-            await self._bus.publish(SpeechAnnounceRequested(f"Viewers unavailable: {err}", True))
+            await self._bus.publish(SpeechAnnounceRequested(f"Viewers unavailable. {plain(err)}", True))
 
     def _more_reactions(self) -> None:
         msg = self._msg_list.get_selected_message()
@@ -3707,7 +3708,7 @@ class ConversationPanel(wx.Panel):
             else:
                 await self._bus.publish(SpeechAnnounceRequested("No emoji reactions available.", True))
         except Exception as exc:
-            await self._bus.publish(SpeechAnnounceRequested(f"Cannot load reactions. {exc}", True))
+            await self._bus.publish(SpeechAnnounceRequested(f"Cannot load reactions. {plain(exc)}", True))
 
     def _show_reaction_picker(self, chat_id: int, message_id: int, emojis: list[str]) -> None:
         if not self or chat_id != self._chat_id:
@@ -3919,7 +3920,7 @@ class ConversationPanel(wx.Panel):
         try:
             downloaded = await self._msg_svc.download_file(file_id)
         except Exception as exc:
-            await self._bus.publish(SpeechAnnounceRequested(f"Download failed. {exc}", True))
+            await self._bus.publish(SpeechAnnounceRequested(f"Download failed. {plain(exc)}", True))
             return
         src = downloaded.get("local", {}).get("path", "")
         if not downloaded.get("local", {}).get("is_downloading_completed") or not src or not Path(src).is_file():
@@ -3928,7 +3929,7 @@ class ConversationPanel(wx.Panel):
         try:
             await asyncio.to_thread(shutil.copy2, src, dest_path)
         except OSError as exc:
-            await self._bus.publish(SpeechAnnounceRequested(f"Could not save file. {exc}", True))
+            await self._bus.publish(SpeechAnnounceRequested(f"Could not save file. {plain(exc)}", True))
             return
         await self._bus.publish(SpeechAnnounceRequested("File saved", False))
 
@@ -4099,7 +4100,7 @@ class ConversationPanel(wx.Panel):
                 err_msg = f"Failed to send file: {exc}"
                 logger.error(err_msg)
                 self._bus.publish_soon(SpeechAnnounceRequested(err_msg, True))
-                wx.MessageBox(str(exc), "File not sent", wx.OK | wx.ICON_ERROR, self)
+                wx.MessageBox(plain(exc), "File not sent", wx.OK | wx.ICON_ERROR, self)
             else:
                 self._bus.publish_soon(SpeechAnnounceRequested("Sending file", False))
 
@@ -4218,7 +4219,7 @@ class ConversationPanel(wx.Panel):
                 )
             except Exception as err:
                 self._run_async(
-                    self._bus.publish(SpeechAnnounceRequested(f"Microphone error: {err}", True))
+                    self._bus.publish(SpeechAnnounceRequested(f"Microphone error. {plain(err)}", True))
                 )
         else:
             chat_id = self._chat_id
@@ -4242,7 +4243,7 @@ class ConversationPanel(wx.Panel):
         except Exception as err:
             wx.CallAfter(self._remove_optimistic_message, temp_id)
             await self._bus.publish(
-                SpeechAnnounceRequested(f"Failed to send voice message: {err}", True)
+                SpeechAnnounceRequested(f"Failed to send voice message. {plain(err)}", True)
             )
         finally:
             wx.CallAfter(self._reset_voice_button)
@@ -4328,10 +4329,10 @@ class ConversationPanel(wx.Panel):
         the line, and the typing indicator may replace it, exactly as the
         rate-limit notice already behaves.
         """
-        self._active_action = f"Message not sent: {text}"
+        self._active_action = f"Message not sent: {plain(text)}"
         self._update_header()
         self._run_async(
-            self._bus.publish(SpeechAnnounceRequested(f"Message not sent. {text}", True))
+            self._bus.publish(SpeechAnnounceRequested(f"Message not sent. {plain(text)}", True))
         )
 
     async def _send_text_async(
@@ -4430,7 +4431,7 @@ class ConversationPanel(wx.Panel):
                 await self._msg_svc.read_all_chat_reactions(chat_id)
                 await self._bus.publish(SpeechAnnounceRequested("All reactions read", True))
         except Exception as err:
-            await self._bus.publish(SpeechAnnounceRequested(f"Search error: {err}", True))
+            await self._bus.publish(SpeechAnnounceRequested(f"Search error. {plain(err)}", True))
 
     def _start_call(self) -> None:
         if self._chat_id is None or not self._chat_svc.can_start_or_join_call(self._chat_id):

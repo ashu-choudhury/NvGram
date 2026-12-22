@@ -51,6 +51,7 @@ from nvgram.media.call_mixer import (
 )
 from nvgram.media.denoise import LEVELS, RATE, SAMPLES, NoiseFilter
 from nvgram.media.system_audio import SYS_AUDIO_CHANNELS, SystemAudioCapture
+from nvgram.core.user_message import plain
 
 logger = logging.getLogger(__name__)
 
@@ -186,7 +187,7 @@ class CallService:
                 err = self._sys_audio.last_error or "System audio unavailable."
                 self._system_audio_enabled = False
                 self._bus.publish_soon(
-                    SpeechAnnounceRequested(f"System audio sharing failed. {err}", True)
+                    SpeechAnnounceRequested(f"System audio sharing failed. {plain(err)}", True)
                 )
                 return False
             self._system_audio_enabled = True

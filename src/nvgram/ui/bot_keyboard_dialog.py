@@ -11,6 +11,7 @@ from nvgram.core.event_bus import EventBus
 from nvgram.core.events import OpenUrlRequested, SpeechAnnounceRequested
 from nvgram.services.link_service import is_telegram_url
 from nvgram.services.message_service import MessageService
+from nvgram.core.user_message import plain
 
 
 class BotKeyboardDialog(wx.Dialog):
@@ -120,4 +121,4 @@ class BotKeyboardDialog(wx.Dialog):
             if text:
                 await self._bus.publish(SpeechAnnounceRequested(text, True))
         except Exception as err:
-            await self._bus.publish(SpeechAnnounceRequested(f"Bot error: {err}", True))
+            await self._bus.publish(SpeechAnnounceRequested(f"Bot error. {plain(err)}", True))
