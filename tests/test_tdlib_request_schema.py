@@ -19,8 +19,19 @@ from tests.tdlib_schema_subset import CLASSES, FAMILIES, FUNCTIONS, OPTIONAL_FIE
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "nvgram"
 
-# Objects the UI builds for its own bookkeeping, not for TDLib.
-INTERNAL_TYPES = frozenset({"unread_separator"})
+# Objects the UI builds for its own bookkeeping, not for TDLib. The message shapes
+# are the optimistic row chat_panel puts in its list before TDLib answers; they are
+# never sent as a request.
+INTERNAL_TYPES = frozenset(
+    {
+        "unread_separator",
+        "message",
+        "messageReplyToMessage",
+        "messageSendingStatePending",
+        "messageText",
+        "messageVoiceNote",
+    }
+)
 
 UNKNOWN = object()
 

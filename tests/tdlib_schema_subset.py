@@ -280,6 +280,11 @@ OPTIONAL_FIELDS: dict[str, frozenset[str]] = {
 }
 
 CLASSES: dict[str, tuple[tuple[str, str], ...]] = {
+    "inputAnimation": (('animation', 'InputFile'), ('thumbnail', 'inputThumbnail'), ('added_sticker_file_ids', 'vector<int32>'), ('duration', 'int32'), ('width', 'int32'), ('height', 'int32')),
+    "inputAudio": (('audio', 'InputFile'), ('album_cover_thumbnail', 'inputThumbnail'), ('duration', 'int32'), ('title', 'string'), ('performer', 'string')),
+    "inputDocument": (('document', 'InputFile'), ('thumbnail', 'inputThumbnail'), ('disable_content_type_detection', 'Bool')),
+    "inputPhoto": (('photo', 'InputFile'), ('thumbnail', 'inputThumbnail'), ('video', 'InputFile'), ('added_sticker_file_ids', 'vector<int32>'), ('width', 'int32'), ('height', 'int32')),
+    "inputVideo": (('video', 'InputFile'), ('thumbnail', 'inputThumbnail'), ('cover', 'InputFile'), ('start_timestamp', 'int32'), ('added_sticker_file_ids', 'vector<int32>'), ('duration', 'int32'), ('width', 'int32'), ('height', 'int32'), ('supports_streaming', 'Bool')),
     "linkPreviewOptions": (("is_disabled","Bool"),("url","string"),("force_small_media","Bool"),("force_large_media","Bool"),("show_above_text","Bool")),
     "blockListMain": (),
     "blockListStories": (),
