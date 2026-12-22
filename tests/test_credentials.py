@@ -46,3 +46,63 @@ def test_credential_store_env_fallback(tmp_path: Path, monkeypatch) -> None:
     # User-saved credentials take precedence over env vars
     store.save_credentials(ApiCredentials(api_id=111222, api_hash="user_hash"))
     assert store.get_credentials() == ApiCredentials(api_id=111222, api_hash="user_hash")
+
+
+def test_legacy_plaintext_is_kept_when_the_migration_cannot_save(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The plaintext file is the only copy left if saving fails, so it must survive."""
+    store = CredentialStore(data_dir=tmp_path / "nvgram")
+    monkeypatch.setattr(store, "_get_native_vault", lambda: None)
+    legacy = tmp_path / "nvgram" / "credentials.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text('{"api_id": 424242, "api_hash": "legacy_hash"}', encoding="utf-8")
+
+    def _fail(_creds: ApiCredentials) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(store, "save_credentials", _fail)
+
+    assert store.get_credentials() == ApiCredentials(api_id=424242, api_hash="legacy_hash")
+    assert legacy.exists(), "the only copy of the credentials was deleted after a failed save"
+
+
+def test_legacy_plaintext_is_removed_after_a_successful_migration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = CredentialStore(data_dir=tmp_path / "nvgram")
+    monkeypatch.setattr(store, "_get_native_vault", lambda: None)
+    legacy = tmp_path / "nvgram" / "credentials.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text('{"api_id": 777, "api_hash": "old_hash"}', encoding="utf-8")
+
+    assert store.get_credentials() == ApiCredentials(api_id=777, api_hash="old_hash")
+    assert not legacy.exists(), "the plaintext file should be gone once it is migrated"
+    assert (tmp_path / "nvgram" / "credentials.enc").exists()
+    assert store.get_credentials() == ApiCredentials(api_id=777, api_hash="old_hash")
+
+
+def test_encrypted_save_is_atomic(tmp_path: Path, monkeypatch) -> None:
+    """A save that fails partway must leave the previous credentials intact."""
+    import os as _os
+
+    store = CredentialStore(data_dir=tmp_path / "nvgram")
+    monkeypatch.setattr(store, "_get_native_vault", lambda: None)
+    store.save_credentials(ApiCredentials(api_id=1, api_hash="first"))
+    before = store._enc_path.read_bytes()
+
+    def _boom(_src, _dst):  # type: ignore[no-untyped-def]
+        raise OSError("crash before the rename")
+
+    monkeypatch.setattr(_os, "replace", _boom)
+    try:
+        store.save_credentials(ApiCredentials(api_id=2, api_hash="second"))
+    except OSError:
+        pass
+    else:  # pragma: no cover - the patch is meant to raise
+        raise AssertionError("the failed save did not raise")
+    monkeypatch.setattr(_os, "replace", _os.replace)
+
+    assert store._enc_path.read_bytes() == before, "a failed save damaged the stored credentials"
+    assert store.get_credentials() == ApiCredentials(api_id=1, api_hash="first")
+    assert not list((tmp_path / "nvgram").glob("*.tmp")), "a temporary file was left behind"

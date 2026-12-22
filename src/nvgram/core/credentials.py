@@ -106,7 +106,21 @@ class CredentialStore:
             {"api_id": creds.api_id, "api_hash": creds.api_hash.strip()}
         )
         ciphertext = AESGCM(key).encrypt(nonce, plaintext, b"nvgram-creds-v1")
-        self._enc_path.write_bytes(salt + nonce + ciphertext)
+        blob = salt + nonce + ciphertext
+        # Write beside the target and rename over it. A crash or a full disk halfway
+        # through a direct write leaves a truncated file, and the credentials are the
+        # only copy: the app would then ask for the API ID and hash again on every
+        # launch, with the broken file still in the way.
+        tmp_path = self._enc_path.with_name(self._enc_path.name + ".tmp")
+        try:
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(blob)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self._enc_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
         try:
             os.chmod(self._enc_path, 0o600)
         except OSError:
@@ -133,12 +147,20 @@ class CredentialStore:
         try:
             data = msgspec.json.decode(self._legacy_plain_path.read_bytes())
             creds = ApiCredentials(api_id=int(data["api_id"]), api_hash=str(data["api_hash"]).strip())
-            self.save_credentials(creds)
-            self._legacy_plain_path.unlink(missing_ok=True)
-            return creds
         except Exception:
+            # Unreadable, so there is nothing worth keeping.
             self._legacy_plain_path.unlink(missing_ok=True)
             return None
+        try:
+            self.save_credentials(creds)
+        except Exception:
+            # The save failed, which makes this plaintext file the only copy of the
+            # credentials left on disk. Keep it and carry on with what we parsed
+            # instead of deleting the user's way back in.
+            logger.warning("Could not migrate the plaintext credentials file; keeping it", exc_info=True)
+            return creds
+        self._legacy_plain_path.unlink(missing_ok=True)
+        return creds
 
     @staticmethod
     def _from_env() -> ApiCredentials | None:
