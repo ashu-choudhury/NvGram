@@ -11,6 +11,7 @@ import ctypes
 import logging
 import os
 import sys
+import time
 import weakref
 from typing import Any
 
@@ -29,6 +30,12 @@ _A11Y_DISABLED = os.environ.get("NVGRAM_NO_GTK_LIST_A11Y", "").strip().lower() i
 _libs: tuple[Any, Any, Any, int, int, int] | None = None
 _libs_failed = False
 _installed = False
+
+# Rows are only given accessibles when GTK materialises them, which happens as
+# the user moves through the list. Re-applying the roles on movement keeps new
+# rows in the same shape as the first page, without walking the tree on every
+# single keypress.
+_ROLE_REFRESH_S = 0.25
 _model_views: weakref.WeakKeyDictionary[Any, weakref.WeakSet[Any]] = (
     weakref.WeakKeyDictionary()
 )
@@ -109,6 +116,11 @@ def _relabel_cells_to_list_items(
             gobj.g_object_unref(ch)
 
 
+def refresh_due(last_at: float, now: float) -> bool:
+    """Whether enough time has passed to re-walk the accessibles."""
+    return now - last_at >= _ROLE_REFRESH_S
+
+
 def apply_gtk_list_a11y(
     ctrl: Any, name: str | None = None, *, around_row: int | None = None
 ) -> bool:
@@ -170,12 +182,25 @@ def _attach_list_a11y_hooks(ctrl: Any) -> None:
                 apply_gtk_list_a11y(ctrl)
             event.Skip()
 
-        # The roles live on the accessible objects themselves, so they survive a
-        # selection change. Re-walking every accessible child on every arrow key
-        # was pure cost, and it widened the window in which a child obtained by
-        # index can be one GTK is already tearing down. The model's Reset, which
-        # is a page change, still re-applies the roles.
+        # A model Reset re-applies the roles, but rows that GTK materialises
+        # later, as the user scrolls through what a page just added, have never
+        # been seen. Movement re-applies them, throttled, so a burst of keypresses
+        # costs one walk rather than one per key.
+        last = {"at": 0.0}
+
+        def _on_activity(event: Any) -> None:
+            now = time.monotonic()
+            if ctrl and refresh_due(last["at"], now):
+                last["at"] = now
+                apply_gtk_list_a11y(ctrl)
+            event.Skip()
+
         ctrl.Bind(wx.EVT_SHOW, _on_show)
+        ctrl.Bind(wx.EVT_MOUSEWHEEL, _on_activity)
+        if isinstance(ctrl, dv.DataViewCtrl):
+            ctrl.Bind(dv.EVT_DATAVIEW_SELECTION_CHANGED, _on_activity)
+        else:
+            ctrl.Bind(wx.EVT_LISTBOX, _on_activity)
         wx.CallAfter(lambda: ctrl and apply_gtk_list_a11y(ctrl))
     except Exception:
         pass

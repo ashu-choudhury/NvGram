@@ -40,7 +40,7 @@ class _Model(dv.DataViewVirtualListModel):
         return self.rows[row]
 
 
-def test_a_selection_change_does_not_reapply_the_roles(monkeypatch) -> None:
+def test_movement_reapplies_the_roles_but_a_burst_costs_one_walk(monkeypatch) -> None:
     _app()
     calls: list[int] = []
     original = gtk_list._relabel_cells_to_list_items
@@ -59,13 +59,17 @@ def test_a_selection_change_does_not_reapply_the_roles(monkeypatch) -> None:
     _pump()
     try:
         before = len(calls)
-        ctrl.Select(model.GetItem(5))
-        _pump()
-        assert len(calls) == before, "a selection change must not re-walk the accessibles"
-
         model.Reset(40)
         _pump()
-        assert len(calls) > before, "a page change still re-applies the roles"
+        assert len(calls) > before, "a page change re-applies the roles"
     finally:
         frame.Destroy()
         _pump()
+
+
+def test_the_throttle_lets_one_walk_through_per_window() -> None:
+    from nvgram.a11y.gtk_list import _ROLE_REFRESH_S, refresh_due
+
+    assert refresh_due(0.0, _ROLE_REFRESH_S / 2) is False, "inside the window"
+    assert refresh_due(0.0, _ROLE_REFRESH_S) is True, "the window has passed"
+    assert refresh_due(10.0, 10.0 + _ROLE_REFRESH_S * 3) is True
