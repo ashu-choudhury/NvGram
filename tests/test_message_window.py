@@ -192,3 +192,22 @@ def _select_first(panel) -> None:
     panel._msg_list.select_row(0)
     panel._msg_list._notify_selection()
     _pump()
+
+
+def test_a_jump_never_presents_an_unselected_list() -> None:
+    # The model reset drops the old selection before the new one exists; letting
+    # that through is what makes End announce "nothing selected" mid-jump.
+    frame, panel, pending, calls = _panel(100, [_message(i) for i in range(900, 1000)])
+    try:
+        seen: list[object] = []
+        panel._msg_list._on_message_selected = seen.append
+
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 130)])
+        panel._msg_list.set_messages([_message(i) for i in range(900, 1000)])
+        _pump()
+
+        assert None not in seen, f"an unselected state was presented: {seen}"
+        assert panel._msg_list.get_selected_index() == 99
+    finally:
+        frame.Destroy()
+        _pump()

@@ -516,6 +516,10 @@ class _VirtualMessageList(dv.DataViewCtrl):
 
     def _notify_selection(self) -> None:
         idx = self.get_selected_index()
+        if idx < 0:
+            # No row is selected, which happens between a reset and the new
+            # selection. Never present that as "nothing selected".
+            return
         if self._on_scroll_activity is not None and self._model.messages and idx >= 0:
             # Distance in pixels, not rows: a short list cannot scroll at all
             # and a row-count rule never asks for more there.
@@ -534,16 +538,23 @@ class _VirtualMessageList(dv.DataViewCtrl):
         select_last: bool = True,
         select_index: int | None = None,
     ) -> None:
-        self._model.set_messages(messages)
-        self._ensure_list_a11y()
-        if not messages:
-            if self._on_message_selected is not None:
-                self._on_message_selected(None)
-            return
-        if select_index is not None and 0 <= select_index < len(messages):
-            self.select_row(select_index)
-        elif select_last:
-            self.select_row(len(messages) - 1)
+        # The model reset drops the old selection before the new one exists.
+        # Letting that through presents an unselected list, which a screen
+        # reader announces as "nothing selected" in the middle of a jump.
+        self._suppress_select_event = True
+        try:
+            self._model.set_messages(messages)
+            self._ensure_list_a11y()
+            if not messages:
+                if self._on_message_selected is not None:
+                    self._on_message_selected(None)
+                return
+            if select_index is not None and 0 <= select_index < len(messages):
+                self.select_row(select_index)
+            elif select_last:
+                self.select_row(len(messages) - 1)
+        finally:
+            self._suppress_select_event = False
         if self._on_message_selected is not None:
             self._on_message_selected(self.get_selected_raw_message())
 
