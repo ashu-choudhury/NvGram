@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from pathlib import Path
 from typing import Any
 
 import msgspec
 
 from nvgram.core.tdlib_gateway import TDLibGateway
+
+logger = logging.getLogger(__name__)
 
 
 class AppPreferences(msgspec.Struct):
@@ -46,6 +50,19 @@ class SettingsService:
         try:
             return msgspec.json.decode(self._prefs_path.read_bytes(), type=AppPreferences)
         except Exception:
+            # Falling back to defaults is right, but the file also holds starred
+            # messages, reminders, templates and favourites. Overwriting it with
+            # defaults on the next save would destroy them, so keep a copy.
+            backup = self._prefs_path.with_name(
+                f"{self._prefs_path.name}.unreadable-{int(time.time())}"
+            )
+            try:
+                self._prefs_path.replace(backup)
+                logger.warning(
+                    "preferences.json could not be read; the old file is kept at %s", backup
+                )
+            except OSError:
+                logger.warning("preferences.json could not be read or backed up", exc_info=True)
             return AppPreferences()
 
     def save_prefs(self) -> None:
