@@ -100,16 +100,25 @@ def _texts(items) -> list[str]:
     return [item["text"] for item in items]
 
 
+def _every_text(items) -> list[str]:
+    """Every label in the menu, including the submenus."""
+    found: list[str] = []
+    for item in items:
+        found.append(item["label"])
+        found.extend(item["sub"] or [])
+    return found
+
+
 def test_the_menu_offers_read_by_only_when_tdlib_says_it_can(monkeypatch) -> None:
     frame, panel = _panel()
     try:
         without = _menus(panel, _message(can_get_viewers=False), monkeypatch)
-        assert not any("Read" in text for text in _texts(without)), (
+        assert not any("Read" in text for text in _every_text(without)), (
             "a chat that cannot list readers must not offer it"
         )
 
         with_it = _menus(panel, _message(can_get_viewers=True), monkeypatch)
-        assert any("Read" in text for text in _texts(with_it))
+        assert any("Read" in text for text in _every_text(with_it))
     finally:
         frame.Destroy()
         _pump()
@@ -124,3 +133,4 @@ def test_the_read_by_item_is_absent_not_disabled(monkeypatch) -> None:
     finally:
         frame.Destroy()
         _pump()
+

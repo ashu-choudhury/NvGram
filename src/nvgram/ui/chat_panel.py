@@ -700,6 +700,9 @@ class ConversationPanel(wx.Panel):
         # Final messages that arrived (succeeded or failed) before the send's own
         # response did, keyed by the temporary id the row will carry.
         self._send_replacements: dict[int, dict[str, Any]] = {}
+        # How many people read a message, once we have asked. The menu label
+        # carries the number so he does not have to open it to find out.
+        self._viewer_counts: dict[int, int] = {}
         self._reply_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
         self._pending_reply_fetches: set[tuple[int, int]] = set()
 
@@ -3363,142 +3366,152 @@ class ConversationPanel(wx.Panel):
         msg = self._msg_list.get_selected_message()
         if msg is None:
             return
+        menu = self._build_message_menu(msg)
+        try:
+            self._msg_list.PopupMenu(menu)
+        finally:
+            menu.Destroy()
+
+    def _build_message_menu(self, msg: dict[str, Any]) -> wx.Menu:
+        """The per-message menu: the actions used on most messages, then one door.
+
+        Five actions and one named submenu, because a screen reader has to walk
+        a flat list item by item and every extra level costs a keystroke each
+        way. Order is the structure; separators are not.
+        """
+        menu = wx.Menu()
+        m_reply = menu.Append(wx.ID_ANY, "&Reply\tCtrl+Shift+R")
+        m_quote = menu.Append(wx.ID_ANY, "Reply with &Quote...")
+        m_copy = menu.Append(wx.ID_ANY, "&Copy text\tCtrl+C")
+        m_fwd = menu.Append(wx.ID_ANY, "&Forward...")
+        menu.AppendSubMenu(self._build_reaction_menu(msg), "Re&act")
+        menu.AppendSubMenu(self._build_more_menu(msg), "&More actions")
+        m_delete = None
+        if self._can_delete_message(msg):
+            m_delete = menu.Append(wx.ID_ANY, "&Delete\tDel")
+
+        menu.Bind(wx.EVT_MENU, lambda _e: self._reply_selected(), m_reply)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._quote_reply_selected(), m_quote)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._copy_selected(), m_copy)
+        menu.Bind(wx.EVT_MENU, lambda _e: self._forward_selected(), m_fwd)
+        if m_delete is not None:
+            menu.Bind(wx.EVT_MENU, lambda _e: self._delete_selected(), m_delete)
+        return menu
+
+    def _build_reaction_menu(self, msg: dict[str, Any]) -> wx.Menu:
+        menu = wx.Menu()
+        chosen = self._chosen_reactions(msg)
+        quick = {"👍": ("Thumbs up", "T"), "❤️": ("Heart", "H"), "😂": ("Laugh", "L"),
+                 "🔥": ("Fire", "F"), "👏": ("Applause", "A")}
+        for emoji in dict.fromkeys([*quick, *chosen]):
+            name, key = quick.get(emoji, ("reaction", ""))
+            verb = "Remove " if emoji in chosen else "Add "
+            label = f"{verb}&{name} {emoji}" if key else f"{verb}{name} {emoji}"
+            item = menu.Append(wx.ID_ANY, label)
+            menu.Bind(wx.EVT_MENU, lambda e, em=emoji: self._react_selected(em), item)
+        m_more = menu.Append(wx.ID_ANY, "&More reactions...")
+        menu.Bind(wx.EVT_MENU, lambda _e: self._more_reactions(), m_more)
+        return menu
+
+    def _build_more_menu(self, msg: dict[str, Any]) -> wx.Menu:
+        """Everything that is not used on most messages, in the order he looks."""
+        menu = wx.Menu()
         playable, _ = self._extract_playable_file(msg)
         downloadable, _ = self._extract_downloadable_file(msg)
-
-        menu = wx.Menu()
-        m_play = None
-        if playable is not None:
-            is_playing = self._audio_svc.playing_message_id == int(msg["id"])
-            m_play = menu.Append(wx.ID_ANY, "&Pause\tSpace" if is_playing else "&Play\tSpace")
-
+        mid_int = int(msg.get("id", 0))
         has_inline_kb = msg.get("reply_markup", {}).get("@type") == "replyMarkupInlineKeyboard"
         is_poll = msg.get("content", {}).get("@type") == "messagePoll"
         has_reply = bool(msg.get("reply_to"))
         can_comments = bool(msg.get("can_get_message_thread", False)) or int(
             msg.get("interaction_info", {}).get("reply_info", {}).get("reply_count", 0)
         ) > 0
-        mid_int = int(msg.get("id", 0))
-        m_bot_btns = menu.Append(wx.ID_ANY, "Bot &Buttons...\tB") if has_inline_kb else None
-        m_poll = menu.Append(wx.ID_ANY, "View / Vote &Poll...\tEnter") if is_poll else None
-        m_comments = menu.Append(wx.ID_ANY, "Open C&omments...") if can_comments else None
-        m_jump_reply = (
-            menu.Append(wx.ID_ANY, "&Jump to Replied Message\tAlt+Up") if has_reply else None
+        can_viewers = self._can_see_viewers(msg)
+        can_edit = bool(msg.get("can_be_edited", False)) if "can_be_edited" in msg else bool(
+            msg.get("is_outgoing", False)
         )
-        m_select = menu.Append(
+
+        if can_viewers:
+            count = self._viewer_counts.get(mid_int)
+            label = f"&Read by {count}" if count is not None else "&Read by..."
+            item = menu.Append(wx.ID_ANY, label)
+            menu.Bind(wx.EVT_MENU, lambda _e: self._show_who_read(), item)
+        if can_edit:
+            item = menu.Append(wx.ID_ANY, "&Edit\tCtrl+E")
+            menu.Bind(wx.EVT_MENU, lambda _e: self._edit_selected(), item)
+        if self._can_pin_message(msg):
+            item = menu.Append(wx.ID_ANY, "P&in\tCtrl+P")
+            menu.Bind(wx.EVT_MENU, lambda _e: self._pin_selected(), item)
+        item = menu.Append(wx.ID_ANY, "Copy &link")
+        menu.Bind(wx.EVT_MENU, lambda _e: self._copy_link_selected(), item)
+        if has_reply:
+            item = menu.Append(wx.ID_ANY, "&Jump to replied message\tAlt+Up")
+            menu.Bind(wx.EVT_MENU, lambda _e: self._jump_to_replied_message(), item)
+        item = menu.Append(
             wx.ID_ANY,
-            "Un&select Message\tCtrl+Space"
+            "&Unselect message\tCtrl+Space"
             if mid_int in self._selected_ids
-            else "&Select Message\tCtrl+Space",
+            else "&Select message\tCtrl+Space",
         )
-
-        chat = self._client.chats.get(self._chat_id or 0, {})
-        ctype = chat.get("type", {})
-        is_channel = False
-        can_pin = bool(msg.get("can_be_pinned", True))
-        if ctype.get("@type") == "chatTypeSupergroup":
-            sg = self._client.supergroups.get(int(ctype.get("supergroup_id", 0)), {})
-            is_channel = bool(sg.get("is_channel", False))
-            st = sg.get("status", {})
-            st_type = st.get("@type", "")
-            if st_type == "chatMemberStatusCreator":
-                can_pin = can_pin and True
-            elif st_type == "chatMemberStatusAdministrator":
-                can_pin = can_pin and bool((st.get("rights") or {}).get("can_pin_messages", False))
-            else:
-                can_pin = can_pin and bool((chat.get("permissions") or {}).get("can_pin_messages", False))
-        can_edit = bool(msg.get("can_be_edited", False)) if "can_be_edited" in msg else bool(msg.get("is_outgoing", False))
-        can_delete = bool(msg.get("can_be_deleted_only_for_self", True)) or bool(
-            msg.get("can_be_deleted_for_all_users", False)
-        )
-        # getMessageViewers may only be called when TDLib says the viewers are
-        # available (td_api.tl: "can be called if messageProperties.can_get_viewers
-        # == true"). It is false for a chat too large to list readers, which is
-        # where "Chat is too big" came from, so the action is absent rather than
-        # offered and then refused.
-        can_viewers = not is_channel and bool(msg.get("can_get_viewers", False))
-
-        m_reply = menu.Append(wx.ID_ANY, "&Reply\tCtrl+Shift+R")
-        m_quote_reply = menu.Append(wx.ID_ANY, "Reply with &Quote...")
-        m_edit = menu.Append(wx.ID_ANY, "&Edit\tCtrl+E") if can_edit else None
-        m_copy = menu.Append(wx.ID_ANY, "&Copy Text\tCtrl+C")
-        m_copy_link = menu.Append(wx.ID_ANY, "Copy &Link")
-        m_fwd = menu.Append(wx.ID_ANY, "&Forward...")
-        m_pin = menu.Append(wx.ID_ANY, "&Pin Message\tCtrl+P") if can_pin else None
-        m_viewers = menu.Append(wx.ID_ANY, "&Who Read This...") if can_viewers else None
-
-        react_menu = wx.Menu()
-        chosen = self._chosen_reactions(msg)
-        quick = {"👍": "Thumbs up", "❤️": "Heart", "😂": "Laugh", "🔥": "Fire", "👏": "Applause"}
-        for emoji in dict.fromkeys([*quick, *chosen]):
-            label = "Remove " if emoji in chosen else "Add "
-            item = react_menu.Append(wx.ID_ANY, label + quick.get(emoji, "reaction") + " " + emoji)
-            react_menu.Bind(wx.EVT_MENU, lambda e, em=emoji: self._react_selected(em), item)
-        m_more_react = react_menu.Append(wx.ID_ANY, "&More Reactions...")
-        menu.AppendSubMenu(react_menu, "Re&act")
-
-        m_download = None
-        m_open_ext = None
-        m_save_as = None
-        m_del_local = None
+        menu.Bind(wx.EVT_MENU, lambda _e: self._toggle_select_message(), item)
+        if playable is not None:
+            is_playing = self._audio_svc.playing_message_id == mid_int
+            item = menu.Append(wx.ID_ANY, "&Pause\tSpace" if is_playing else "&Play\tSpace")
+            menu.Bind(wx.EVT_MENU, lambda _e: self._toggle_play_selected(), item)
+        if has_inline_kb:
+            item = menu.Append(wx.ID_ANY, "&Bot buttons\tB")
+            menu.Bind(wx.EVT_MENU, lambda _e: self._open_bot_buttons(), item)
+        if is_poll:
+            item = menu.Append(wx.ID_ANY, "&Vote in poll\tEnter")
+            menu.Bind(wx.EVT_MENU, lambda _e: self._open_poll_selected(), item)
+        if can_comments:
+            item = menu.Append(wx.ID_ANY, "&Comments")
+            menu.Bind(wx.EVT_MENU, lambda _e: self._open_comments_selected(), item)
         if downloadable is not None:
-            menu.AppendSeparator()
-            m_download = menu.Append(wx.ID_ANY, "Do&wnload\tEnter")
-            m_open_ext = menu.Append(wx.ID_ANY, "&Open in System Viewer")
-            m_save_as = menu.Append(wx.ID_ANY, "&Save As...\tCtrl+S")
-            m_del_local = menu.Append(wx.ID_ANY, "De&lete Local File")
-
-        menu.AppendSeparator()
-        m_delete = menu.Append(wx.ID_ANY, "&Delete\tDel") if can_delete else None
-
-        if m_play is not None:
-            menu.Bind(wx.EVT_MENU, lambda _e: self._toggle_play_selected(), m_play)
-        if m_bot_btns is not None:
-            menu.Bind(wx.EVT_MENU, lambda _e: self._open_bot_buttons(), m_bot_btns)
-        if m_poll is not None:
-            menu.Bind(wx.EVT_MENU, lambda _e: self._open_poll_selected(), m_poll)
-        if m_comments is not None:
-            menu.Bind(wx.EVT_MENU, lambda _e: self._open_comments_selected(), m_comments)
-        if m_jump_reply is not None:
-            menu.Bind(wx.EVT_MENU, lambda _e: self._jump_to_replied_message(), m_jump_reply)
-        menu.Bind(wx.EVT_MENU, lambda _e: self._toggle_select_message(), m_select)
-        menu.Bind(wx.EVT_MENU, lambda _e: self._reply_selected(), m_reply)
-        menu.Bind(wx.EVT_MENU, lambda _e: self._quote_reply_selected(), m_quote_reply)
-        if m_edit is not None:
-            menu.Bind(wx.EVT_MENU, lambda _e: self._edit_selected(), m_edit)
-        menu.Bind(wx.EVT_MENU, lambda _e: self._copy_selected(), m_copy)
-        menu.Bind(wx.EVT_MENU, lambda _e: self._copy_link_selected(), m_copy_link)
-        menu.Bind(wx.EVT_MENU, lambda _e: self._forward_selected(), m_fwd)
-        if m_pin is not None:
-            menu.Bind(wx.EVT_MENU, lambda _e: self._pin_selected(), m_pin)
-        if m_viewers is not None:
-            menu.Bind(wx.EVT_MENU, lambda _e: self._show_who_read(), m_viewers)
-        react_menu.Bind(wx.EVT_MENU, lambda _e: self._more_reactions(), m_more_react)
-        if m_download is not None:
-            menu.Bind(wx.EVT_MENU, lambda _e: self._download_selected(), m_download)
-        if m_open_ext is not None:
-            menu.Bind(wx.EVT_MENU, lambda _e: self._open_in_system_viewer(), m_open_ext)
-        if m_save_as is not None:
-            menu.Bind(wx.EVT_MENU, lambda _e: self._save_as_selected(), m_save_as)
-        if m_del_local is not None:
-            menu.Bind(wx.EVT_MENU, lambda _e: self._delete_local_selected(), m_del_local)
-        if m_delete is not None:
-            menu.Bind(wx.EVT_MENU, lambda _e: self._delete_selected(), m_delete)
+            item = menu.Append(wx.ID_ANY, "Do&wnload\tEnter")
+            menu.Bind(wx.EVT_MENU, lambda _e: self._download_selected(), item)
+            item = menu.Append(wx.ID_ANY, "&Open in system viewer")
+            menu.Bind(wx.EVT_MENU, lambda _e: self._open_in_system_viewer(), item)
+            item = menu.Append(wx.ID_ANY, "Save &as\tCtrl+S")
+            menu.Bind(wx.EVT_MENU, lambda _e: self._save_as_selected(), item)
+            item = menu.Append(wx.ID_ANY, "Delete l&ocal copy")
+            menu.Bind(wx.EVT_MENU, lambda _e: self._delete_local_selected(), item)
 
         frame = wx.GetTopLevelParent(self)
         if hasattr(frame, "integrated"):
-            menu.AppendSeparator()
-            for title, callback in [("Toggle star", lambda: frame._toggle_star(None)),
-                                    ("Remind me…", frame.integrated.remind),
-                                    ("Retry failed message", frame.integrated.retry)]:
-                if title.startswith("Retry") and not msg.get("sending_state"):
-                    continue
-                item = menu.Append(wx.ID_ANY, title)
-                menu.Bind(wx.EVT_MENU, lambda e, fn=callback: fn(), item)
-        try:
-            self._msg_list.PopupMenu(menu)
-        finally:
-            menu.Destroy()
+            item = menu.Append(wx.ID_ANY, "Toggle &star")
+            menu.Bind(wx.EVT_MENU, lambda _e: frame._toggle_star(None), item)
+            item = menu.Append(wx.ID_ANY, "Re&mind me...")
+            menu.Bind(wx.EVT_MENU, lambda _e: frame.integrated.remind(), item)
+            if msg.get("sending_state"):
+                item = menu.Append(wx.ID_ANY, "Retr&y sending")
+                menu.Bind(wx.EVT_MENU, lambda _e: frame.integrated.retry(), item)
+        return menu
+
+    @staticmethod
+    def _can_delete_message(msg: dict[str, Any]) -> bool:
+        return bool(msg.get("can_be_deleted_only_for_self", True)) or bool(
+            msg.get("can_be_deleted_for_all_users", False)
+        )
+
+    @staticmethod
+    def _can_see_viewers(msg: dict[str, Any]) -> bool:
+        """getMessageViewers is only callable when TDLib says so (td_api.tl)."""
+        return bool(msg.get("can_get_viewers", False))
+
+    def _can_pin_message(self, msg: dict[str, Any]) -> bool:
+        can_pin = bool(msg.get("can_be_pinned", True))
+        chat = self._client.chats.get(self._chat_id or 0, {})
+        ctype = chat.get("type", {})
+        if ctype.get("@type") != "chatTypeSupergroup":
+            return can_pin
+        sg = self._client.supergroups.get(int(ctype.get("supergroup_id", 0)), {})
+        status = sg.get("status", {})
+        stype = status.get("@type", "")
+        if stype == "chatMemberStatusCreator":
+            return can_pin
+        if stype == "chatMemberStatusAdministrator":
+            return can_pin and bool((status.get("rights") or {}).get("can_pin_messages", False))
+        return can_pin and bool((chat.get("permissions") or {}).get("can_pin_messages", False))
 
     def _reply_selected(self) -> None:
         msg = self._msg_list.get_selected_message()
@@ -3690,6 +3703,7 @@ class ConversationPanel(wx.Panel):
     async def _fetch_who_read(self, chat_id: int, message_id: int) -> None:
         try:
             viewers = await self._msg_svc.get_message_viewers(chat_id, message_id)
+            self._viewer_counts[message_id] = len(viewers)
             names = [
                 self._client.users.get(int(v.get("user_id", 0)), {}).get("first_name", f"User {v.get('user_id')}")
                 for v in viewers
