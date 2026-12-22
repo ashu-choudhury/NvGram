@@ -536,7 +536,7 @@ class _VirtualMessageList(dv.DataViewCtrl):
                 # GtkTreeView's cursor, and the cursor is what a screen reader
                 # follows: a jump announced the row while the cursor stayed
                 # behind, so the next arrow key carried on from the old place.
-                if self.IsShownOnScreen() and self._model.GetCount() > 0:
+                if self.IsShownOnScreen() and self._model.messages:
                     move_list_cursor(self, row)
             finally:
                 self._suppress_select_event = False

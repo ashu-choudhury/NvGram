@@ -94,7 +94,12 @@ def test_reopening_active_chat_preserves_reply_and_selection():
 
     panel = Mock(_chat_id=7, _message_thread_id=0, _reply_to_id=42)
     panel._join_panel_btn.IsShownOnScreen.return_value = False
+    panel._join_panel.IsShown.return_value = False
     panel._input_ctrl.IsShownOnScreen.return_value = True
+    panel._input_ctrl.IsShown.return_value = True
+    panel._input_ctrl.IsEnabled.return_value = True
+    # A Mock panel has no bound methods of its own, so bind the real one.
+    panel._focus_open_target = lambda: ConversationPanel._focus_open_target(panel)
     ConversationPanel.open_chat(panel, 7)
     panel._input_ctrl.SetFocus.assert_called_once()
     panel._msg_list.set_messages.assert_not_called()
