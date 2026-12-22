@@ -395,9 +395,15 @@ class _MessageListModel(dv.DataViewVirtualListModel):
 # buffer the user always has in each direction.
 _LOAD_MARGIN = 40
 
-# One page of history. Big enough that a fetch always makes visible progress
-# instead of dribbling in a message at a time.
+# One page of history. 100 is TDLib's documented maximum for getChatHistory,
+# not a tuning constant: "limit ... must be positive and can't be greater than
+# 100" (td_api.tl v1.8.71).
 _PAGE_SIZE = 100
+
+# getChatHistory only accepts offsets from -99 to -1 for newer messages, so the
+# newer fetch anchors one short of a full page: the anchor plus 99 newer
+# messages still fills a 100-row page.
+_NEWER_OFFSET = -99
 
 # One Page Up / Page Down press moves this many messages.
 _PAGE_STEP = 100
@@ -1407,7 +1413,7 @@ class ConversationPanel(wx.Panel):
             page = await self._msg_svc.get_chat_history(
                 chat_id,
                 from_message_id=from_message_id,
-                offset=-_PAGE_SIZE,
+                offset=_NEWER_OFFSET,
                 limit=_PAGE_SIZE,
             )
             fresh = [m for m in page if int(m.get("id", 0)) > from_message_id]

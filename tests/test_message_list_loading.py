@@ -158,7 +158,7 @@ def test_newer_history_arrives_as_a_full_page_and_the_cursor_stays() -> None:
         assert len(queued) == 1
         _run_pending(pending)
 
-        assert msg_svc.calls == [{"from": 299, "offset": -100, "limit": 100}]
+        assert msg_svc.calls == [{"from": 299, "offset": -99, "limit": 100}]
         ids = [int(m["id"]) for m in panel._msg_list._model.messages]
         assert len(ids) == 400, "the whole page is appended, not a message at a time"
         assert ids[-1] == 499
