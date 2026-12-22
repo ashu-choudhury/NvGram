@@ -399,6 +399,9 @@ _LOAD_MARGIN = 40
 # instead of dribbling in a message at a time.
 _PAGE_SIZE = 100
 
+# One Page Up / Page Down press moves this many messages.
+_PAGE_STEP = 100
+
 # How many pages Home may walk back in one press before it stops and says so.
 _HOME_MAX_PAGES = 40
 
@@ -592,6 +595,7 @@ class ConversationPanel(wx.Panel):
         # window, and whether they have already been told it is loading.
         self._pending_direction = 0
         self._edge_announced = False
+        self._pending_jump = 0
         self._active_action: str = ""
         self._last_typing_sent: float = 0.0
         self._draft_timer: wx.CallLater | None = None
@@ -785,6 +789,12 @@ class ConversationPanel(wx.Panel):
             return
         if code == wx.WXK_HOME:
             self._go_to_first_message()
+            return
+        if code == wx.WXK_PAGEUP:
+            self._page_move(-_PAGE_STEP)
+            return
+        if code == wx.WXK_PAGEDOWN:
+            self._page_move(_PAGE_STEP)
             return
         if code == wx.WXK_ESCAPE:
             self._msg_list.SetFocus()
@@ -1168,6 +1178,7 @@ class ConversationPanel(wx.Panel):
         self._older_exhausted = False
         self._loading_newer = False
         self._newer_exhausted = False
+        self._pending_jump = 0
         self._msg_list.set_messages([], select_last=False)
 
         # Load existing cloud draft synced from phone/other devices
@@ -2892,6 +2903,7 @@ class ConversationPanel(wx.Panel):
         self._pending_direction = 0
         self._edge_announced = False
         delta = self._pending_jump
+        self._pending_jump = 0
         if not delta:
             return
         messages = self._msg_list._model.messages
@@ -2951,6 +2963,10 @@ class ConversationPanel(wx.Panel):
             self._go_to_newest_message()
         elif code == wx.WXK_HOME:
             self._go_to_first_message()
+        elif code == wx.WXK_PAGEUP:
+            self._page_move(-_PAGE_STEP)
+        elif code == wx.WXK_PAGEDOWN:
+            self._page_move(_PAGE_STEP)
         elif code == wx.WXK_DELETE:
             self._delete_selected()
         elif code == wx.WXK_F2 or (event.ControlDown() and code == ord("E")):
@@ -3011,6 +3027,28 @@ class ConversationPanel(wx.Panel):
                 True,
             )))
         self._focus_message_row(0)
+
+    def _page_move(self, delta: int) -> None:
+        """Page Up / Page Down: move a screenful, fetching what is missing."""
+        if self._chat_id is None:
+            return
+        messages = self._msg_list._model.messages
+        idx = self._msg_list.get_selected_index()
+        if not messages or idx < 0:
+            return
+        target = idx + delta
+        if 0 <= target < len(messages):
+            self._focus_message_row(target)
+            return
+        self._pending_jump = delta
+        if delta > 0:
+            self._on_reach_bottom()
+        else:
+            self._on_reach_top()
+        if not (self._loading_newer or self._loading_older):
+            # Nothing to fetch: the chat ends here, so go as far as it goes.
+            self._pending_jump = 0
+            self._focus_message_row(max(0, min(len(messages) - 1, target)))
 
     def _go_to_newest_message(self) -> None:
         """End: reach the newest message, fetching it when the window is stale.

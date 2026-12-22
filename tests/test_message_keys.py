@@ -141,3 +141,55 @@ def test_home_moves_within_the_window_when_the_start_is_already_loaded() -> None
         frame.Destroy()
         _pump()
 
+
+def test_page_down_moves_a_hundred_messages() -> None:
+    frame, panel, msg_svc, pending = _panel([], last_message_id=999)
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 400)])
+        _select(panel, 50)
+
+        _press(panel, wx.WXK_PAGEDOWN)
+        assert panel._msg_list.get_selected_index() == 150
+        assert msg_svc.calls == []
+
+        _press(panel, wx.WXK_PAGEUP)
+        assert panel._msg_list.get_selected_index() == 50
+    finally:
+        frame.Destroy()
+        _pump()
+
+
+def test_page_down_at_the_bottom_fetches_and_then_moves() -> None:
+    newer = [_message(i) for i in range(400, 600)]
+    frame, panel, msg_svc, pending = _panel([newer], last_message_id=599)
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 400)])
+        _select(panel, 290)
+
+        _press(panel, wx.WXK_PAGEDOWN)
+        _run_pending(pending)
+
+        assert msg_svc.calls, "it must fetch what the page needs"
+        assert len(panel._msg_list._model.messages) == 500
+        assert panel._msg_list.get_selected_index() == 390, "a hundred rows from 290"
+    finally:
+        frame.Destroy()
+        _pump()
+
+
+def test_page_up_at_the_top_fetches_and_then_moves() -> None:
+    older = [_message(i) for i in range(99, 0, -1)]
+    frame, panel, msg_svc, pending = _panel([older])
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 400)])
+        _select(panel, 50)
+
+        _press(panel, wx.WXK_PAGEUP)
+        _run_pending(pending)
+
+        assert msg_svc.calls
+        assert int(panel._msg_list._model.messages[0]["id"]) == 1
+        assert int(panel._msg_list.get_selected_raw_message()["id"]) == 50, "a hundred back"
+    finally:
+        frame.Destroy()
+        _pump()
