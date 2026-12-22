@@ -19,6 +19,7 @@ import wx.adv
 import wx.dataview as dv
 
 from nvgram.a11y.gtk_list import apply_gtk_list_a11y
+from nvgram.ui.message_window import needs_newest_fetch
 from nvgram.ui.action_panel_plan import (
     FOCUS_FALLBACK,
     FOCUS_RESTORE,
@@ -2737,6 +2738,8 @@ class ConversationPanel(wx.Panel):
         elif code == ord("]"):
             spd = self._audio_svc.cycle_playback_speed()
             self._run_async(self._bus.publish(SpeechAnnounceRequested(f"Speed {spd}x", True)))
+        elif code == wx.WXK_END:
+            self._go_to_newest_message()
         elif code == wx.WXK_DELETE:
             self._delete_selected()
         elif code == wx.WXK_F2 or (event.ControlDown() and code == ord("E")):
@@ -2760,6 +2763,25 @@ class ConversationPanel(wx.Panel):
             self._open_bot_buttons()
         else:
             event.Skip()
+
+    def _go_to_newest_message(self) -> None:
+        """End: reach the newest message, fetching it when the window is stale.
+
+        The list only loads older history, so a chat opened at the unread
+        boundary ends short of the newest message and End used to stop at the
+        last loaded row.
+        """
+        if self._chat_id is None:
+            return
+        messages = self._msg_list._model.messages
+        chat = self._client.chats.get(self._chat_id, {}) or {}
+        last = chat.get("last_message") or {}
+        newest_known = int(last.get("id", 0) or 0)
+        if needs_newest_fetch(messages, newest_known):
+            self._run_async(self._jump_to_most_recent(self._chat_id))
+            return
+        if messages:
+            self._focus_message_row(len(messages) - 1)
 
     def _on_msg_context_menu(self, _event: wx.ContextMenuEvent) -> None:
         msg = self._msg_list.get_selected_message()
