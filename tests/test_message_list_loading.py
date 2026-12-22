@@ -187,3 +187,42 @@ def test_a_window_that_reaches_the_newest_message_never_asks_again() -> None:
         frame.Destroy()
         _pump()
 
+
+def test_a_down_at_the_bottom_says_it_is_loading_and_then_continues() -> None:
+    newer = [_message(i) for i in range(130, 170)]
+    frame, panel, msg_svc, pending = _panel([newer], last_message_id=169)
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 130)])
+        _select(panel, 25)          # starts the fetch of the newer page
+        _select(panel, 29)          # cursor now sits on the last loaded row
+        assert panel._loading_newer is True
+
+        key = wx.KeyEvent(wx.wxEVT_KEY_DOWN)
+        handled = panel._edge_is_waiting(wx.WXK_DOWN)
+        assert handled is True, "Down at the bottom must not be silently dropped"
+        assert panel._pending_direction == 1
+        assert panel._edge_announced is True
+        assert any(inspect.iscoroutine(item) for item in pending), "it should be announced"
+
+        _run_pending(pending)
+
+        assert int(panel._msg_list._model.messages[-1]["id"]) == 169
+        assert panel._msg_list.get_selected_index() == 30, "the cursor continues one row"
+        assert panel._pending_direction == 0
+        assert panel._edge_announced is False
+    finally:
+        frame.Destroy()
+        _pump()
+
+
+def test_an_arrow_away_from_the_edge_is_left_alone() -> None:
+    frame, panel, msg_svc, pending = _panel([], last_message_id=129)
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 130)])
+        _select(panel, 15)
+        assert panel._edge_is_waiting(wx.WXK_DOWN) is False
+        assert panel._pending_direction == 0
+        assert panel._edge_announced is False
+    finally:
+        frame.Destroy()
+        _pump()

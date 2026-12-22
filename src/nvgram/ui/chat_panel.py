@@ -580,6 +580,10 @@ class ConversationPanel(wx.Panel):
         self._older_exhausted = False
         self._loading_newer = False
         self._newer_exhausted = False
+        # Where the user was trying to go when they hit the edge of the loaded
+        # window, and whether they have already been told it is loading.
+        self._pending_direction = 0
+        self._edge_announced = False
         self._active_action: str = ""
         self._last_typing_sent: float = 0.0
         self._draft_timer: wx.CallLater | None = None
@@ -1392,6 +1396,7 @@ class ConversationPanel(wx.Panel):
             return
         self._msg_list.append_messages(fresh)
         self._prefetch_missing_replies(fresh)
+        self._continue_pending_direction()
 
     async def _load_older(self, chat_id: int, from_message_id: int) -> None:
         try:
@@ -1413,6 +1418,7 @@ class ConversationPanel(wx.Panel):
             return
         self._msg_list.prepend_messages(fresh)
         self._prefetch_missing_replies(fresh)
+        self._continue_pending_direction()
 
     def _update_header(self) -> None:
         if self._chat_id is None:
@@ -2824,8 +2830,50 @@ class ConversationPanel(wx.Panel):
                     self._on_message_selected(m)
                 break
 
+    def _edge_is_waiting(self, code: int) -> bool:
+        """Handle an arrow pressed past the end of the loaded window.
+
+        Ignoring it silently is what makes the list feel frozen; say that the
+        page is loading, once per fetch, and remember where the user wanted to
+        go so the cursor continues when it lands.
+        """
+        messages = self._msg_list._model.messages
+        if not messages:
+            return False
+        idx = self._msg_list.get_selected_index()
+        if code == wx.WXK_DOWN:
+            if idx < len(messages) - 1 or not self._loading_newer:
+                return False
+            self._pending_direction = 1
+            text = "Loading newer messages"
+        else:
+            if idx > 0 or not self._loading_older:
+                return False
+            self._pending_direction = -1
+            text = "Loading older messages"
+        if not self._edge_announced:
+            self._edge_announced = True
+            self._run_async(self._bus.publish(SpeechAnnounceRequested(text, True)))
+        return True
+
+    def _continue_pending_direction(self) -> None:
+        """Move one row the way the user was trying to go, once a page lands."""
+        direction = self._pending_direction
+        self._pending_direction = 0
+        self._edge_announced = False
+        if not direction:
+            return
+        messages = self._msg_list._model.messages
+        idx = self._msg_list.get_selected_index()
+        target = idx + direction
+        if 0 <= target < len(messages):
+            self._focus_message_row(target)
+
     def _on_msg_list_key(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
+        if code in (wx.WXK_DOWN, wx.WXK_UP) and not event.HasAnyModifiers():
+            if self._edge_is_waiting(code):
+                return
         if code in (wx.WXK_MENU, wx.WXK_WINDOWS_MENU) or (code == wx.WXK_F10 and event.ShiftDown()):
             self._on_msg_context_menu(None)
             return
