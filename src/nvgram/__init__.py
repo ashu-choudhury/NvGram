@@ -68,6 +68,12 @@ def main() -> int:
             )
             return 1
 
+    # Name the process before wx and GTK start, so a system monitor shows NVGram
+    # rather than "Python 3". Best effort and never raises.
+    from nvgram.core.identity import apply_identity
+
+    apply_identity()
+
     from nvgram.app import NVGramApp
 
     return NVGramApp().run()

@@ -8,4 +8,5 @@ Terminal=false
 Categories=Network;InstantMessaging;Chat;
 MimeType=x-scheme-handler/tg;
 StartupNotify=true
+StartupWMClass=in.ashuchoudhury.nvgram
 X-GNOME-UsesNotifications=true

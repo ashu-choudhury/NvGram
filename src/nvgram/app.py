@@ -15,6 +15,7 @@ from nvgram.a11y.gtk_list import install_global_gtk_list_a11y
 from nvgram.a11y.speech import SpeechService
 from nvgram.core.credentials import CredentialStore
 from nvgram.core.event_bus import EventBus
+from nvgram.core.identity import apply_identity
 from nvgram.core.events import AuthStage, AuthStateChanged
 from nvgram.core.plugin_manager import PluginManager
 from nvgram.core.protocol import (
@@ -49,6 +50,9 @@ class NVGramApp:
         args = sys.argv[1:] if argv is None else argv
         self._safe_mode = ("--safe-mode" in args) or (os.environ.get("NVGRAM_NO_PLUGINS") == "1")
         self._register_protocol_only, self._pending_urls = extract_urls_from_argv(argv)
+        # GTK reads the program name and window class once, when it initialises,
+        # so the desktop identity has to be in place before wx.App exists.
+        apply_identity()
         self.wx_app = wx.App(False)
         install_global_gtk_list_a11y()
         self.bus = EventBus(ui_dispatcher=wx.CallAfter)
