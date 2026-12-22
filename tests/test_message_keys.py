@@ -211,3 +211,26 @@ def test_scrolling_is_skipped_when_the_list_has_nothing_to_scroll() -> None:
     finally:
         frame.Destroy()
         _pump()
+
+
+def test_home_moves_the_cursor_before_the_older_pages_arrive() -> None:
+    pages = [[_message(i) for i in range(199, 99, -1)], []]
+    frame, panel, msg_svc, pending = _panel(pages)
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(200, 400)])
+        _select(panel, 150)
+
+        _press(panel, wx.WXK_HOME)
+        _pump()
+
+        # The pages have not been run yet, but the cursor has already moved.
+        assert panel._msg_list.get_selected_index() == 0
+        queued = [item for item in pending if inspect.iscoroutine(item)]
+        assert queued, "the rest of the history is still being fetched behind it"
+
+        _run_pending(pending)
+        assert int(panel._msg_list._model.messages[0]["id"]) == 100
+        assert panel._msg_list.get_selected_index() == 0
+    finally:
+        frame.Destroy()
+        _pump()

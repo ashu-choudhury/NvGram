@@ -3176,11 +3176,19 @@ class ConversationPanel(wx.Panel):
             event.Skip()
 
     def _go_to_first_message(self) -> None:
-        """Home: reach the first message of the chat, loading back to it if needed."""
+        """Home: reach the first message of the chat.
+
+        TDLib has no call that returns the earliest message directly:
+        getChatMessageByDate answers 404 for a date before the chat existed
+        (td_api.tl v1.8.71), so the start can only be reached by walking back.
+        The cursor therefore moves to the oldest loaded message at once, so the
+        key never feels dead, and the rest of the history is fetched behind it,
+        with the rate-limit handling in the loop.
+        """
         if self._chat_id is None or not self._msg_list._model.messages:
             return
+        self._focus_message_row(0)
         if self._older_exhausted or self._loading_older:
-            self._focus_message_row(0)
             return
         self._run_async(self._jump_to_beginning(self._chat_id))
 
