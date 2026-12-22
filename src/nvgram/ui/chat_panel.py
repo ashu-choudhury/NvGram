@@ -21,6 +21,7 @@ import wx.dataview as dv
 from nvgram.a11y.gtk_list import apply_gtk_list_a11y
 from nvgram.ui.message_window import needs_newest_fetch, newest_loaded_id
 from nvgram.ui.prefetch_window import needs_more
+from nvgram.ui.scroll_anchor import anchor_entry, anchor_row, is_stale
 from nvgram.ui.action_panel_plan import (
     FOCUS_FALLBACK,
     FOCUS_RESTORE,
@@ -599,6 +600,7 @@ class ConversationPanel(wx.Panel):
         on_open_chat: Callable[[int], None] | None = None,
         preferences: Any = None,
         on_start_call: Callable[[int, bool, dict[str, Any]], None] | None = None,
+        save_preferences: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._bus = bus
@@ -612,6 +614,7 @@ class ConversationPanel(wx.Panel):
         self._on_back = on_back
         self._on_open_chat = on_open_chat
         self._preferences = preferences
+        self._save_preferences = save_preferences
         self.download_names: dict[int, str] = {}
         # Controls currently on the message action bar, in draw order, and the
         # items they stand for. Kept in step by _apply_action_plan so a control
@@ -1200,6 +1203,7 @@ class ConversationPanel(wx.Panel):
             and message_id <= 0
         )
         if self._chat_id is not None and not same:
+            self._remember_anchor()
             self.close_current_chat()
         if same:
             if self._join_panel_btn.IsShownOnScreen():
@@ -1365,6 +1369,9 @@ class ConversationPanel(wx.Panel):
             select_index=select_idx,
         )
         self._prefetch_missing_replies(ordered)
+        restored = self._restore_anchor(chat_id, ordered)
+        if restored:
+            select_idx = self._msg_list.get_selected_index()
         self._start_bot_btn.Show(self._bot_user_id > 0 and len(ordered) == 0)
         if ordered:
             for m in reversed(ordered):
@@ -1420,6 +1427,49 @@ class ConversationPanel(wx.Panel):
             for m in batch:
                 seen[int(m["id"])] = m
         return list(seen.values())
+
+    def _remember_anchor(self) -> None:
+        """Store the message under the cursor and where it sat in the viewport."""
+        prefs = self._preferences
+        if prefs is None or self._chat_id is None:
+            return
+        anchors = getattr(prefs, "chat_anchors", None)
+        if anchors is None:
+            return
+        metrics = self._msg_list.cursor_metrics()
+        if metrics is None:
+            return
+        _, idx, _, cursor_top = metrics
+        message_id = int(self._msg_list._model.messages[idx].get("id", 0) or 0)
+        if message_id <= 0:
+            return
+        anchors[str(self._chat_id)] = [message_id, int(cursor_top)]
+        if self._save_preferences is not None:
+            self._save_preferences()
+
+    def _restore_anchor(self, chat_id: int, ordered: list[dict[str, Any]]) -> bool:
+        """Put the user back where they were reading, if it is still useful."""
+        prefs = self._preferences
+        if prefs is None:
+            return False
+        anchors = getattr(prefs, "chat_anchors", None)
+        entry = anchor_entry(anchors, chat_id)
+        if entry is None:
+            return False
+        anchor_id, _offset = entry
+        chat = self._client.chats.get(chat_id, {}) or {}
+        last_read = int(chat.get("last_read_inbox_message_id", 0) or 0)
+        if is_stale(anchor_id, last_read):
+            anchors.pop(str(chat_id), None)
+            if self._save_preferences is not None:
+                self._save_preferences()
+            return False
+        row = anchor_row(ordered, anchor_id)
+        if row is None:
+            return False
+        self._msg_list.select_row(row)
+        self._msg_list.ensure_visible_row(row)
+        return True
 
     def _on_reach_top(self) -> None:
         if self._chat_id is None or self._loading_older or self._older_exhausted:

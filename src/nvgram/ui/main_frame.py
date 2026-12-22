@@ -276,6 +276,7 @@ class MainFrame(wx.Frame):
             run_async=run_async,
             on_back=self._show_chat_list,
             preferences=settings_svc.prefs,
+            save_preferences=settings_svc.save_prefs,
             on_start_call=self._start_voice_call,
             on_open_chat=self.open_chat_by_id,
         )

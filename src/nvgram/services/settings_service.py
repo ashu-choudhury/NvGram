@@ -34,6 +34,8 @@ class AppPreferences(msgspec.Struct):
     announce_typing: bool = False
     run_in_background: bool = True
     language_code: str = "en"
+    # Per chat: [message id, pixel offset] of where the user was reading.
+    chat_anchors: dict[str, list[int]] = msgspec.field(default_factory=dict)
 
 
 class SettingsService:
