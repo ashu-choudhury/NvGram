@@ -41,7 +41,8 @@ class SpeechService:
 
         self._unsub = self._bus.subscribe(SpeechAnnounceRequested, self._on_speech, weak=False)
 
-    def _init_linux_screen_reader(self) -> None:
+    def _init_linux_screen_reader(self) -> Any:
+        """Build the Orca/Linda proxy, or return None when the session bus is not there."""
         try:
             from gi.repository import Gio
 
@@ -54,11 +55,27 @@ class SpeechService:
                 "org.gnome.Orca.Service",
                 None,
             )
-            # Keep tracking the service if Linda starts after NVGram or restarts.
+            # The proxy keeps tracking the name, so a reader that restarts is picked up.
             self._orca_proxy = proxy
+            return proxy
         except Exception:
-            logger.debug("org.gnome.Orca.Service not available on session bus", exc_info=True)
-            self._orca_proxy = None
+            logger.warning(
+                "org.gnome.Orca.Service is not reachable on the session bus; "
+                "announcements will be dropped until it is",
+                exc_info=True,
+            )
+            return None
+
+    def _screen_reader_proxy(self) -> Any:
+        """Return the reader proxy, creating it now if it was missing at startup.
+
+        The proxy used to be built once in __init__. If the session bus was not up
+        yet, or the reader started after NVGram, every announcement for the rest of
+        the session was dropped silently with no second attempt.
+        """
+        if self._orca_proxy is None:
+            return self._init_linux_screen_reader()
+        return self._orca_proxy
 
     def close(self) -> None:
         self._unsub()
@@ -72,11 +89,10 @@ class SpeechService:
     async def speak(self, text: str, *, interrupt: bool = False) -> None:
         """Send an announcement directly to the user's screen reader."""
         if self._is_linux:
-            if self._orca_proxy is not None:
-                try:
-                    await asyncio.to_thread(self._present_message_dbus, text)
-                except Exception:
-                    logger.debug("PresentMessage D-Bus call failed", exc_info=True)
+            try:
+                await asyncio.to_thread(self._present_message_dbus, text)
+            except Exception:
+                logger.debug("PresentMessage D-Bus call failed", exc_info=True)
             return
 
         if self._ao3_speaker is not None:
@@ -86,9 +102,16 @@ class SpeechService:
                 logger.debug("accessible-output3 speak failed", exc_info=True)
 
     def _present_message_dbus(self, text: str) -> None:
-        from gi.repository import GLib
+        proxy = self._screen_reader_proxy()
+        if proxy is None:
+            return
+        try:
+            from gi.repository import GLib
+        except Exception:
+            logger.debug("PyGObject is unavailable, so the screen reader cannot be reached", exc_info=True)
+            return
 
-        self._orca_proxy.call_sync(
+        proxy.call_sync(
             "PresentMessage",
             GLib.Variant("(s)", (text,)),
             0,
