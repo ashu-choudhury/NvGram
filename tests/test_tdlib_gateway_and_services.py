@@ -199,3 +199,68 @@ async def test_auth_flow_and_client_updates(tmp_path: Path, monkeypatch) -> None
         auth.close()
         client.close()
         await gateway.stop()
+
+
+class _SilentTransport(FakeTdTransport):
+    """Accepts requests and never answers them, so they stay pending."""
+
+    def send(self, client_id: int, request: bytes) -> None:
+        self.sent.append(json.loads(request))
+
+
+class _BrokenSendTransport(FakeTdTransport):
+    """Fails on correlated requests, as a closed TDLib client would."""
+
+    def send(self, client_id: int, request: bytes) -> None:
+        req = json.loads(request)
+        if "@extra" in req:
+            raise RuntimeError("TDLib client is closed")
+        super().send(client_id, request)
+
+
+def _silent_gateway(transport: FakeTdTransport) -> TDLibGateway:
+    transport.bind_loop(asyncio.get_running_loop())
+    return TDLibGateway(bus=EventBus(), transport=transport, receive_timeout=0.05)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_request_does_not_leak_a_pending_future() -> None:
+    gateway = _silent_gateway(_SilentTransport())
+    await gateway.start()
+    try:
+        task = asyncio.create_task(gateway.request({"@type": "getMe"}))
+        await asyncio.sleep(0.05)
+        assert len(gateway._pending) == 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert gateway._pending == {}, "a cancelled request left its future behind"
+    finally:
+        await gateway.stop()
+
+
+@pytest.mark.asyncio
+async def test_request_that_cannot_be_sent_does_not_leak_a_pending_future() -> None:
+    gateway = _silent_gateway(_BrokenSendTransport())
+    await gateway.start()
+    try:
+        with pytest.raises(RuntimeError):
+            await gateway.request({"@type": "getMe"})
+        assert gateway._pending == {}, "a failed send left its future behind"
+    finally:
+        await gateway.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_finishes_without_leaving_tasks_behind() -> None:
+    gateway = _silent_gateway(_SilentTransport())
+    await gateway.start()
+    await gateway.stop()
+    assert gateway._reader_task is None
+    assert gateway._dispatch_task is None
+    lingering = [
+        task
+        for task in asyncio.all_tasks()
+        if task is not asyncio.current_task() and not task.done()
+    ]
+    assert lingering == [], f"stop() left tasks running: {lingering}"

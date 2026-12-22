@@ -105,12 +105,15 @@ class TDLibGateway:
         if self._client_id is not None:
             self.send({"@type": "close"})
         self._running = False
-        for task in (self._reader_task, self._dispatch_task):
-            if task is not None:
-                try:
-                    await asyncio.wait_for(task, timeout=2.5)
-                except TimeoutError:
-                    task.cancel()
+        tasks = [t for t in (self._reader_task, self._dispatch_task) if t is not None]
+        if tasks:
+            # Give both loops a moment to finish, then cancel and actually wait for
+            # the cancellation. A cancelled task that is never awaited is leaked and
+            # produces "Task was destroyed but it is pending" on shutdown.
+            _done, pending = await asyncio.wait(tasks, timeout=2.5)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._reader_task = None
         self._dispatch_task = None
         for fut in self._pending.values():
@@ -133,8 +136,14 @@ class TDLibGateway:
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._pending[req_id] = fut
         body = {**payload, "@extra": req_id}
-        self._transport.send(self._client_id, self._encoder.encode(body))
-        return await fut
+        try:
+            self._transport.send(self._client_id, self._encoder.encode(body))
+            return await fut
+        finally:
+            # Always drop the correlation entry. Without this, a request whose
+            # caller was cancelled, or whose send raised, stays in _pending for the
+            # life of the process: one leaked future per cancelled request.
+            self._pending.pop(req_id, None)
 
     async def _receive_loop(self) -> None:
         """Block on td_receive in a worker thread; wakes immediately on TDLib updates."""
