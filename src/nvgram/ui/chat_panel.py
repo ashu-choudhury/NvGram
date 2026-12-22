@@ -1887,25 +1887,25 @@ class ConversationPanel(wx.Panel):
                 model.RowDeleted(idx)
                 return
 
-    def _match_optimistic_index(self, incoming: dict[str, Any]) -> int | None:
-        if not incoming.get("is_outgoing"):
-            return None
-        in_content = incoming.get("content") or {}
-        in_type = in_content.get("@type")
-        in_text = str((in_content.get("text") or {}).get("text", "")).strip()
-        for idx, m in enumerate(self._msg_list._model.messages):
-            if not m.get("_nvgram_optimistic"):
-                continue
-            m_content = m.get("content") or {}
-            if m_content.get("@type") != in_type:
-                continue
-            if in_type == "messageText":
-                m_text = str((m_content.get("text") or {}).get("text", "")).strip()
-                if m_text == in_text:
-                    return idx
-            elif in_type == "messageVoiceNote":
-                return idx
-        return None
+    def _replace_optimistic(self, temp_id: int, message: Any) -> None:
+        """Turn the optimistic row into the message TDLib actually created.
+
+        Matched on the temp id the row was made with, never on text: a send
+        whose text goes through markdown parsing stores different text from what
+        was typed, and comparing the two left the optimistic row behind forever
+        as a pending twin of the real message. When the real message is already
+        in the list, the optimistic row is dropped instead.
+        """
+        if not temp_id or not isinstance(message, dict):
+            return
+        mid = int(message.get("id", 0) or 0)
+        if not mid:
+            self._remove_optimistic_message(temp_id)
+            return
+        if any(int(m.get("id", 0) or 0) == mid for m in self._msg_list._model.messages):
+            self._remove_optimistic_message(temp_id)
+            return
+        self.replace_outgoing(temp_id, message)
 
     def _at_newest_end(self) -> bool:
         """Whether the user is sitting at the live end of the chat.
@@ -1951,20 +1951,9 @@ class ConversationPanel(wx.Panel):
                 # user and destroy the row their focus is on. Hold it and say so.
                 self._note_newer_pending()
                 return
-            match_idx = self._match_optimistic_index(event.message)
-            if match_idx is not None:
-                model = self._msg_list._model
-                old_id = model.messages[match_idx].get("id")
-                model.messages[match_idx] = event.message
-                if old_id is not None:
-                    model._text_cache.pop(old_id, None)
-                new_id = int(event.message.get("id", -1))
-                model._text_cache.pop(new_id, None)
-                model.RowChanged(match_idx)
-            else:
-                added = self._msg_list.append_message(event.message)
-                if added and event.message.get("is_outgoing"):
-                    self._msg_list.ensure_visible_row(len(self._msg_list._model.messages) - 1)
+            added = self._msg_list.append_message(event.message)
+            if added and event.message.get("is_outgoing"):
+                self._msg_list.ensure_visible_row(len(self._msg_list._model.messages) - 1)
             self._prefetch_missing_replies([event.message])
             self._start_bot_btn.Hide()
             rm = event.message.get("reply_markup", {})
@@ -4197,7 +4186,8 @@ class ConversationPanel(wx.Panel):
     async def _finish_voice_recording(self, chat_id: int, temp_id: int = 0) -> None:
         try:
             path, duration = await self._audio_svc.stop_recording()
-            await self._msg_svc.send_voice_note(chat_id, path, duration)
+            message = await self._msg_svc.send_voice_note(chat_id, path, duration)
+            wx.CallAfter(self._replace_optimistic, temp_id, message)
             await self._bus.publish(SpeechAnnounceRequested("Voice message sent", False))
         except Exception as err:
             wx.CallAfter(self._remove_optimistic_message, temp_id)
@@ -4272,6 +4262,8 @@ class ConversationPanel(wx.Panel):
             wx.MessageBox(str(future.exception()), "Message not sent", wx.OK | wx.ICON_ERROR, self)
         elif online:
             self._bus.publish_soon(SpeechAnnounceRequested("Scheduled for next online.", True))
+        else:
+            self._replace_optimistic(temp_id, future.result())
 
     async def _send_text_async(
         self,
@@ -4293,7 +4285,7 @@ class ConversationPanel(wx.Panel):
                     entities = list(parsed.get("entities", ()))
             except Exception:
                 pass
-        await self._msg_svc.send_text(
+        return await self._msg_svc.send_text(
             chat_id,
             send_text,
             reply_to_message_id=reply_id,
