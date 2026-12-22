@@ -4247,6 +4247,9 @@ class ConversationPanel(wx.Panel):
                 {"@type": "messageText", "text": {"text": text, "entities": []}},
                 reply_id=reply_id,
             )
+        if self._active_action.startswith("Message not sent"):
+            self._active_action = ""
+            self._update_header()
         future = self._run_async(self._send_text_async(chat_id, text, reply_id, reply_quote, thread_id, when_online, **options))
         if future is not None:
             future.add_done_callback(lambda f: wx.CallAfter(self._send_finished, f, chat_id, thread_id, text, when_online, temp_id))
@@ -4254,16 +4257,32 @@ class ConversationPanel(wx.Panel):
     def _send_finished(self, future, cid, thread, text, online, temp_id=0):
         if not self or future.cancelled():
             return
-        if future.exception():
+        error = future.exception()
+        if error:
             if cid == self._chat_id:
                 self._remove_optimistic_message(temp_id)
-            if cid == self._chat_id and thread == self._message_thread_id and not self._input_ctrl.GetValue():
-                self._input_ctrl.SetValue(text)
-            wx.MessageBox(str(future.exception()), "Message not sent", wx.OK | wx.ICON_ERROR, self)
-        elif online:
+                if thread == self._message_thread_id and not self._input_ctrl.GetValue():
+                    self._input_ctrl.SetValue(text)
+                self._show_send_error(str(error))
+            return
+        if online:
             self._bus.publish_soon(SpeechAnnounceRequested("Scheduled for next online.", True))
-        else:
-            self._replace_optimistic(temp_id, future.result())
+            return
+        self._replace_optimistic(temp_id, future.result())
+
+    def _show_send_error(self, text: str) -> None:
+        """Report a failed send in the header, never in a modal dialog.
+
+        A modal box on a failed send took keyboard focus in the middle of
+        typing and blocked the app until it was dismissed. The next send clears
+        the line, and the typing indicator may replace it, exactly as the
+        rate-limit notice already behaves.
+        """
+        self._active_action = f"Message not sent: {text}"
+        self._update_header()
+        self._run_async(
+            self._bus.publish(SpeechAnnounceRequested(f"Message not sent. {text}", True))
+        )
 
     async def _send_text_async(
         self,
