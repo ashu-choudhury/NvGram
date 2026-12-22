@@ -11,9 +11,31 @@ from nvgram.core.tdlib_gateway import TDLibGateway
 REPEAT_DAYS = {0: "Once", 1: "Daily", 7: "Weekly", 14: "Every two weeks", 30: "Every 30 days", 91: "Every 91 days", 182: "Every 182 days", 365: "Every 365 days"}
 
 
+# A local answer this short is usually TDLib handing back the same in-memory
+# run it already returned, not the end of the local window. Asking again from
+# the oldest message returned pulls the rest of what is on disk.
+_LOCAL_SHORT_RUN = 5
+
+
 def _message_count(messages: list[Any]) -> int:
     """How many real messages came back; older TDLib builds returned nulls."""
     return sum(1 for message in messages if message)
+
+
+def _merge_pages(first: list[Any], second: list[Any]) -> list[Any]:
+    """Merge two history pages, newest first, without duplicates."""
+    seen: set[int] = set()
+    merged: list[Any] = []
+    for message in [*first, *second]:
+        if not message:
+            continue
+        mid = int(message.get("id", 0) or 0)
+        if mid in seen:
+            continue
+        seen.add(mid)
+        merged.append(message)
+    merged.sort(key=lambda m: int(m.get("id", 0) or 0), reverse=True)
+    return merged
 
 
 def retryable(message):
@@ -57,6 +79,17 @@ class MessageService:
         local = await self._history_page(
             chat_id, from_message_id, offset, limit, only_local=True
         )
+        if 0 < _message_count(local) < _LOCAL_SHORT_RUN:
+            local = _merge_pages(
+                local,
+                await self._history_page(
+                    chat_id,
+                    int(local[-1].get("id", 0) or 0),
+                    0,
+                    limit,
+                    only_local=True,
+                ),
+            )
         if _message_count(local) >= limit:
             return local
         # Short locally: ask once more, and take whatever comes back, even if
