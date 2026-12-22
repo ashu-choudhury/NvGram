@@ -43,13 +43,24 @@ def test_an_unknown_newest_message_does_not_trigger_a_reload() -> None:
 
 # --- the key itself, with a real wx -------------------------------------------------
 
-wx = pytest.importorskip("wx")
-
-_APP: wx.App | None = None
+_APP = None
 
 
-def _app() -> wx.App:
+def _wx():
+    """The toolkit, or a skip, but only inside the tests that need it."""
+    import sys
+
+    try:
+        import wx
+    except Exception as err:  # not installed, or no usable GTK behind it
+        sys.modules.pop("wx", None)
+        pytest.skip(f"wx is not usable here: {err}")
+    return wx
+
+
+def _app():
     global _APP
+    wx = _wx()
     if _APP is None:
         try:
             _APP = wx.App(False)
@@ -68,6 +79,7 @@ def _message(mid: int) -> dict:
 
 def _press_end(panel) -> None:
     """A real End key press, delivered by X to the focused list."""
+    wx = _wx()
     panel._msg_list.SetFocus()
     _pump()
     if wx.Window.FindFocus() is not panel._msg_list:
@@ -83,12 +95,14 @@ def _coros(pending: list) -> list:
 
 
 def _pump() -> None:
+    wx = _wx()
     for _ in range(20):
         wx.Yield()
         time.sleep(0.01)
 
 
 def _panel(last_message_id: int, history: list[dict]):
+    wx = _wx()
     _app()
     frame = wx.Frame(None)
     bus = SimpleNamespace(publish_soon=lambda *_a: None, subscribe_ui=lambda *_a, **_k: (lambda: None))
@@ -144,6 +158,7 @@ def test_end_only_moves_the_cursor_when_the_window_already_ends_at_the_newest() 
         assert _coros(pending) == [], "no fetch is needed when the newest message is loaded"
         assert calls == []
         assert panel._msg_list.get_selected_index() == len(panel._msg_list._model.messages) - 1
+        wx = _wx()
         assert wx.Window.FindFocus() is panel._msg_list
     finally:
         frame.Destroy()
