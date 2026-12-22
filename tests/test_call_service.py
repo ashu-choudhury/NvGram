@@ -774,3 +774,42 @@ async def test_failed_handoff_restores_muted_call(harness, operation):
             await svc.accept_call(999)
     assert svc.active_call_id == first and not svc.calls[first].is_held
     assert svc.calls[first].is_muted
+
+
+@pytest.mark.asyncio
+async def test_a_failing_submitted_call_action_is_logged(caplog):
+    """A fire-and-forget call action that raises used to disappear without a trace."""
+    from types import SimpleNamespace
+
+    from nvgram.media.call_service import CallService
+
+    service = CallService.__new__(CallService)  # bypass the audio and WebRTC setup
+    service._bus = SimpleNamespace(loop=None)
+
+    async def _boom() -> None:
+        raise RuntimeError("call action failed")
+
+    with caplog.at_level("WARNING", logger="nvgram.media.call_service"):
+        service._submit(_boom())
+        await asyncio.sleep(0.05)
+
+    assert "Call action failed" in caplog.text, "the failure was not reported by the service"
+
+
+@pytest.mark.asyncio
+async def test_a_successful_submitted_call_action_logs_nothing(caplog):
+    from types import SimpleNamespace
+
+    from nvgram.media.call_service import CallService
+
+    service = CallService.__new__(CallService)
+    service._bus = SimpleNamespace(loop=None)
+
+    async def _fine() -> None:
+        return None
+
+    with caplog.at_level("WARNING", logger="nvgram.media.call_service"):
+        service._submit(_fine())
+        await asyncio.sleep(0.05)
+
+    assert "Call action failed" not in caplog.text

@@ -613,17 +613,37 @@ class CallService:
     # --- Infrastructure ---
 
     def _submit(self, coro: Any) -> None:
-        """Run a coroutine on the service loop from any thread (UI or native)."""
+        """Run a coroutine on the service loop from any thread (UI or native).
+
+        The handle is kept only long enough to attach a callback, because a
+        fire-and-forget task that raises reports nothing at all: the exception sits
+        in a future nobody reads and the call action silently does nothing.
+        """
         loop = self._bus.loop
         if loop is not None and not loop.is_closed():
-            asyncio.run_coroutine_threadsafe(coro, loop)
+            future = asyncio.run_coroutine_threadsafe(coro, loop)
+            future.add_done_callback(self._log_task_failure)
             return
         try:
-            asyncio.get_running_loop().create_task(coro)
+            task = asyncio.get_running_loop().create_task(coro)
         except RuntimeError:
             logger.debug("Dropped call task: no running event loop")
             if hasattr(coro, "close"):
                 coro.close()
+            return
+        task.add_done_callback(self._log_task_failure)
+
+    @staticmethod
+    def _log_task_failure(future: Any) -> None:
+        """Report a submitted call action that raised instead of losing it."""
+        try:
+            if future.cancelled():
+                return
+            exc = future.exception()
+        except Exception:  # pragma: no cover - defensive
+            return
+        if exc is not None:
+            logger.warning("Call action failed: %s", exc, exc_info=exc)
 
     async def _announce(self, text: str, interrupt: bool = False) -> None:
         await self._bus.publish(SpeechAnnounceRequested(text, interrupt))
