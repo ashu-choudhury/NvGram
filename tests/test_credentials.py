@@ -106,3 +106,25 @@ def test_encrypted_save_is_atomic(tmp_path: Path, monkeypatch) -> None:
     assert store._enc_path.read_bytes() == before, "a failed save damaged the stored credentials"
     assert store.get_credentials() == ApiCredentials(api_id=1, api_hash="first")
     assert not list((tmp_path / "nvgram").glob("*.tmp")), "a temporary file was left behind"
+
+
+def test_a_failing_vault_does_not_abort_the_credential_lookup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A locked secret service must not stop the app from starting."""
+
+    class _BrokenVault:
+        def get(self) -> ApiCredentials | None:
+            raise RuntimeError("collection is locked")
+
+        def set(self, creds: ApiCredentials) -> None:
+            raise RuntimeError("collection is locked")
+
+        def clear(self) -> None:
+            raise RuntimeError("collection is locked")
+
+    store = CredentialStore(data_dir=tmp_path / "nvgram")
+    monkeypatch.setattr(store, "_get_native_vault", lambda: _BrokenVault())
+    store.save_credentials(ApiCredentials(api_id=31337, api_hash="fallback_hash"))
+
+    assert store.get_credentials() == ApiCredentials(api_id=31337, api_hash="fallback_hash")

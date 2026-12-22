@@ -179,8 +179,13 @@ class CredentialStore:
     def get_credentials(self) -> ApiCredentials | None:
         """Load API ID and API Hash from OS vault, encrypted store, or env vars."""
         if vault := self._get_native_vault():
-            if creds := vault.get():
-                return creds
+            try:
+                if creds := vault.get():
+                    return creds
+            except Exception:
+                # A locked or broken secret service must not stop the app from
+                # starting: fall through to the encrypted store and the environment.
+                logger.warning("The OS credential vault could not be read; falling back", exc_info=True)
         if creds := self._decrypt_load():
             return creds
         if creds := self._migrate_legacy_plaintext():
