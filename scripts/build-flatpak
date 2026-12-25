@@ -64,20 +64,20 @@ MANIFEST_TO_BUILD="$MANIFEST_SRC"
 if [ -n "$API_ID" ] && [ -n "$API_HASH" ]; then
     TMP_MANIFEST="packaging/flatpak/.build-in.ashuchoudhury.nvgram.yml"
     NVGRAM_API_ID="$API_ID" NVGRAM_API_HASH="$API_HASH" python3 - "$MANIFEST_SRC" "$TMP_MANIFEST" <<'PY'
-import os, pathlib, sys
+import os, pathlib, re, sys
 src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 txt = src.read_text(encoding="utf-8")
-anchor = "  - name: nvgram-env\n    buildsystem: simple\n"
-if anchor not in txt:
-    raise SystemExit("Expected nvgram-env module not found in manifest")
-inject = (
-    anchor
-    + "    build-options:\n"
-    + "      env:\n"
-    + f"        NVGRAM_API_ID: \"{os.environ['NVGRAM_API_ID']}\"\n"
-    + f"        NVGRAM_API_HASH: \"{os.environ['NVGRAM_API_HASH']}\"\n"
-)
-dst.write_text(txt.replace(anchor, inject, 1), encoding="utf-8")
+api_id = os.environ["NVGRAM_API_ID"]
+api_hash = os.environ["NVGRAM_API_HASH"]
+if re.search(r"^\s*-\s*--env=NVGRAM_API_ID=.*$", txt, re.MULTILINE):
+    txt = re.sub(r"^(\s*-\s*--env=NVGRAM_API_ID=).*$", rf"\g<1>{api_id}", txt, flags=re.MULTILINE)
+else:
+    txt = txt.replace("finish-args:\n", f"finish-args:\n  - --env=NVGRAM_API_ID={api_id}\n", 1)
+if re.search(r"^\s*-\s*--env=NVGRAM_API_HASH=.*$", txt, re.MULTILINE):
+    txt = re.sub(r"^(\s*-\s*--env=NVGRAM_API_HASH=).*$", rf"\g<1>{api_hash}", txt, flags=re.MULTILINE)
+else:
+    txt = txt.replace("finish-args:\n", f"finish-args:\n  - --env=NVGRAM_API_HASH={api_hash}\n", 1)
+dst.write_text(txt, encoding="utf-8")
 PY
     MANIFEST_TO_BUILD="$TMP_MANIFEST"
     echo "Injected NVGRAM_API_ID and NVGRAM_API_HASH into temporary build manifest."

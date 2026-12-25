@@ -66,6 +66,14 @@ class ClientService:
         self.connection_state: str = "connectionStateConnecting"
         self._unsub = self._bus.subscribe(TDLibUpdateEvent, self._on_tdlib_update, weak=False)
 
+    @property
+    def my_user_id(self) -> int:
+        """Return the signed-in user's TDLib ID, or 0 if not yet known."""
+        try:
+            return int(self.options.get("my_id") or 0)
+        except (TypeError, ValueError):
+            return 0
+
     def close(self) -> None:
         """Unsubscribe from the EventBus."""
         self._unsub()

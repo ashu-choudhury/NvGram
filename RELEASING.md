@@ -4,18 +4,20 @@ This guide documents how to cut a new release of NVGram and how Flatpak, GitHub 
 
 ## 1. Version files to update
 
-Bump the version number (e.g., `2.0.5`) in all three files:
+Bump the version number (e.g., `2.1.1`) in all five places enforced by `tests/test_version_consistency.py`:
 
 1. `pyproject.toml` — `version = "X.Y.Z"`
 2. `src/nvgram/__init__.py` — `__version__ = "X.Y.Z"`
-3. `packaging/flatpak/in.ashuchoudhury.nvgram.metainfo.xml` — add a new `<release version="X.Y.Z" date="YYYY-MM-DD">` entry at the top of `<releases>`.
+3. `uv.lock` — the `nvgram` package entry version (e.g., via `uv lock`)
+4. `packaging/flatpak/in.ashuchoudhury.nvgram.metainfo.xml` — add a new `<release version="X.Y.Z" date="YYYY-MM-DD">` entry at the top of `<releases>`
+5. `CHANGELOG.md` — add a `## [X.Y.Z] - YYYY-MM-DD` section (the release workflow uses it as the GitHub Release body)
 
 *(Only when changing Python dependencies or the GNOME SDK runtime version, also regenerate `packaging/flatpak/python3-deps.json` and update `runtime-version` in `packaging/flatpak/in.ashuchoudhury.nvgram.yml`.)*
 
 ## 2. Commit, tag, and push
 
 ```bash
-git add pyproject.toml src/nvgram/__init__.py packaging/flatpak/in.ashuchoudhury.nvgram.metainfo.xml
+git add pyproject.toml src/nvgram/__init__.py uv.lock CHANGELOG.md packaging/flatpak/in.ashuchoudhury.nvgram.metainfo.xml
 git commit -m "Release vX.Y.Z"
 git tag vX.Y.Z
 git push origin master --tags

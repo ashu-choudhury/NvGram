@@ -799,25 +799,21 @@ class ConversationPanel(wx.Panel):
         self._reply_banner.Hide()
         root.Add(self._reply_banner, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 8)
 
-        # 3. Composer (Label + Input Box + Attach + More + Voice Message + Send)
+        # 3. Composer (Label + Input Box + Attach + unified Voice Message / Send button)
         composer = wx.BoxSizer(wx.HORIZONTAL)
         self._msg_label = wx.StaticText(self, label="&Message:")
         self._input_ctrl = wx.TextCtrl(self, style=wx.TE_MULTILINE, size=(-1, 58))
         self._input_ctrl.SetName("Message")
         self._input_ctrl.SetHint("Type a message...")
         self._attach_btn = wx.Button(self, label="Attach")
-        self._more_btn = wx.Button(self, label="More")
         self._voice_msg_btn = wx.Button(self, label="Voice Message")
-        self._send_btn = wx.Button(self, label="Send")
 
         composer.Add(self._msg_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         composer.Add(self._input_ctrl, 1, wx.RIGHT | wx.EXPAND, 6)
         root.Add(composer, 0, wx.ALL | wx.EXPAND, 8)
         composer = wx.WrapSizer(wx.HORIZONTAL)
         composer.Add(self._attach_btn, 0, wx.RIGHT, 6)
-        composer.Add(self._more_btn, 0, wx.RIGHT, 6)
-        composer.Add(self._voice_msg_btn, 0, wx.RIGHT, 6)
-        composer.Add(self._send_btn, 0)
+        composer.Add(self._voice_msg_btn, 0)
         root.Add(composer, 0, wx.ALL | wx.EXPAND, 8)
 
         self.SetSizer(root)
@@ -837,9 +833,7 @@ class ConversationPanel(wx.Panel):
         self._search_btn.Bind(wx.EVT_BUTTON, self._on_search_chat)
         self._voice_call_btn.Bind(wx.EVT_BUTTON, lambda _e: self._start_call())
         self._attach_btn.Bind(wx.EVT_BUTTON, self._on_attach_file)
-        self._more_btn.Bind(wx.EVT_BUTTON, self._on_composer_more)
-        self._voice_msg_btn.Bind(wx.EVT_BUTTON, self._on_toggle_voice_record)
-        self._send_btn.Bind(wx.EVT_BUTTON, self._on_send)
+        self._voice_msg_btn.Bind(wx.EVT_BUTTON, self._on_send_or_voice)
         self._input_ctrl.Bind(wx.EVT_TEXT, self._on_input_text)
         self._input_ctrl.Bind(wx.EVT_KEY_DOWN, self._on_input_key)
 
@@ -1283,6 +1277,7 @@ class ConversationPanel(wx.Panel):
         chat = self._client.chats.get(chat_id, {})
         self._read_outbox = int(chat.get("last_read_outbox_message_id") or 0)
         self._input_ctrl.ChangeValue(read_draft(chat.get("draft_message")))
+        self._sync_send_voice_button()
 
         self._update_header()
         can_join, is_channel, title = self._can_join_current_chat()
@@ -1378,7 +1373,7 @@ class ConversationPanel(wx.Panel):
                 (i for i, m in enumerate(ordered) if int(m.get("id", -1)) == target_message_id),
                 None,
             )
-        if select_idx is None and unread_count > 0 and last_read_id > 0 and ordered:
+        if target_message_id <= 0 and select_idx is None and unread_count > 0 and last_read_id > 0 and ordered:
             # Insert "--- Unread Messages ---" separator right after last_read_id
             insert_at = next(
                 (i for i, m in enumerate(ordered) if int(m["id"]) > last_read_id),
@@ -1404,6 +1399,7 @@ class ConversationPanel(wx.Panel):
         select_idx: int | None,
         focus_message_list: bool = False,
         jump_to: int = 0,
+        skip_anchor: bool = False,
     ) -> None:
         if chat_id != self._chat_id:
             return
@@ -1415,14 +1411,15 @@ class ConversationPanel(wx.Panel):
         # A window loaded from the newest page holds nothing back any more.
         self._clear_newer_pending()
         self._prefetch_missing_replies(ordered)
-        # A jump to a specific message outranks the remembered position: the
-        # anchor is where he was reading, and he has just asked to go somewhere
-        # else. Restoring it here is what made clicking a reply header do
-        # nothing, because the row he was on was inside the new window too.
-        if jump_to <= 0:
+        # A jump to a specific message (or to the newest message) outranks the
+        # remembered position: the anchor is where he was reading, and he has
+        # just asked to go somewhere else. Restoring it here is what made
+        # clicking a reply header do nothing, because the row he was on was
+        # inside the new window too.
+        if not skip_anchor and jump_to <= 0:
             if self._restore_anchor(chat_id, ordered):
                 select_idx = self._msg_list.get_selected_index()
-        elif select_idx is None:
+        elif jump_to > 0 and select_idx is None:
             # The window came back without the message he asked for, which means
             # it is gone rather than merely unloaded. Say so instead of landing
             # him somewhere he did not ask to be.
@@ -1480,7 +1477,7 @@ class ConversationPanel(wx.Panel):
         latest = await self._fetch_latest_messages(chat_id)
         ordered = sorted(latest, key=lambda m: int(m["id"]))
         select_idx = len(ordered) - 1 if ordered else None
-        wx.CallAfter(self._apply_initial_messages, chat_id, ordered, select_idx, True)
+        wx.CallAfter(self._apply_initial_messages, chat_id, ordered, select_idx, True, 0, True)
 
     async def _gateway_history_around(self, chat_id: int, last_read_id: int) -> list[dict[str, Any]]:
         seen: dict[int, dict[str, Any]] = {}
@@ -1710,9 +1707,7 @@ class ConversationPanel(wx.Panel):
             self._msg_label,
             self._input_ctrl,
             self._attach_btn,
-            self._more_btn,
             self._voice_msg_btn,
-            self._send_btn,
         ):
             ctrl.Show(show_composer)
         restriction = self._composer_restriction_reason() if show_composer else ""
@@ -1720,9 +1715,7 @@ class ConversationPanel(wx.Panel):
         for ctrl in (
             self._input_ctrl,
             self._attach_btn,
-            self._more_btn,
             self._voice_msg_btn,
-            self._send_btn,
         ):
             ctrl.Enable(can_type)
         self._input_ctrl.SetHint(restriction if restriction else "Type a message...")
@@ -1910,7 +1903,7 @@ class ConversationPanel(wx.Panel):
     ) -> int:
         self._optimistic_counter += 1
         temp_id = -(100000 + self._optimistic_counter)
-        my_id = int(self._client.options.get("my_id") or 0)
+        my_id = self._my_user_id()
         msg: dict[str, Any] = {
             "@type": "message",
             "id": temp_id,
@@ -2047,6 +2040,7 @@ class ConversationPanel(wx.Panel):
         if event.chat_id != self._chat_id:
             return
         self.replace_outgoing(event.old_message_id, event.message)
+        self._bus.publish_soon(SpeechAnnounceRequested("Message sent", False))
 
     def replace_outgoing(self, old_id, message):
         model = self._msg_list._model
@@ -2137,8 +2131,10 @@ class ConversationPanel(wx.Panel):
                 self._input_ctrl.SetInsertionPointEnd()
             finally:
                 self._updating_draft_from_remote = False
+            self._sync_send_voice_button()
 
     def _on_input_text(self, _event: wx.CommandEvent) -> None:
+        self._sync_send_voice_button()
         if self._updating_draft_from_remote or self._chat_id is None:
             return
         val = self._input_ctrl.GetValue()
@@ -2193,6 +2189,7 @@ class ConversationPanel(wx.Panel):
             self._input_ctrl.SetInsertionPointEnd()
         finally:
             self._updating_draft_from_remote = False
+        self._sync_send_voice_button()
         self._input_ctrl.SetFocus()
 
     def _on_input_key(self, event: wx.KeyEvent) -> None:
@@ -2227,7 +2224,7 @@ class ConversationPanel(wx.Panel):
             self._on_toggle_voice_record(event)
             return
         if event.ControlDown() and code == ord("O"):
-            self._on_attach_file(event)
+            self._pick_and_send_files()
             return
         if event.GetModifiers() == wx.MOD_CONTROL and code == ord("V"):
             if self._handle_clipboard_paste():
@@ -2551,6 +2548,7 @@ class ConversationPanel(wx.Panel):
         reply_id = self._reply_to_id
         self._cancel_reply()
         self._input_ctrl.Clear()
+        self._sync_send_voice_button()
         self._run_async(
             self._msg_svc.send_inline_result(
                 self._chat_id, query_id, result_id, reply_to_message_id=reply_id
@@ -2705,11 +2703,33 @@ class ConversationPanel(wx.Panel):
         except Exception as err:
             await self._bus.publish(SpeechAnnounceRequested(f"Comments unavailable. {plain(err)}", True))
 
+    def _my_user_id(self) -> int:
+        opts = getattr(self._client, "options", None) or {}
+        try:
+            return int(getattr(self._client, "my_user_id", 0) or opts.get("my_id") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _is_saved_messages(self) -> bool:
+        if self._chat_id is None:
+            return False
+        chat = self._client.chats.get(self._chat_id, {})
+        ctype = chat.get("type", {})
+        if ctype.get("@type") != "chatTypePrivate":
+            return False
+        my_id = self._my_user_id()
+        return my_id > 0 and int(ctype.get("user_id", 0) or 0) == my_id
+
     def _get_sender_name(self, msg: dict[str, Any]) -> str:
         sender = msg.get("sender_id", {})
         if sender.get("@type") == "messageSenderUser":
             uid = int(sender["user_id"])
-            return self._client.users.get(uid, {}).get("first_name", f"User {uid}")
+            user = self._client.users.get(uid)
+            if user and user.get("first_name"):
+                return str(user["first_name"])
+            if msg.get("is_outgoing") and uid in (0, self._my_user_id()):
+                return "You"
+            return f"User {uid}"
         if sender.get("@type") == "messageSenderChat":
             cid = int(sender["chat_id"])
             return self._client.chats.get(cid, {}).get("title", f"Chat {cid}")
@@ -2906,6 +2926,8 @@ class ConversationPanel(wx.Panel):
             else:
                 reply_tag = "Reply. "
         fwd_tag = self._format_forward_tag(msg)
+        if self._is_saved_messages():
+            return f"{fwd_tag}{reply_tag}{body}{suffix}{selection}"
         return f"{sender_name}: {fwd_tag}{reply_tag}{body}{suffix}{selection}"
 
     def _format_forward_tag(self, msg: dict[str, Any]) -> str:
@@ -3387,48 +3409,7 @@ class ConversationPanel(wx.Panel):
             menu.Destroy()
 
     def _build_message_menu(self, msg: dict[str, Any]) -> wx.Menu:
-        """The per-message menu: the actions used on most messages, then one door.
-
-        Five actions and one named submenu, because a screen reader has to walk
-        a flat list item by item and every extra level costs a keystroke each
-        way. Order is the structure; separators are not.
-        """
-        menu = wx.Menu()
-        m_reply = menu.Append(wx.ID_ANY, "&Reply\tCtrl+Shift+R")
-        m_quote = menu.Append(wx.ID_ANY, "Reply with &Quote...")
-        m_copy = menu.Append(wx.ID_ANY, "&Copy text\tCtrl+C")
-        m_fwd = menu.Append(wx.ID_ANY, "&Forward...")
-        menu.AppendSubMenu(self._build_reaction_menu(msg), "Re&act")
-        menu.AppendSubMenu(self._build_more_menu(msg), "&More actions")
-        m_delete = None
-        if self._can_delete_message(msg):
-            m_delete = menu.Append(wx.ID_ANY, "&Delete\tDel")
-
-        menu.Bind(wx.EVT_MENU, lambda _e: self._reply_selected(), m_reply)
-        menu.Bind(wx.EVT_MENU, lambda _e: self._quote_reply_selected(), m_quote)
-        menu.Bind(wx.EVT_MENU, lambda _e: self._copy_selected(), m_copy)
-        menu.Bind(wx.EVT_MENU, lambda _e: self._forward_selected(), m_fwd)
-        if m_delete is not None:
-            menu.Bind(wx.EVT_MENU, lambda _e: self._delete_selected(), m_delete)
-        return menu
-
-    def _build_reaction_menu(self, msg: dict[str, Any]) -> wx.Menu:
-        menu = wx.Menu()
-        chosen = self._chosen_reactions(msg)
-        quick = {"👍": ("Thumbs up", "T"), "❤️": ("Heart", "H"), "😂": ("Laugh", "L"),
-                 "🔥": ("Fire", "F"), "👏": ("Applause", "A")}
-        for emoji in dict.fromkeys([*quick, *chosen]):
-            name, key = quick.get(emoji, ("reaction", ""))
-            verb = "Remove " if emoji in chosen else "Add "
-            label = f"{verb}&{name} {emoji}" if key else f"{verb}{name} {emoji}"
-            item = menu.Append(wx.ID_ANY, label)
-            menu.Bind(wx.EVT_MENU, lambda e, em=emoji: self._react_selected(em), item)
-        m_more = menu.Append(wx.ID_ANY, "&More reactions...")
-        menu.Bind(wx.EVT_MENU, lambda _e: self._more_reactions(), m_more)
-        return menu
-
-    def _build_more_menu(self, msg: dict[str, Any]) -> wx.Menu:
-        """Everything that is not used on most messages, in the order he looks."""
+        """Clean, flat Unigram-style per-message context menu."""
         menu = wx.Menu()
         playable, _ = self._extract_playable_file(msg)
         downloadable, _ = self._extract_downloadable_file(msg)
@@ -3444,19 +3425,23 @@ class ConversationPanel(wx.Panel):
             msg.get("is_outgoing", False)
         )
 
-        if can_viewers:
-            count = self._viewer_counts.get(mid_int)
-            label = f"&Read by {count}" if count is not None else "&Read by..."
-            item = menu.Append(wx.ID_ANY, label)
-            menu.Bind(wx.EVT_MENU, lambda _e: self._show_who_read(), item)
+        m_reply = menu.Append(wx.ID_ANY, "&Reply\tCtrl+Shift+R")
+        menu.Bind(wx.EVT_MENU, lambda _e: self._reply_selected(), m_reply)
+        m_quote = menu.Append(wx.ID_ANY, "Reply with &Quote...")
+        menu.Bind(wx.EVT_MENU, lambda _e: self._quote_reply_selected(), m_quote)
         if can_edit:
             item = menu.Append(wx.ID_ANY, "&Edit\tCtrl+E")
             menu.Bind(wx.EVT_MENU, lambda _e: self._edit_selected(), item)
         if self._can_pin_message(msg):
             item = menu.Append(wx.ID_ANY, "P&in\tCtrl+P")
             menu.Bind(wx.EVT_MENU, lambda _e: self._pin_selected(), item)
+        m_copy = menu.Append(wx.ID_ANY, "&Copy text\tCtrl+C")
+        menu.Bind(wx.EVT_MENU, lambda _e: self._copy_selected(), m_copy)
         item = menu.Append(wx.ID_ANY, "Copy &link")
         menu.Bind(wx.EVT_MENU, lambda _e: self._copy_link_selected(), item)
+        m_fwd = menu.Append(wx.ID_ANY, "&Forward...")
+        menu.Bind(wx.EVT_MENU, lambda _e: self._forward_selected(), m_fwd)
+        menu.AppendSubMenu(self._build_reaction_menu(msg), "Re&act")
         if has_reply:
             item = menu.Append(wx.ID_ANY, "&Jump to replied message\tAlt+Up")
             menu.Bind(wx.EVT_MENU, lambda _e: self._jump_to_replied_message(), item)
@@ -3478,27 +3463,42 @@ class ConversationPanel(wx.Panel):
             item = menu.Append(wx.ID_ANY, "&Vote in poll\tEnter")
             menu.Bind(wx.EVT_MENU, lambda _e: self._open_poll_selected(), item)
         if can_comments:
-            item = menu.Append(wx.ID_ANY, "&Comments")
+            item = menu.Append(wx.ID_ANY, "Co&mments")
             menu.Bind(wx.EVT_MENU, lambda _e: self._open_comments_selected(), item)
         if downloadable is not None:
             item = menu.Append(wx.ID_ANY, "Do&wnload\tEnter")
             menu.Bind(wx.EVT_MENU, lambda _e: self._download_selected(), item)
             item = menu.Append(wx.ID_ANY, "&Open in system viewer")
             menu.Bind(wx.EVT_MENU, lambda _e: self._open_in_system_viewer(), item)
-            item = menu.Append(wx.ID_ANY, "Save &as\tCtrl+S")
+            item = menu.Append(wx.ID_ANY, "Sa&ve as\tCtrl+S")
             menu.Bind(wx.EVT_MENU, lambda _e: self._save_as_selected(), item)
-            item = menu.Append(wx.ID_ANY, "Delete l&ocal copy")
-            menu.Bind(wx.EVT_MENU, lambda _e: self._delete_local_selected(), item)
-
+        if can_viewers:
+            count = self._viewer_counts.get(mid_int)
+            label = f"Read b&y {count}" if count is not None else "Read b&y..."
+            item = menu.Append(wx.ID_ANY, label)
+            menu.Bind(wx.EVT_MENU, lambda _e: self._show_who_read(), item)
         frame = wx.GetTopLevelParent(self)
-        if hasattr(frame, "integrated"):
-            item = menu.Append(wx.ID_ANY, "Toggle &star")
-            menu.Bind(wx.EVT_MENU, lambda _e: frame._toggle_star(None), item)
-            item = menu.Append(wx.ID_ANY, "Re&mind me...")
-            menu.Bind(wx.EVT_MENU, lambda _e: frame.integrated.remind(), item)
-            if msg.get("sending_state"):
-                item = menu.Append(wx.ID_ANY, "Retr&y sending")
-                menu.Bind(wx.EVT_MENU, lambda _e: frame.integrated.retry(), item)
+        if msg.get("sending_state") and hasattr(frame, "integrated"):
+            item = menu.Append(wx.ID_ANY, "Re&try sending")
+            menu.Bind(wx.EVT_MENU, lambda _e: frame.integrated.retry(), item)
+        if self._can_delete_message(msg):
+            m_delete = menu.Append(wx.ID_ANY, "&Delete\tDel")
+            menu.Bind(wx.EVT_MENU, lambda _e: self._delete_selected(), m_delete)
+        return menu
+
+    def _build_reaction_menu(self, msg: dict[str, Any]) -> wx.Menu:
+        menu = wx.Menu()
+        chosen = self._chosen_reactions(msg)
+        quick = {"👍": ("Thumbs up", "T"), "❤️": ("Heart", "H"), "😂": ("Laugh", "L"),
+                 "🔥": ("Fire", "F"), "👏": ("Applause", "A")}
+        for emoji in dict.fromkeys([*quick, *chosen]):
+            name, key = quick.get(emoji, ("reaction", ""))
+            verb = "Remove " if emoji in chosen else "Add "
+            label = f"{verb}&{name} {emoji}" if key else f"{verb}{name} {emoji}"
+            item = menu.Append(wx.ID_ANY, label)
+            menu.Bind(wx.EVT_MENU, lambda e, em=emoji: self._react_selected(em), item)
+        m_more = menu.Append(wx.ID_ANY, "&More reactions...")
+        menu.Bind(wx.EVT_MENU, lambda _e: self._more_reactions(), m_more)
         return menu
 
     @staticmethod
@@ -3661,7 +3661,7 @@ class ConversationPanel(wx.Panel):
             text = self._format_message(msg)
             wx.CallLater(
                 40,
-                lambda t=text: self._bus.publish_soon(SpeechAnnounceRequested(t, True)),
+                lambda t=text: self and self._bus.publish_soon(SpeechAnnounceRequested(t, True)),
             )
 
     async def _fetch_and_jump_to_message(self, chat_id: int, target_id: int) -> None:
@@ -4023,7 +4023,34 @@ class ConversationPanel(wx.Panel):
 
     # --- Composer & Header Actions ---
 
+    def _build_attach_menu(self) -> wx.Menu:
+        """Unigram-style Attach menu containing all supported composer attachments."""
+        menu = wx.Menu()
+        m_file = menu.Append(wx.ID_ANY, "&Photo, Video, or File...\tCtrl+O")
+        m_poll = menu.Append(wx.ID_ANY, "Po&ll / Quiz...")
+        m_sticker = menu.Append(wx.ID_ANY, "&Sticker...")
+        m_gif = menu.Append(wx.ID_ANY, "&GIF...")
+        m_sched = menu.Append(wx.ID_ANY, "S&chedule / Send Silently...")
+        m_queue = menu.Append(wx.ID_ANY, "View Scheduled &Queue...")
+
+        menu.Bind(wx.EVT_MENU, lambda _e: self._pick_and_send_files(), m_file)
+        menu.Bind(wx.EVT_MENU, self._on_create_poll, m_poll)
+        menu.Bind(wx.EVT_MENU, self._on_open_stickers, m_sticker)
+        menu.Bind(wx.EVT_MENU, self._on_open_gifs, m_gif)
+        menu.Bind(wx.EVT_MENU, self._on_schedule_send, m_sched)
+        menu.Bind(wx.EVT_MENU, self._on_view_scheduled_queue, m_queue)
+        return menu
+
     def _on_attach_file(self, _event: wx.Event) -> None:
+        if self._chat_id is None:
+            return
+        menu = self._build_attach_menu()
+        try:
+            self._attach_btn.PopupMenu(menu)
+        finally:
+            menu.Destroy()
+
+    def _pick_and_send_files(self) -> None:
         if self._chat_id is None:
             return
         dlg = wx.FileDialog(
@@ -4147,22 +4174,7 @@ class ConversationPanel(wx.Panel):
             future.add_done_callback(lambda f: wx.CallAfter(_on_done, f))
 
     def _on_composer_more(self, _event: wx.CommandEvent) -> None:
-        if self._chat_id is None:
-            return
-        menu = wx.Menu()
-        m_poll = menu.Append(wx.ID_ANY, "Create &Poll / Quiz...")
-        m_sticker = menu.Append(wx.ID_ANY, "Send &Sticker...")
-        m_gif = menu.Append(wx.ID_ANY, "Send &GIF...")
-        m_sched = menu.Append(wx.ID_ANY, "S&chedule / Send Silently...")
-        m_queue = menu.Append(wx.ID_ANY, "View Scheduled &Queue...")
-
-        self.Bind(wx.EVT_MENU, self._on_create_poll, m_poll)
-        self.Bind(wx.EVT_MENU, self._on_open_stickers, m_sticker)
-        self.Bind(wx.EVT_MENU, self._on_open_gifs, m_gif)
-        self.Bind(wx.EVT_MENU, self._on_schedule_send, m_sched)
-        self.Bind(wx.EVT_MENU, self._on_view_scheduled_queue, m_queue)
-        self._more_btn.PopupMenu(menu)
-        menu.Destroy()
+        self._on_attach_file(_event)
 
     def _on_create_poll(self, _event: wx.CommandEvent) -> None:
         if self._chat_id is None:
@@ -4210,24 +4222,47 @@ class ConversationPanel(wx.Panel):
         dlg.ShowModal()
         dlg.Destroy()
 
+    def _sync_send_voice_button(self, *, recording: bool | None = None) -> None:
+        """Keep the single composer action button labelled Send or Voice Message."""
+        is_recording = (
+            getattr(self._audio_svc, "is_recording", False)
+            if recording is None
+            else recording
+        )
+        if is_recording:
+            label = "Stop and Send Recording"
+        elif self._input_ctrl.GetValue().strip():
+            label = "Send"
+        else:
+            label = "Voice Message"
+        if self._voice_msg_btn.GetLabel() != label:
+            self._voice_msg_btn.SetLabel(label)
+            self._voice_msg_btn.SetName(label)
+
+    def _on_send_or_voice(self, event: wx.CommandEvent | None) -> None:
+        if getattr(self._audio_svc, "is_recording", False):
+            self._on_toggle_voice_record(event)
+        elif self._input_ctrl.GetValue().strip():
+            self._on_send(event)
+        else:
+            self._on_toggle_voice_record(event)
+
     def _set_recording_ui(self, active: bool) -> None:
         controls = (
             self._msg_label,
             self._input_ctrl,
             self._attach_btn,
-            self._more_btn,
-            self._send_btn,
         )
         for ctrl in controls:
             ctrl.Enable(not active)
             ctrl.Show(not active)
         if active:
-            self._voice_msg_btn.SetLabel("Stop and Send Recording")
+            self._sync_send_voice_button(recording=True)
             self._voice_msg_btn.Enable(True)
             self.Layout()
             self._voice_msg_btn.SetFocus()
         else:
-            self._voice_msg_btn.SetLabel("Voice Message")
+            self._sync_send_voice_button(recording=False)
             self._voice_msg_btn.Enable(True)
             self.Layout()
             if self._input_ctrl.IsShown():
@@ -4288,7 +4323,7 @@ class ConversationPanel(wx.Panel):
 
     def _reset_voice_button(self) -> None:
         if not self._audio_svc.is_recording:
-            self._voice_msg_btn.SetLabel("Voice Message")
+            self._sync_send_voice_button()
             self._voice_msg_btn.Enable(True)
 
     def _open_bot_buttons(self) -> None:
@@ -4329,6 +4364,7 @@ class ConversationPanel(wx.Panel):
         chat_id = self._chat_id
         self._cancel_reply()
         self._input_ctrl.Clear()
+        self._sync_send_voice_button()
         temp_id = 0
         if not when_online and not options.get("scheduling_state"):
             temp_id = self._append_optimistic_message(
@@ -4352,6 +4388,7 @@ class ConversationPanel(wx.Panel):
                 self._remove_optimistic_message(temp_id)
                 if thread == self._message_thread_id and not self._input_ctrl.GetValue():
                     self._input_ctrl.SetValue(text)
+                    self._sync_send_voice_button()
                 self._show_send_error(str(error))
             return
         if online:

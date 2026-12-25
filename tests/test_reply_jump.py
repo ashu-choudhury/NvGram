@@ -88,9 +88,6 @@ class _FakeChats:
     async def mark_all_as_read(self, *_a, **_k):
         return None
 
-    async def set_chat_draft(self, *_a, **_k):
-        return None
-
 
 def _panel(page: list[dict], anchor_id: int = 0):
     _app()
@@ -214,6 +211,44 @@ def test_a_reply_target_that_is_gone_says_so(monkeypatch) -> None:
         _click_reply_header(panel, 900, pending)
 
         assert any("no longer available" in text for text in spoken), spoken
+    finally:
+        frame.Destroy()
+        _pump()
+
+
+def test_a_missing_reply_target_with_unread_messages_still_says_so(monkeypatch) -> None:
+    page = [_message(i) for i in range(100, 121)]
+    frame, panel, msg_svc, pending = _panel(page)
+    try:
+        panel._client.chats[100]["unread_count"] = 5
+        panel._client.chats[100]["last_read_inbox_message_id"] = 110
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 121)])
+        _select(panel, 5)
+        spoken: list[str] = []
+        monkeypatch.setattr(
+            panel._bus, "publish_soon", lambda event: spoken.append(getattr(event, "text", ""))
+        )
+
+        _click_reply_header(panel, 900, pending)
+
+        assert any("no longer available" in text for text in spoken), spoken
+    finally:
+        frame.Destroy()
+        _pump()
+
+
+def test_jump_to_most_recent_outranks_remembered_anchor() -> None:
+    page = [_message(i) for i in range(100, 151)]
+    frame, panel, msg_svc, pending = _panel(page, anchor_id=120)
+    try:
+        panel._msg_list._model.set_messages([_message(i) for i in range(100, 130)])
+        _select(panel, 20)
+        panel._on_go_to_most_recent(None)
+        _run_pending(pending)
+        for _ in range(6):
+            _pump()
+
+        assert _selected_id(panel) == 150
     finally:
         frame.Destroy()
         _pump()

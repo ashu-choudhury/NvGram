@@ -137,8 +137,16 @@ def test_voice_recording_ui_hides_and_restores_composer_immediately() -> None:
     try:
         assert panel._input_ctrl.IsShown()
         assert panel._attach_btn.IsShown()
-        assert panel._more_btn.IsShown()
-        assert panel._send_btn.IsShown()
+        assert not hasattr(panel, "_more_btn")
+        assert not hasattr(panel, "_send_btn")
+        assert panel._voice_msg_btn.GetLabel() == "Voice Message"
+
+        # Typing switches the unified button to Send; clearing flips it back.
+        panel._input_ctrl.SetValue("hello")
+        wx.Yield()
+        assert panel._voice_msg_btn.GetLabel() == "Send"
+        panel._input_ctrl.SetValue("")
+        wx.Yield()
         assert panel._voice_msg_btn.GetLabel() == "Voice Message"
 
         # Start recording
@@ -146,20 +154,14 @@ def test_voice_recording_ui_hides_and_restores_composer_immediately() -> None:
         assert panel._audio_svc.is_recording
         assert not panel._input_ctrl.IsShown()
         assert not panel._attach_btn.IsShown()
-        assert not panel._more_btn.IsShown()
-        assert not panel._send_btn.IsShown()
         assert not panel._input_ctrl.IsEnabled()
         assert panel._voice_msg_btn.GetLabel() == "Stop and Send Recording"
 
         # Stop & send recording — UI restores IMMEDIATELY without waiting for async finish
-        panel._audio_svc.is_recording = False  # simulate stream closed by stop
-        # Toggle needs is_recording=True when invoked to stop:
         panel._audio_svc.is_recording = True
         panel._on_toggle_voice_record(None)
         assert panel._input_ctrl.IsShown()
         assert panel._attach_btn.IsShown()
-        assert panel._more_btn.IsShown()
-        assert panel._send_btn.IsShown()
         assert panel._input_ctrl.IsEnabled()
         assert panel._voice_msg_btn.GetLabel() == "Voice Message"
 

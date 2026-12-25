@@ -72,6 +72,7 @@ from nvgram.core.events import (
     CallStateChanged,
     ConnectionStateChanged,
     FileDownloadProgress,
+    MessageSendFailed,
     MessageSendSucceeded,
     NewMessageReceived,
     PlaybackStateChanged,
@@ -146,11 +147,13 @@ class AudioService:
         self._ring_offset: int = 0
         self._sounds_dir = Path(__file__).resolve().parent.parent / "assets" / "sounds"
         self._pcm_cache: dict[str, bytes] = {}
+        self._last_send_earcon_at: float = 0.0
 
         self._unsubs = [
             self._bus.subscribe(ConnectionStateChanged, self._on_connection_state, weak=False),
             self._bus.subscribe(NewMessageReceived, self._on_new_message, weak=False),
             self._bus.subscribe(MessageSendSucceeded, self._on_message_sent, weak=False),
+            self._bus.subscribe(MessageSendFailed, self._on_message_send_failed, weak=False),
             self._bus.subscribe(CallStateChanged, self._on_call_state, weak=False),
             self._bus.subscribe(FileDownloadProgress, self._on_file_progress, weak=False),
         ]
@@ -971,8 +974,11 @@ class AudioService:
     @staticmethod
     def _play_pcm_sync(pcm: bytes, sample_rate: int = 48000) -> None:
         try:
+            # Pad with brief trailing silence so PipeWire/PulseAudio drains short chimes
+            # before the stream closes.
+            tail = b"\x00\x00" * int(sample_rate * 0.08)
             with sd.RawOutputStream(samplerate=sample_rate, channels=1, dtype="int16") as st:
-                st.write(pcm)
+                st.write(pcm + tail)
         except Exception:
             logger.debug("Audio output unavailable for sound", exc_info=True)
 
@@ -1053,12 +1059,21 @@ class AudioService:
     async def _on_message_sent(self, _event: MessageSendSucceeded) -> None:
         self.play_earcon("send")
 
+    async def _on_message_send_failed(self, _event: MessageSendFailed) -> None:
+        self.play_earcon("send_fail")
+
     def play_earcon(self, kind: str) -> None:
         """Play a UI/action sound asset using the same PCM playback path as incoming sounds."""
         if not self.earcons_enabled:
             return
+        if kind == "send":
+            now = time.monotonic()
+            if now - self._last_send_earcon_at < 0.15:
+                return
+            self._last_send_earcon_at = now
         sound_files = {
             "send": "msg_send.mp3",
+            "send_fail": "msg_send_fail.mp3",
             "record_start": "record_start.mp3",
             "record_discard": "record_discard.mp3",
             "delete": "msg_delete.mp3",
@@ -1073,10 +1088,12 @@ class AudioService:
             ).start()
             return
         patterns = {
-            "send": ((523.25, 0.045), (783.99, 0.065)),
-            "record_start": ((659.25, 0.045), (880.0, 0.055)),
-            "record_discard": ((523.25, 0.045), (349.23, 0.065)),
-            "delete": ((392.0, 0.045), (261.63, 0.065)),
+            # Crisp double-tap chime ("tak-tak") so outgoing sends are clearly distinct.
+            "send": ((587.33, 0.045), (0.0, 0.025), (880.0, 0.075)),
+            "send_fail": ((349.23, 0.06), (0.0, 0.025), (261.63, 0.095)),
+            "record_start": ((659.25, 0.045), (0.0, 0.015), (880.0, 0.055)),
+            "record_discard": ((523.25, 0.045), (0.0, 0.015), (349.23, 0.065)),
+            "delete": ((392.0, 0.045), (0.0, 0.015), (261.63, 0.065)),
         }
         notes = patterns.get(kind)
         if not notes:
@@ -1104,7 +1121,7 @@ class AudioService:
     def _synthesize_notes_pcm(
         notes: tuple[tuple[float, float], ...],
         sample_rate: int = 48000,
-        amplitude: float = 0.22,
+        amplitude: float = 0.38,
     ) -> bytes:
         """Synthesize smooth int16 mono PCM without requiring NumPy."""
         import array
@@ -1112,6 +1129,9 @@ class AudioService:
         pcm = array.array("h")
         for freq_hz, duration_s in notes:
             n_samples = max(1, int(sample_rate * duration_s))
+            if freq_hz <= 0.0:
+                pcm.extend([0] * n_samples)
+                continue
             attack = min(n_samples, max(1, int(sample_rate * 0.006)))
             for i in range(n_samples):
                 t = i / sample_rate

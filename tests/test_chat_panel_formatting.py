@@ -306,3 +306,28 @@ def test_tab_enter_reply_jump_with_100_messages_and_unloaded_history() -> None:
         assert panel._msg_list.HasFocus()
     finally:
         frame.Destroy()
+
+
+def test_saved_messages_omits_sender_prefix_and_missing_self_uses_you() -> None:
+    app = wx.App.Get() or wx.App(False)
+    frame, panel = _make_panel(app)
+    try:
+        panel._client.options = {"my_id": 42}
+        panel._client.chats[42] = {
+            "id": 42,
+            "type": {"@type": "chatTypePrivate", "user_id": 42},
+            "last_read_outbox_message_id": 0,
+        }
+        panel._chat_id = 42
+        msg = {
+            "id": 50,
+            "is_outgoing": True,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 0},
+            "content": {"@type": "messageText", "text": {"text": "note to self"}},
+        }
+        assert panel._format_message(msg) == "note to self. Sent"
+
+        panel._chat_id = 100
+        assert panel._format_message(msg) == "You: note to self. Sent"
+    finally:
+        frame.Destroy()

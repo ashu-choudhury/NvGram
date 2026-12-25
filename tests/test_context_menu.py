@@ -143,19 +143,26 @@ def _mnemonic(label: str) -> str | None:
     return None
 
 
-def test_the_top_level_is_the_agreed_five_actions_and_two_doors(monkeypatch) -> None:
+def test_the_top_level_is_unigram_style_without_clutter(monkeypatch) -> None:
     frame, panel = _panel()
     try:
         items = _menus(panel, _message(), monkeypatch)
-        assert _texts(items) == [
+        texts = _texts(items)
+        assert texts == [
             "Reply",
             "Reply with Quote...",
+            "Pin",
             "Copy text",
+            "Copy link",
             "Forward...",
             "React",
-            "More actions",
+            "Select message",
             "Delete",
-        ], _texts(items)
+        ], texts
+        lowered = [t.lower() for t in _every_text(items)]
+        assert not any("more actions" in t for t in lowered)
+        assert not any("remind" in t for t in lowered)
+        assert not any("star" in t for t in lowered)
     finally:
         frame.Destroy()
         _pump()
@@ -188,13 +195,11 @@ def test_the_read_by_label_carries_the_count_once_known(monkeypatch) -> None:
     try:
         panel._viewer_counts[7] = 4
         items = _menus(panel, _message(can_get_viewers=True), monkeypatch)
-        more = next(item for item in items if item["text"] == "More actions")
-        assert any("Read by 4" in label for label in more["sub"]), more["sub"]
+        assert any("Read by 4" in item["text"] for item in items), _texts(items)
 
         panel._viewer_counts.clear()
         items = _menus(panel, _message(can_get_viewers=True), monkeypatch)
-        more = next(item for item in items if item["text"] == "More actions")
-        assert any("Read by..." in label for label in more["sub"]), more["sub"]
+        assert any("Read by..." in item["text"] for item in items), _texts(items)
     finally:
         frame.Destroy()
         _pump()

@@ -48,6 +48,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="2.1.1" date="2026-12-25">
+      <description>
+        <p>Unifies the Send and Voice Message composer button, consolidates Poll/Sticker/GIF/Schedule under Attach, simplifies the message context menu to Unigram style, omits sender prefixes in Saved Messages, adds spoken and double-tap chime send confirmations with send-fail earcons, and fixes reply-jump and newest-message scroll anchor bugs.</p>
+      </description>
+    </release>
     <release version="2.1.0" date="2026-12-22">
       <description>
         <p>Adds a plugin API and a plugin manager, so NvGram can be extended without patching it. Rebuilds the message list on TDLib's own local database: history loads from disk first and only reaches the network when the local answer is short, pages load by distance rather than row count, Home and End reach the real ends of a chat, and Page Up and Page Down move a hundred messages. Fixes a race that left sent messages stuck on Sending, a live message appearing twice, keyboard focus being lost when opening a read-only channel, and a rate limit being reported as a dead list. Adds a switch to turn the GTK accessibility patch off.</p>

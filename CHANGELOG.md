@@ -4,6 +4,24 @@ All notable changes to NvGram are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.1] - 2026-12-25
+
+### Changed
+
+- Unified the composer's Send and Voice Message actions into a single dynamic button (`Voice Message` when empty, `Send` when text is entered, `Stop and Send Recording` while recording).
+- Consolidated composer attachments (`Photo, Video, or File`, `Poll / Quiz`, `Sticker`, `GIF`, `Schedule / Send Silently`, and `View Scheduled Queue`) under the `Attach` menu and removed the separate `More` button.
+- Simplified the per-message context menu to a flat Unigram-style layout and removed `Remind me...`, `Toggle star`, `Delete local copy`, and the nested `More actions` submenu.
+- Updated `RELEASING.md` to document `uv.lock` and `CHANGELOG.md` as required release files.
+
+### Fixed
+
+- Jumping to a reply target or to the newest message now consistently outranks the saved scroll anchor, and missing reply targets still announce `"That message is no longer available."` when unread messages are present.
+- Saved Messages omits the redundant sender prefix, and outgoing messages with an unloaded user entry display `"You"` instead of `"User 0"`.
+- Added `ClientService.my_user_id` so Saved Messages detection works across the app.
+- Announced `"Message sent"` on confirmed sends, subscribed `AudioService` to `MessageSendFailed` with a `send_fail` earcon, made the `send` earcon a clearer double-tap chime, and padded earcon PCM with trailing silence so PipeWire/PulseAudio doesn't clip short chimes.
+- Fixed the recording button staying on `"Stop and Send Recording"` immediately after stopping a recording, and guarded the jump announcement timer against destroyed panels.
+- Updated `scripts/build-flatpak` to inject `.env` API keys into `finish-args` instead of looking for the removed `nvgram-env` module.
+
 ## [2.1.0] - 2026-12-22
 
 ### Added
@@ -42,4 +60,5 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Keyboard focus went nowhere when opening a read-only channel or a chat he is banned from.
 - Held-back messages no longer put anything on screen or into speech.
 
+[2.1.1]: https://github.com/ashu-choudhury/NvGram/releases/tag/v2.1.1
 [2.1.0]: https://github.com/ashu-choudhury/NvGram/releases/tag/v2.1.0
