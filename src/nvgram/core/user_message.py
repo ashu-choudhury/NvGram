@@ -18,6 +18,8 @@ RATE_LIMITED = "Telegram asked us to wait. Try again in a moment."
 NO_PERMISSION = "You do not have permission to do that here."
 GONE = "That is no longer available."
 NO_ANSWER = "Telegram did not answer. Check the connection and try again."
+MESSAGE_TOO_LONG = "This message is too long for Telegram (4,096 character limit). Shorten it or split it into smaller parts."
+CAPTION_TOO_LONG = "This caption is too long for Telegram. Shorten it and try again."
 GENERIC = "That did not work. Try again."
 
 
@@ -43,6 +45,10 @@ def plain(exc: object, *, fallback: str = GENERIC) -> str:
         return NO_PERMISSION
     if code == 404 or "not found" in low:
         return GONE
+    if "caption" in low and "too long" in low:
+        return CAPTION_TOO_LONG
+    if "message_too_long" in low or "message is too long" in low or "too long" in low:
+        return MESSAGE_TOO_LONG
     if "timeout" in low or "timed out" in low or "connection" in low or "network" in low:
         return NO_ANSWER
     return fallback

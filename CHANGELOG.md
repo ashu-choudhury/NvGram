@@ -4,6 +4,14 @@ All notable changes to NvGram are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.2] - 2026-12-25
+
+### Fixed
+
+- Automatically split text messages longer than Telegram's 4,096 UTF-16 code-unit limit at paragraph, line, or word boundaries (never splitting inside emoji surrogate pairs), attaching replies only to the first part.
+- Added clear plain-English messages for `MESSAGE_TOO_LONG` and caption-length errors instead of falling back to `"That did not work. Try again."`.
+- Passed the original exception object to `_show_send_error()` and logged each send failure once instead of twice.
+
 ## [2.1.1] - 2026-12-25
 
 ### Changed
@@ -60,5 +68,6 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Keyboard focus went nowhere when opening a read-only channel or a chat he is banned from.
 - Held-back messages no longer put anything on screen or into speech.
 
+[2.1.2]: https://github.com/ashu-choudhury/NvGram/releases/tag/v2.1.2
 [2.1.1]: https://github.com/ashu-choudhury/NvGram/releases/tag/v2.1.1
 [2.1.0]: https://github.com/ashu-choudhury/NvGram/releases/tag/v2.1.0

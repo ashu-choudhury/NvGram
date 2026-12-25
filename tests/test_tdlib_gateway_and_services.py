@@ -264,3 +264,24 @@ async def test_stop_finishes_without_leaving_tasks_behind() -> None:
         if task is not asyncio.current_task() and not task.done()
     ]
     assert lingering == [], f"stop() left tasks running: {lingering}"
+
+
+def test_split_telegram_message_respects_utf16_limit_and_boundaries() -> None:
+    from nvgram.services.message_service import split_telegram_message
+
+    assert split_telegram_message("") == []
+    assert split_telegram_message("hello") == ["hello"]
+
+    # Paragraph split under a small limit
+    text = ("Paragraph one. " * 20).strip() + "\n\n" + ("Paragraph two. " * 20).strip()
+    parts = split_telegram_message(text, max_units=320)
+    assert len(parts) == 2
+    assert all(len(p.encode("utf-16-le")) // 2 <= 320 for p in parts)
+    assert parts[0].startswith("Paragraph one.") and parts[1].startswith("Paragraph two.")
+
+    # Emoji (2 UTF-16 code units each) never splits mid-surrogate
+    emoji_text = "🎄" * 2500
+    emoji_parts = split_telegram_message(emoji_text, max_units=4096)
+    assert len(emoji_parts) == 2
+    assert all(len(p.encode("utf-16-le")) // 2 <= 4096 for p in emoji_parts)
+    assert "".join(emoji_parts) == emoji_text

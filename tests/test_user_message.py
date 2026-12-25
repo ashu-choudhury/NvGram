@@ -45,3 +45,9 @@ def test_the_raw_error_is_logged(caplog) -> None:
         user_message.plain(TDLibError(400, "Chat is too big"))
     assert any("Chat is too big" in record.getMessage() or "Chat is too big" in str(record.exc_info)
                for record in caplog.records)
+
+
+def test_message_too_long_and_caption_too_long_are_explained() -> None:
+    assert user_message.plain(TDLibError(400, "Message is too long")) == user_message.MESSAGE_TOO_LONG
+    assert user_message.plain("MESSAGE_TOO_LONG") == user_message.MESSAGE_TOO_LONG
+    assert user_message.plain(TDLibError(400, "Media caption is too long")) == user_message.CAPTION_TOO_LONG

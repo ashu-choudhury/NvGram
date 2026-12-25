@@ -56,6 +56,55 @@ SEARCH_TYPES = {
 }
 
 
+MAX_MESSAGE_UTF16_UNITS = 4096
+
+
+def _utf16_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def split_telegram_message(text: str, max_units: int = MAX_MESSAGE_UTF16_UNITS) -> list[str]:
+    """Split *text* into chunks that fit within Telegram's UTF-16 message limit."""
+    if not text or _utf16_len(text) <= max_units:
+        return [text] if text else []
+
+    chunks: list[str] = []
+    remaining = text
+    while remaining:
+        if _utf16_len(remaining) <= max_units:
+            tail = remaining.strip()
+            if tail:
+                chunks.append(tail)
+            break
+
+        # Find the longest prefix whose UTF-16 length stays within max_units.
+        units = 0
+        limit = 0
+        for idx, ch in enumerate(remaining):
+            ch_units = 2 if ord(ch) > 0xFFFF else 1
+            if units + ch_units > max_units:
+                break
+            units += ch_units
+            limit = idx + 1
+
+        # Prefer splitting at paragraph, line, or word boundaries.
+        window = remaining[:limit]
+        split_at = -1
+        for sep in ("\n\n", "\n", " "):
+            pos = window.rfind(sep)
+            if pos >= limit // 3:
+                split_at = pos
+                break
+        if split_at <= 0:
+            split_at = limit
+
+        part = remaining[:split_at].rstrip()
+        if part:
+            chunks.append(part)
+        remaining = remaining[split_at:].lstrip()
+    return chunks
+
+
 class MessageService:
     """Handles all message operations including attachments, threads, bots, polls, and search."""
 

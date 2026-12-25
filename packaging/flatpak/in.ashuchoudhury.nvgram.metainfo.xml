@@ -48,6 +48,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="2.1.2" date="2026-12-25">
+      <description>
+        <p>Automatically splits long text messages exceeding Telegram's 4,096 UTF-16 character limit at paragraph, line, or word boundaries, and maps MESSAGE_TOO_LONG and caption-length errors to clear plain-English explanations instead of a generic failure.</p>
+      </description>
+    </release>
     <release version="2.1.1" date="2026-12-25">
       <description>
         <p>Unifies the Send and Voice Message composer button, consolidates Poll/Sticker/GIF/Schedule under Attach, simplifies the message context menu to Unigram style, omits sender prefixes in Saved Messages, adds spoken and double-tap chime send confirmations with send-fail earcons, and fixes reply-jump and newest-message scroll anchor bugs.</p>

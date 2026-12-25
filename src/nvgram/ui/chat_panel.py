@@ -55,7 +55,7 @@ from nvgram.media.call_service import CallService
 from nvgram.services.chat_service import ChatService
 from nvgram.services.client_service import ClientService, format_user_status
 from nvgram.services.link_service import is_telegram_url
-from nvgram.services.message_service import MessageService
+from nvgram.services.message_service import MessageService, split_telegram_message
 from nvgram.services.secret_chat_service import SecretChatService
 from nvgram.ui.bot_keyboard_dialog import BotKeyboardDialog
 from nvgram.ui.forward_dialog import ForwardDialog, ForwardTarget
@@ -4389,14 +4389,14 @@ class ConversationPanel(wx.Panel):
                 if thread == self._message_thread_id and not self._input_ctrl.GetValue():
                     self._input_ctrl.SetValue(text)
                     self._sync_send_voice_button()
-                self._show_send_error(str(error))
+                self._show_send_error(error)
             return
         if online:
             self._bus.publish_soon(SpeechAnnounceRequested("Scheduled for next online.", True))
             return
         self._replace_optimistic(temp_id, future.result())
 
-    def _show_send_error(self, text: str) -> None:
+    def _show_send_error(self, error: object) -> None:
         """Report a failed send in the header, never in a modal dialog.
 
         A modal box on a failed send took keyboard focus in the middle of
@@ -4404,10 +4404,11 @@ class ConversationPanel(wx.Panel):
         the line, and the typing indicator may replace it, exactly as the
         rate-limit notice already behaves.
         """
-        self._active_action = f"Message not sent: {plain(text)}"
+        reason = plain(error)
+        self._active_action = f"Message not sent: {reason}"
         self._update_header()
         self._run_async(
-            self._bus.publish(SpeechAnnounceRequested(f"Message not sent. {plain(text)}", True))
+            self._bus.publish(SpeechAnnounceRequested(f"Message not sent. {reason}", True))
         )
 
     async def _send_text_async(
@@ -4419,27 +4420,37 @@ class ConversationPanel(wx.Panel):
         thread_id: int,
         when_online: bool = False,
         **options,
-    ) -> None:
-        send_text = text
-        entities: list[dict[str, Any]] | None = None
-        if any(tok in text for tok in ("**", "__", "`", "||", "~~", "[")):
-            try:
-                parsed = await self._msg_svc.parse_markdown_entities(text)
-                if parsed.get("text"):
-                    send_text = str(parsed["text"])
-                    entities = list(parsed.get("entities", ()))
-            except Exception:
-                pass
-        return await self._msg_svc.send_text(
-            chat_id,
-            send_text,
-            reply_to_message_id=reply_id,
-            reply_quote_text=reply_quote,
-            message_thread_id=thread_id,
-            entities=entities,
-            when_online=when_online,
-            **options,
-        )
+    ) -> Any:
+        parts = split_telegram_message(text)
+        if not parts:
+            parts = [text]
+        first_result: Any = None
+        for idx, part in enumerate(parts):
+            send_text = part
+            entities: list[dict[str, Any]] | None = None
+            if any(tok in part for tok in ("**", "__", "`", "||", "~~", "[")):
+                try:
+                    parsed = await self._msg_svc.parse_markdown_entities(part)
+                    if parsed.get("text"):
+                        send_text = str(parsed["text"])
+                        entities = list(parsed.get("entities", ()))
+                except Exception:
+                    pass
+            # After markdown stripping, a single part should normally fit; if it
+            # still exceeds Telegram's limit, let TDLib report MESSAGE_TOO_LONG clearly.
+            result = await self._msg_svc.send_text(
+                chat_id,
+                send_text,
+                reply_to_message_id=reply_id if idx == 0 else 0,
+                reply_quote_text=reply_quote if idx == 0 else "",
+                message_thread_id=thread_id,
+                entities=entities,
+                when_online=when_online,
+                **options,
+            )
+            if idx == 0:
+                first_result = result
+        return first_result
 
     def _on_open_profile(self, _event: wx.CommandEvent) -> None:
         if self._chat_id is None:
