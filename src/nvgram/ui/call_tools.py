@@ -29,13 +29,13 @@ class CallAudioDialog(wx.Dialog):
             choice.Enable(available)
             root.Add(choice, 0, wx.EXPAND | wx.ALL, 10)
             self.choices.append(choice)
-        self.stats = wx.TextCtrl(
+        root.Add(wx.StaticText(self, label="Current call diagnostics:"), 0, wx.LEFT | wx.TOP, 10)
+        self.stats = wx.ListBox(
             self,
-            style=wx.TE_MULTILINE | wx.TE_READONLY,
-            size=(460, 110),
+            size=(460, 120),
             name="Current call diagnostics",
         )
-        self.stats.ChangeValue(calls.diagnostics())
+        self._set_stats_text(calls.diagnostics())
         root.Add(self.stats, 1, wx.ALL | wx.EXPAND, 10)
         refresh = wx.Button(self, label="Read current diagnostics")
         refresh.Bind(wx.EVT_BUTTON, self._refresh)
@@ -44,9 +44,15 @@ class CallAudioDialog(wx.Dialog):
         self.Bind(wx.EVT_BUTTON, self._save, id=wx.ID_OK)
         self.SetSizerAndFit(root)
 
+    def _set_stats_text(self, text: str) -> None:
+        lines = [line for line in (text or "").splitlines() if line.strip()] or ["No active diagnostics."]
+        self.stats.Set(lines)
+        if lines:
+            self.stats.SetSelection(0)
+
     def _refresh(self, event):
         text = self.calls.diagnostics()
-        self.stats.ChangeValue(text)
+        self._set_stats_text(text)
         self.bus.publish_soon(SpeechAnnounceRequested(text, True))
 
     def _save(self, event):

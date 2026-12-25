@@ -44,7 +44,10 @@ _TG_URL_RE = re.compile(
 
 def is_telegram_url(url: str) -> bool:
     """Return True if *url* is a Telegram web link (t.me/...) or tg:// URI."""
-    return bool(_TG_URL_RE.match(url.strip()))
+    cleaned = url.strip()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        return False
+    return bool(_TG_URL_RE.match(cleaned))
 
 
 @dataclass(slots=True, frozen=True)

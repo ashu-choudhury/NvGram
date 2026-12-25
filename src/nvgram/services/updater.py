@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 import shutil
+import stat
 from tempfile import TemporaryDirectory
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
@@ -60,6 +61,8 @@ def select_release(releases, current=__version__) -> Release | None:
 
 
 def fetch(url, limit):
+    if not isinstance(url, str) or not url.startswith("https://"):
+        raise ValueError("Update requires HTTPS.")
     with urlopen(
         Request(url, headers={"User-Agent": "NVGram-Integrated/" + __version__}), timeout=20
     ) as response:
@@ -84,24 +87,44 @@ def stage(release: Release, root: Path) -> None:
     if hashlib.sha256(data).hexdigest() != release.digest:
         raise ValueError("Update checksum mismatch.")
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+    max_expanded = MAX_SIZE * 3
     with TemporaryDirectory(dir=root) as work:
         work = Path(work)
         wheel = work / "release.whl"
         wheel.write_bytes(data)
         package = work / "app"
+        package.mkdir(parents=True, exist_ok=True)
+        package_root = package.resolve()
         with ZipFile(wheel) as archive:
-            if sum(m.file_size for m in archive.infolist()) > MAX_SIZE * 3:
+            if sum(m.file_size for m in archive.infolist()) > max_expanded:
                 raise ValueError("Update expands beyond the size limit.")
+            written_total = 0
             for member in archive.infolist():
-                path = Path(member.filename)
-                if path.is_absolute() or ".." in path.parts:
+                normalized = member.filename.replace("\\", "/")
+                path = Path(normalized)
+                if path.is_absolute() or ".." in path.parts or (len(path.parts) > 0 and ":" in path.parts[0]):
                     raise ValueError("Unsafe archive path.")
-                if not member.filename.startswith("nvgram/") or member.is_dir():
+                if stat.S_ISLNK(member.external_attr >> 16):
+                    raise ValueError("Archive symlinks are not allowed.")
+                if not normalized.startswith("nvgram/") or member.is_dir():
                     continue
-                destination = package / path
+                destination = (package_root / path).resolve()
+                if package_root not in destination.parents:
+                    raise ValueError("Unsafe archive path.")
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(member) as source, destination.open("xb") as out:
-                    shutil.copyfileobj(source, out)
+                    while True:
+                        chunk = source.read(65536)
+                        if not chunk:
+                            break
+                        written_total += len(chunk)
+                        if written_total > max_expanded:
+                            raise ValueError("Update expands beyond the size limit.")
+                        out.write(chunk)
         init = package / "nvgram/__init__.py"
         if (
             f'__version__ = "{release.version}"' not in init.read_text()

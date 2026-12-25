@@ -38,11 +38,13 @@ class TopicsDialog(wx.Dialog):
         open_btn = wx.Button(self, label="Open Topic")
         open_btn.SetDefault()
         new_btn = wx.Button(self, label="New Topic...")
+        pin_btn = wx.Button(self, label="Pin / Unpin")
         close_topic_btn = wx.Button(self, label="Close / Reopen")
         del_btn = wx.Button(self, label="Delete")
         close_btn = wx.Button(self, wx.ID_CLOSE, "&Close")
+        self.SetEscapeId(wx.ID_CLOSE)
 
-        for b in (open_btn, new_btn, close_topic_btn, del_btn):
+        for b in (open_btn, new_btn, pin_btn, close_topic_btn, del_btn):
             row.Add(b, 0, wx.RIGHT, 6)
         row.AddStretchSpacer()
         row.Add(close_btn, 0)
@@ -50,8 +52,10 @@ class TopicsDialog(wx.Dialog):
         self.SetSizer(root)
 
         self._list.Bind(wx.EVT_LISTBOX_DCLICK, lambda _e: self._open_selected())
+        self._list.Bind(wx.EVT_KEY_DOWN, self._on_list_key)
         open_btn.Bind(wx.EVT_BUTTON, lambda _e: self._open_selected())
         new_btn.Bind(wx.EVT_BUTTON, self._on_new)
+        pin_btn.Bind(wx.EVT_BUTTON, self._on_toggle_pinned)
         close_topic_btn.Bind(wx.EVT_BUTTON, self._on_toggle_closed)
         del_btn.Bind(wx.EVT_BUTTON, self._on_delete)
         close_btn.Bind(wx.EVT_BUTTON, lambda _e: self.Close())
@@ -66,7 +70,15 @@ class TopicsDialog(wx.Dialog):
         except Exception:
             pass
 
+    def _on_list_key(self, event: wx.KeyEvent) -> None:
+        if event.GetKeyCode() in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+            self._open_selected()
+            return
+        event.Skip()
+
     def _apply(self, topics: list[dict[str, Any]]) -> None:
+        if not self or self.IsBeingDeleted():
+            return
         self._topics = topics
         self._list.Clear()
         for t in topics:
@@ -121,12 +133,30 @@ class TopicsDialog(wx.Dialog):
         await self._chat_svc.close_forum_topic(self._chat_id, tid, closed)
         await self._load()
 
+    def _on_toggle_pinned(self, _event: wx.CommandEvent) -> None:
+        t = self._selected_topic()
+        if t is None:
+            return
+        tid = int((t.get("info") or {}).get("message_thread_id", 0))
+        pinned = bool(t.get("is_pinned", False))
+        if tid:
+            self._run_async(self._toggle_pin_and_reload(tid, not pinned))
+
+    async def _toggle_pin_and_reload(self, tid: int, pinned: bool) -> None:
+        try:
+            await self._chat_svc.toggle_forum_topic_pinned(self._chat_id, tid, pinned)
+            await self._load()
+        except Exception:
+            pass
+
     def _on_delete(self, _event: wx.CommandEvent) -> None:
         t = self._selected_topic()
         if t is None:
             return
-        tid = int(t.get("info", {}).get("message_thread_id", 0))
-        if tid:
+        info = t.get("info") or {}
+        tid = int(info.get("message_thread_id", 0))
+        name = str(info.get("name", "this topic"))
+        if tid and wx.MessageBox(f"Delete topic '{name}'?", "Delete Topic", wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING, self) == wx.YES:
             self._run_async(self._del_and_reload(tid))
 
     async def _del_and_reload(self, tid: int) -> None:

@@ -39,6 +39,7 @@ class GifDialog(wx.Dialog):
         send_btn = wx.Button(self, wx.ID_OK, "&Send")
         send_btn.SetDefault()
         close_btn = wx.Button(self, wx.ID_CLOSE, "&Close")
+        self.SetEscapeId(wx.ID_CLOSE)
         btn_row.AddStretchSpacer()
         btn_row.Add(send_btn, 0, wx.RIGHT, 8)
         btn_row.Add(close_btn, 0)

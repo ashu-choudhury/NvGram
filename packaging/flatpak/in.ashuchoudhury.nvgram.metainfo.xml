@@ -48,6 +48,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="2.2.0" date="2026-12-25">
+      <description>
+        <p>Aligns NvGram with Unigram UI patterns: adds inline @mention, /command, and inline bot autocomplete; reorganizes the chat header with More Options and a live Pinned Messages bar; adds a 4-tab Group/Channel Editor (Info, Invite Links, Permissions with Slow Mode, Actions) gated on admin rights; rebuilds Settings as a keyboard-navigable Category List; removes all read-only text boxes and Go search buttons in favor of debounced live search; fixes UI lag, popup menu arrow navigation on wxGTK3, exact Copy Invite Link / Copy username context menus, and recursive long-message splitting; and includes security and stability hardening.</p>
+      </description>
+    </release>
     <release version="2.1.2" date="2026-12-25">
       <description>
         <p>Automatically splits long text messages exceeding Telegram's 4,096 UTF-16 character limit at paragraph, line, or word boundaries, and maps MESSAGE_TOO_LONG and caption-length errors to clear plain-English explanations instead of a generic failure.</p>

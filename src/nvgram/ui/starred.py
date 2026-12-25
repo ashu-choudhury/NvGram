@@ -18,9 +18,12 @@ class StarredDialog(wx.Dialog):
             title = parent._client.chats.get(cid, {}).get("title") or f"Chat {cid}"
             self.list.Append(f"{title} — Message {mid}")
         root.Add(self.list, 1, wx.ALL | wx.EXPAND, 8)
-        self.preview = wx.TextCtrl(
-            self, style=wx.TE_READONLY | wx.TE_MULTILINE, name="Selected message", size=(-1, 100)
+        root.Add(wx.StaticText(self, label="Selected message preview:"), 0, wx.LEFT | wx.RIGHT, 8)
+        self.preview = wx.ListBox(
+            self, name="Selected message", size=(-1, 110)
         )
+        self._preview_text = ""
+        self.preview.Bind(wx.EVT_KEY_DOWN, self._on_preview_key)
         root.Add(self.preview, 0, wx.ALL | wx.EXPAND, 8)
         buttons = wx.BoxSizer(wx.HORIZONTAL)
         self.open_button = wx.Button(self, label="Open message")
@@ -41,14 +44,31 @@ class StarredDialog(wx.Dialog):
         index = self.list.GetSelection()
         return self.rows[index] if 0 <= index < len(self.rows) else None
 
+    def _set_preview_text(self, text: str) -> None:
+        self._preview_text = text or ""
+        lines = [line for line in self._preview_text.splitlines() if line.strip()] or [self._preview_text.strip() or "(Empty message)"]
+        self.preview.Set(lines)
+        if lines:
+            self.preview.SetSelection(0)
+
+    def _on_preview_key(self, event: wx.KeyEvent) -> None:
+        if event.ControlDown() and event.GetKeyCode() == ord("C") and self._preview_text:
+            if wx.TheClipboard.Open():
+                try:
+                    wx.TheClipboard.SetData(wx.TextDataObject(self._preview_text))
+                finally:
+                    wx.TheClipboard.Close()
+            return
+        event.Skip()
+
     def select(self, event=None):
         target = self.current()
         self.open_button.Disable()
         self.remove.Enable(bool(target))
         if not target:
-            self.preview.ChangeValue("No starred messages. Use Ctrl+Shift+B on a message.")
+            self._set_preview_text("No starred messages. Use Ctrl+Shift+B on a message.")
             return
-        self.preview.ChangeValue("Loading message…")
+        self._set_preview_text("Loading message…")
         future = self.main._run_async(self.main._msg_svc.get_message(*target))
         future.add_done_callback(lambda f: wx.CallAfter(self.loaded, target, f))
 
@@ -58,9 +78,9 @@ class StarredDialog(wx.Dialog):
         try:
             msg = future.result()
         except Exception:
-            self.preview.ChangeValue("Message unavailable. You can remove this star.")
+            self._set_preview_text("Message unavailable. You can remove this star.")
             return
-        self.preview.ChangeValue(format_message_body(msg))
+        self._set_preview_text(format_message_body(msg))
         self.open_button.Enable()
 
     def open(self, event):

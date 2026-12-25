@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlsplit
 
 import wx
 
@@ -51,6 +52,8 @@ class BotKeyboardDialog(wx.Dialog):
                 label = f"{text} (Link: {btn['type'].get('url', '')})"
             elif btype == "inlineKeyboardButtonTypeSwitchInline":
                 label = f"{text} (Inline query)"
+            elif btype == "inlineKeyboardButtonTypeCopyText":
+                label = f"{text} (Copy text)"
             else:
                 label = text
             self._list.Append(label)
@@ -63,6 +66,7 @@ class BotKeyboardDialog(wx.Dialog):
         act_btn = wx.Button(self, label="Activate")
         act_btn.SetDefault()
         close_btn = wx.Button(self, wx.ID_CLOSE, "&Close")
+        self.SetEscapeId(wx.ID_CLOSE)
         btn_row.Add(act_btn, 0, wx.RIGHT, 8)
         btn_row.AddStretchSpacer()
         btn_row.Add(close_btn, 0)
@@ -86,12 +90,24 @@ class BotKeyboardDialog(wx.Dialog):
             self._run_async(self._send_callback(data_b64))
             self.Close()
         elif tname == "inlineKeyboardButtonTypeUrl":
-            url = str(btype.get("url", ""))
+            url = str(btype.get("url", "")).strip()
             if url:
-                if is_telegram_url(url):
-                    self._bus.publish_soon(OpenUrlRequested(url))
-                else:
-                    wx.LaunchDefaultBrowser(url)
+                try:
+                    parts = urlsplit(url)
+                    if any(ord(ch) < 32 or ord(ch) == 127 for ch in url) or parts.username is not None:
+                        raise ValueError("Unsafe URL")
+                    if is_telegram_url(url):
+                        self._bus.publish_soon(OpenUrlRequested(url))
+                    elif parts.scheme in ("http", "https") and parts.hostname:
+                        wx.LaunchDefaultBrowser(url)
+                    elif parts.scheme == "mailto" and parts.path:
+                        wx.LaunchDefaultApplication(url)
+                    else:
+                        raise ValueError("Unsupported scheme")
+                except (ValueError, OSError, RuntimeError):
+                    self._bus.publish_soon(
+                        SpeechAnnounceRequested("Blocked unsafe or unsupported link.", True)
+                    )
             self.Close()
         elif tname == "inlineKeyboardButtonTypeSwitchInline":
             query = str(btype.get("query", ""))
@@ -101,8 +117,10 @@ class BotKeyboardDialog(wx.Dialog):
         elif tname == "inlineKeyboardButtonTypeCopyText":
             copy_txt = str(btype.get("text", ""))
             if copy_txt and wx.TheClipboard.Open():
-                wx.TheClipboard.SetData(wx.TextDataObject(copy_txt))
-                wx.TheClipboard.Close()
+                try:
+                    wx.TheClipboard.SetData(wx.TextDataObject(copy_txt))
+                finally:
+                    wx.TheClipboard.Close()
                 self._run_async(self._bus.publish(SpeechAnnounceRequested("Copied", False)))
             self.Close()
         else:
@@ -118,7 +136,15 @@ class BotKeyboardDialog(wx.Dialog):
                 self._chat_id, self._message_id, data_b64
             )
             text = str(res.get("text", "")).strip()
-            if text:
+            url = str(res.get("url", "")).strip()
+            if res.get("show_alert") and text:
+                wx.CallAfter(
+                    lambda: wx.MessageBox(text, "Bot Alert", wx.OK, self if self else None)
+                )
+            elif text:
                 await self._bus.publish(SpeechAnnounceRequested(text, True))
+            if url:
+                if is_telegram_url(url):
+                    self._bus.publish_soon(OpenUrlRequested(url))
         except Exception as err:
             await self._bus.publish(SpeechAnnounceRequested(f"Bot error. {plain(err)}", True))

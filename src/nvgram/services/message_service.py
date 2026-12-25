@@ -57,14 +57,25 @@ SEARCH_TYPES = {
 
 
 MAX_MESSAGE_UTF16_UNITS = 4096
+SAFE_MESSAGE_UTF16_UNITS = 4000
 
 
 def _utf16_len(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
-def split_telegram_message(text: str, max_units: int = MAX_MESSAGE_UTF16_UNITS) -> list[str]:
+def normalize_message_newlines(text: str) -> str:
+    """Normalize CRLF/CR line endings so splitting and TDLib lengths match."""
+    if "\r" in text:
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+    return text
+
+
+def split_telegram_message(text: str, max_units: int = SAFE_MESSAGE_UTF16_UNITS) -> list[str]:
     """Split *text* into chunks that fit within Telegram's UTF-16 message limit."""
+    text = normalize_message_newlines(text)
+    if max_units < 1:
+        max_units = SAFE_MESSAGE_UTF16_UNITS
     if not text or _utf16_len(text) <= max_units:
         return [text] if text else []
 
@@ -87,13 +98,17 @@ def split_telegram_message(text: str, max_units: int = MAX_MESSAGE_UTF16_UNITS) 
             units += ch_units
             limit = idx + 1
 
-        # Prefer splitting at paragraph, line, or word boundaries.
+        if limit <= 0:
+            # Ensure forward progress even for pathological max_units == 1 + astral char.
+            limit = 1
+
+        # Prefer splitting at paragraph, line, sentence, or word boundaries.
         window = remaining[:limit]
         split_at = -1
-        for sep in ("\n\n", "\n", " "):
+        for sep in ("\n\n", "\n", ". ", " "):
             pos = window.rfind(sep)
             if pos >= limit // 3:
-                split_at = pos
+                split_at = pos + (1 if sep == ". " else 0)
                 break
         if split_at <= 0:
             split_at = limit

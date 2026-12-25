@@ -20,9 +20,11 @@ class CreatePollDialog(wx.Dialog):
         chat_id: int,
         msg_svc: MessageService,
         run_async: Callable[[Any], None],
+        message_thread_id: int = 0,
     ) -> None:
         super().__init__(parent, title="Create Poll", size=(460, 440))
         self._chat_id = chat_id
+        self._message_thread_id = message_thread_id
         self._msg_svc = msg_svc
         self._run_async = run_async
 
@@ -61,8 +63,17 @@ class CreatePollDialog(wx.Dialog):
             root.Add(btns, 0, wx.ALL | wx.EXPAND, 8)
         self.SetSizer(root)
 
+        self._quiz_cb.Bind(wx.EVT_CHECKBOX, self._sync_quiz_controls)
+        self._sync_quiz_controls(None)
         self.Bind(wx.EVT_BUTTON, self._on_ok, id=wx.ID_OK)
         self._question.SetFocus()
+
+    def _sync_quiz_controls(self, _event: wx.CommandEvent | None) -> None:
+        is_quiz = self._quiz_cb.GetValue()
+        self._correct_spin.Enable(is_quiz)
+        self._multi_cb.Enable(not is_quiz)
+        if is_quiz:
+            self._multi_cb.SetValue(False)
 
     def _on_ok(self, _event: wx.CommandEvent) -> None:
         q = self._question.GetValue().strip()
@@ -83,17 +94,21 @@ class CreatePollDialog(wx.Dialog):
                 is_anonymous=self._anon_cb.GetValue(),
                 allows_multiple_answers=self._multi_cb.GetValue() and correct_id is None,
                 correct_option_id=correct_id,
+                message_thread_id=self._message_thread_id,
             )
         )
+        parent = self.GetParent()
         if future is not None:
-            future.add_done_callback(lambda f: wx.CallAfter(self._on_send_done, f))
+            future.add_done_callback(lambda f: wx.CallAfter(self._on_send_done, f, parent))
         self.EndModal(wx.ID_OK)
 
-    def _on_send_done(self, future: Any) -> None:
+    @staticmethod
+    def _on_send_done(future: Any, parent: wx.Window | None) -> None:
         if future.cancelled():
             return
         if exc := future.exception():
-            wx.MessageBox(f"Could not create poll. {plain(exc)}", "Poll", wx.OK | wx.ICON_ERROR, self.GetParent())
+            target = parent if parent is not None and bool(parent) else None
+            wx.MessageBox(f"Could not create poll. {plain(exc)}", "Poll", wx.OK | wx.ICON_ERROR, target)
 
 
 class ViewPollDialog(wx.Dialog):
@@ -158,11 +173,26 @@ class ViewPollDialog(wx.Dialog):
         root.Add(row, 0, wx.ALL | wx.EXPAND, 10)
         self.SetSizer(root)
 
+        self._allows_multiple = bool(
+            (poll.get("type") or {}).get("allow_multiple_answers", False)
+            or poll.get("allows_multiple_answers", False)
+        )
+        self._list.Bind(wx.EVT_CHECKLISTBOX, self._on_check_option)
         vote_btn.Bind(wx.EVT_BUTTON, self._on_vote)
         retract_btn.Bind(wx.EVT_BUTTON, self._on_retract)
         stop_btn.Bind(wx.EVT_BUTTON, self._on_stop)
         close_btn.Bind(wx.EVT_BUTTON, lambda _e: self.Close())
+        self.SetEscapeId(wx.ID_CLOSE)
         self._list.SetFocus()
+
+    def _on_check_option(self, event: wx.CommandEvent) -> None:
+        if self._allows_multiple:
+            return
+        idx = event.GetInt()
+        if self._list.IsChecked(idx):
+            for i in range(self._list.GetCount()):
+                if i != idx and self._list.IsChecked(i):
+                    self._list.Check(i, False)
 
     def _on_vote(self, _event: wx.CommandEvent) -> None:
         chosen = [i for i in range(self._list.GetCount()) if self._list.IsChecked(i)]

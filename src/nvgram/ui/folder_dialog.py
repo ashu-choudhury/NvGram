@@ -44,6 +44,7 @@ class FolderManagerDialog(wx.Dialog):
         new_btn = wx.Button(self, label="New Folder...")
         del_btn = wx.Button(self, label="Delete Selected")
         close_btn = wx.Button(self, wx.ID_CLOSE, "&Close")
+        self.SetEscapeId(wx.ID_CLOSE)
         row.Add(new_btn, 0, wx.RIGHT, 8)
         row.Add(del_btn, 0)
         row.AddStretchSpacer()
@@ -112,24 +113,48 @@ class FolderManagerDialog(wx.Dialog):
         dlg.Destroy()
 
     async def _create_and_refresh(self, title: str, **flags: bool) -> None:
-        await self._chat_svc.create_chat_folder(title, [], **flags)
-        folders = await self._chat_svc.get_chat_folders()
-        self._client.chat_folders = folders
-        wx.CallAfter(self._apply_folders, folders)
+        try:
+            await self._chat_svc.create_chat_folder(title, [], **flags)
+            folders = await self._chat_svc.get_chat_folders()
+            self._client.chat_folders = folders
+            wx.CallAfter(self._apply_folders, folders)
+        except Exception as exc:
+            wx.CallAfter(self._show_error, f"Could not create folder: {exc}")
+
+    def _show_error(self, message: str) -> None:
+        if self and not self.IsBeingDeleted():
+            wx.MessageBox(message, "Chat Folders", wx.OK | wx.ICON_ERROR, self)
 
     def _apply_folders(self, folders: list[dict[str, Any]]) -> None:
+        if not self or self.IsBeingDeleted():
+            return
         self._folders = folders
         self._refresh_list()
 
     def _on_delete(self, _event: wx.CommandEvent) -> None:
         idx = self._list.GetSelection()
         if 0 <= idx < len(self._folders):
-            fid = int(self._folders[idx].get("id", 0))
+            folder = self._folders[idx]
+            fid = int(folder.get("id", 0))
             if fid:
+                name = extract_folder_title(folder)
+                if (
+                    wx.MessageBox(
+                        f"Delete folder '{name}'?",
+                        "Delete Folder",
+                        wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION,
+                        self,
+                    )
+                    != wx.YES
+                ):
+                    return
                 self._run_async(self._delete_and_refresh(fid))
 
     async def _delete_and_refresh(self, folder_id: int) -> None:
-        await self._chat_svc.delete_chat_folder(folder_id)
-        self._folders = [f for f in self._folders if int(f.get("id", 0)) != folder_id]
-        self._client.chat_folders = list(self._folders)
-        wx.CallAfter(self._refresh_list)
+        try:
+            await self._chat_svc.delete_chat_folder(folder_id)
+            self._folders = [f for f in self._folders if int(f.get("id", 0)) != folder_id]
+            self._client.chat_folders = list(self._folders)
+            wx.CallAfter(self._apply_folders, list(self._folders))
+        except Exception as exc:
+            wx.CallAfter(self._show_error, f"Could not delete folder: {exc}")

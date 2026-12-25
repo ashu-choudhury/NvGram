@@ -46,6 +46,7 @@ from nvgram.ui.call_tools import CallAudioDialog, CallHistory
 from nvgram.ui.chat_panel import ConversationPanel
 from nvgram.ui.contacts_dialog import ContactsDialog
 from nvgram.ui.folder_dialog import FolderManagerDialog, extract_folder_title
+from nvgram.ui.menu_utils import popup_menu_at
 from nvgram.ui.media_bar import GlobalMediaBar
 from nvgram.ui.message_formatting import format_chat_last_message
 from nvgram.ui.settings_dialog import SettingsDialog
@@ -548,6 +549,14 @@ class MainFrame(wx.Frame):
             self._conv_panel._on_toggle_voice_record(None)
             return
         if event.GetModifiers() == wx.MOD_CONTROL and code in (ord("K"), ord("F")):
+            # Preserve Ctrl+K inside the message composer for Markdown link insertion.
+            if (
+                code == ord("K")
+                and self._conv_panel.IsShown()
+                and wx.Window.FindFocus() is self._conv_panel._input_ctrl
+            ):
+                event.Skip()
+                return
             # Search is reachable from a conversation too: a keyboard-only user
             # should not have to back out to the chat list first.
             if not self._chats_panel.IsShown():
@@ -616,6 +625,12 @@ class MainFrame(wx.Frame):
             self._refresh_timer.Stop()
         if self._search_timer is not None and self._search_timer.IsRunning():
             self._search_timer.Stop()
+        if hasattr(self, "_conv_panel") and self._conv_panel is not None:
+            self._conv_panel.close_current_chat()
+            for unsub in getattr(self._conv_panel, "_unsubs", ()):
+                unsub()
+            if hasattr(self._conv_panel, "_unsubs"):
+                self._conv_panel._unsubs.clear()
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
@@ -666,7 +681,10 @@ class MainFrame(wx.Frame):
                 choices.append(("chatListFolder", fid, False))
         self._folder_choices = choices
         counts = self._client.unread_by_folder()
-        labels = [f"{label} ({counts.get((kind,fid),0)} unread)" for label,(kind,fid,_) in zip(labels,choices)]
+        labels = [
+            f"{label} ({n} unread)" if (n := counts.get((kind, fid), 0)) > 0 else label
+            for label, (kind, fid, _) in zip(labels, choices)
+        ]
         if self._folder_choice.GetStrings() != labels:
             self._folder_choice.SetItems(labels)
         sel = 0
@@ -714,18 +732,26 @@ class MainFrame(wx.Frame):
             found: list[tuple[int, str]] = []
             try:
                 res = await self._chat_svc.search_contacts(query.lstrip("@"), limit=20)
-                for uid in res:
-                    u = self._client.users.get(uid, {})
+                for u in res:
+                    if not isinstance(u, dict):
+                        continue
+                    uid = int(u.get("id", 0) or 0)
+                    if not uid:
+                        continue
                     name = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip() or f"User {uid}"
-                    found.append((int(uid), name))
+                    found.append((uid, name))
             except Exception:
                 pass
             try:
                 chats = await self._chat_svc.search_public_chats(query.lstrip("@"))
-                for cid in chats:
-                    c = self._client.chats.get(cid, {})
-                    if c.get("type", {}).get("@type") == "chatTypePrivate":
-                        uid = int(c["type"]["user_id"])
+                for c in chats:
+                    if not isinstance(c, dict):
+                        continue
+                    ctype = c.get("type") or {}
+                    if ctype.get("@type") == "chatTypePrivate":
+                        uid = int(ctype.get("user_id", 0) or 0)
+                        if not uid:
+                            continue
                         u = self._client.users.get(uid, {})
                         name = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip() or c.get("title", f"User {uid}")
                         uname = (u.get("usernames") or {}).get("active_usernames") or []
@@ -758,7 +784,14 @@ class MainFrame(wx.Frame):
                     break
             return
         self._dialing = True
-        future = self._run_async(self._call_svc.start_call(int(target_uid)))
+        try:
+            future = self._run_async(self._call_svc.start_call(int(target_uid)))
+        except Exception:
+            self._dialing = False
+            raise
+        if future is None:
+            self._dialing = False
+            return
         future.add_done_callback(lambda f: wx.CallAfter(self._on_voice_chat_ready, chat_id, None, f))
 
     def _on_voice_chat_ready(self, _chat_id: int, _group_call_id: int | None, fut: Any) -> None:
@@ -1294,6 +1327,7 @@ class MainFrame(wx.Frame):
                 self._secret_svc,
                 self._run_async,
                 on_open_chat=self.open_chat_by_id,
+                on_jump_to_message=lambda c, m: self.open_chat_by_id(c, message_id=m),
             )
             dlg.ShowModal()
             dlg.Destroy()
@@ -1314,8 +1348,7 @@ class MainFrame(wx.Frame):
                 m_close_sc,
             )
 
-        self._chat_list.PopupMenu(menu)
-        menu.Destroy()
+        popup_menu_at(self._chat_list, menu)
 
     def open_chat_by_id(
         self, chat_id: int, message_thread_id: int = 0, message_id: int = 0
@@ -1360,10 +1393,13 @@ class MainFrame(wx.Frame):
         self.open_chat_by_id(row.chat_id, message_id=row.message_id)
 
     async def _open_private_user_chat(self, user_id: int) -> None:
-        chat = await self._chat_svc.open_or_create_private_chat(user_id)
-        cid = int(chat.get("id", 0))
-        if cid:
-            wx.CallAfter(self.open_chat_by_id, cid)
+        try:
+            chat = await self._chat_svc.open_or_create_private_chat(user_id)
+            cid = int(chat.get("id", 0))
+            if cid:
+                wx.CallAfter(self.open_chat_by_id, cid)
+        except Exception as exc:
+            await self._bus.publish(SpeechAnnounceRequested(f"Could not open chat. {plain(exc)}", True))
 
     def _show_chat_list(self) -> None:
         self._conv_panel.close_current_chat()
@@ -1381,10 +1417,15 @@ class MainFrame(wx.Frame):
         self._run_async(self._open_saved_messages_async())
 
     async def _open_saved_messages_async(self) -> None:
-        chat = await self._chat_svc.get_saved_messages_chat()
-        cid = int(chat.get("id", 0))
-        if cid:
-            wx.CallAfter(self.open_chat_by_id, cid)
+        try:
+            chat = await self._chat_svc.get_saved_messages_chat()
+            cid = int(chat.get("id", 0))
+            if cid:
+                wx.CallAfter(self.open_chat_by_id, cid)
+        except Exception as exc:
+            await self._bus.publish(
+                SpeechAnnounceRequested(f"Could not open Saved Messages. {plain(exc)}", True)
+            )
 
     def _on_manage_folders(self, _event: wx.CommandEvent) -> None:
         dlg = FolderManagerDialog(self, self._client, self._chat_svc, self._run_async)
@@ -1403,10 +1444,14 @@ class MainFrame(wx.Frame):
             self._run_async(self._create_and_open_supergroup(title.strip(), is_channel=True))
 
     async def _create_and_open_supergroup(self, title: str, *, is_channel: bool) -> None:
-        chat = await self._chat_svc.create_supergroup(title, is_channel=is_channel)
-        cid = int(chat.get("id", 0))
-        if cid:
-            wx.CallAfter(self.open_chat_by_id, cid)
+        try:
+            chat = await self._chat_svc.create_supergroup(title, is_channel=is_channel)
+            cid = int(chat.get("id", 0))
+            if cid:
+                wx.CallAfter(self.open_chat_by_id, cid)
+        except Exception as exc:
+            noun = "channel" if is_channel else "group"
+            await self._bus.publish(SpeechAnnounceRequested(f"Could not create {noun}. {plain(exc)}", True))
 
     def _on_join_invite_link(self, _event: wx.CommandEvent) -> None:
         link = wx.GetTextFromUser("Paste Telegram invite link (t.me/+...):", "Join via Invite Link", "", self)
@@ -1414,10 +1459,13 @@ class MainFrame(wx.Frame):
             self._run_async(self._join_link_async(link.strip()))
 
     async def _join_link_async(self, link: str) -> None:
-        chat = await self._chat_svc.join_by_invite_link(link)
-        cid = int(chat.get("id", 0))
-        if cid:
-            wx.CallAfter(self.open_chat_by_id, cid)
+        try:
+            chat = await self._chat_svc.join_by_invite_link(link)
+            cid = int(chat.get("id", 0))
+            if cid:
+                wx.CallAfter(self.open_chat_by_id, cid)
+        except Exception as exc:
+            await self._bus.publish(SpeechAnnounceRequested(f"Could not join link. {plain(exc)}", True))
 
     def _on_open_telegram_link(self, _event: wx.CommandEvent) -> None:
         link = wx.GetTextFromUser(
@@ -1475,7 +1523,13 @@ class MainFrame(wx.Frame):
 
     def _on_open_settings(self, _event: wx.Event) -> None:
         was_private = self._settings_svc.prefs.private_previews
-        dlg = SettingsDialog(self, self._settings_svc, self._chat_svc, self._run_async)
+        dlg = SettingsDialog(
+            self,
+            self._settings_svc,
+            self._chat_svc,
+            self._run_async,
+            on_open_chat=self.open_chat_by_id,
+        )
         if dlg.ShowModal() == wx.ID_OK and self._apply_preferences:
             self._apply_preferences()
         dlg.Destroy()

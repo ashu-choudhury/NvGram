@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 import shutil
 import subprocess
 import tempfile
@@ -504,7 +505,7 @@ class AudioService:
                     "-v",
                     "error",
                     "-i",
-                    file_path,
+                    os.path.abspath(file_path),
                     "-f",
                     "s16le",
                     "-acodec",
@@ -816,7 +817,7 @@ class AudioService:
                         "-v",
                         "error",
                         "-i",
-                        file_path,
+                        os.path.abspath(file_path),
                         "-f",
                         "s16le",
                         "-acodec",

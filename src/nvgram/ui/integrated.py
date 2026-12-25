@@ -391,26 +391,48 @@ class Integrated:
     def details(self):
         msg = self.selected()
         if msg:
-            text = f"{self.panel._format_message(msg)}\nSent {message_date(msg)}\nMessage ID {msg['id']}"
+            rows = [
+                f"Message: {self.panel._format_message(msg)}",
+                f"Sent: {message_date(msg)}",
+                f"Message ID: {msg['id']}",
+            ]
             if msg.get("edit_date"):
-                text += "\nEdited " + message_date({"date": msg["edit_date"]})
+                rows.append(f"Edited: {message_date({'date': msg['edit_date']})}")
             info = msg.get("interaction_info") or {}
-            text += f"\nViews {info.get('view_count', 0)}   Forwards {info.get('forward_count', 0)}"
+            rows.append(f"Views: {info.get('view_count', 0)}")
+            rows.append(f"Forwards: {info.get('forward_count', 0)}")
             with wx.Dialog(self.frame, title="Message details", size=(520, 360)) as dlg:
                 box = wx.BoxSizer(wx.VERTICAL)
-                box.Add(
-                    wx.TextCtrl(
-                        dlg,
-                        value=text,
-                        style=wx.TE_READONLY | wx.TE_MULTILINE,
-                        name="Message details",
-                    ),
-                    1,
-                    wx.ALL | wx.EXPAND,
-                    10,
-                )
-                box.Add(wx.Button(dlg, wx.ID_CANCEL, "Close"), 0, wx.ALL, 10)
+                lst = wx.ListBox(dlg, choices=rows, name="Message details")
+                if rows:
+                    lst.SetSelection(0)
+
+                def _copy_row(_e=None):
+                    sel = lst.GetSelection()
+                    if 0 <= sel < len(rows) and wx.TheClipboard.Open():
+                        try:
+                            wx.TheClipboard.SetData(wx.TextDataObject(rows[sel]))
+                        finally:
+                            wx.TheClipboard.Close()
+
+                def _on_key(ev):
+                    code = ev.GetKeyCode()
+                    if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) or (ev.ControlDown() and code == ord("C")):
+                        _copy_row()
+                        return
+                    ev.Skip()
+
+                lst.Bind(wx.EVT_KEY_DOWN, _on_key)
+                lst.Bind(wx.EVT_LISTBOX_DCLICK, _copy_row)
+                box.Add(lst, 1, wx.ALL | wx.EXPAND, 10)
+                btns = wx.BoxSizer(wx.HORIZONTAL)
+                copy_btn = wx.Button(dlg, label="&Copy Selected")
+                copy_btn.Bind(wx.EVT_BUTTON, _copy_row)
+                btns.Add(copy_btn, 0, wx.RIGHT, 8)
+                btns.Add(wx.Button(dlg, wx.ID_CANCEL, "&Close"), 0)
+                box.Add(btns, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.ALIGN_RIGHT, 10)
                 dlg.SetSizer(box)
+                lst.SetFocus()
                 dlg.ShowModal()
 
     def range_select(self):
@@ -476,7 +498,7 @@ class Integrated:
     def online(self):
         if not self.can_write():
             return
-        chat = self.client.chats[self.cid]
+        chat = self.client.chats.get(self.cid) or {}
         kind = chat.get("type", {})
         uid = kind.get("user_id")
         if (
@@ -523,7 +545,7 @@ class Integrated:
         if (
             msg["id"] <= 0
             or msg.get("self_destruct_type")
-            or self.client.chats[self.cid]["type"]["@type"] == "chatTypeSecret"
+            or ((self.client.chats.get(self.cid) or {}).get("type") or {}).get("@type") == "chatTypeSecret"
         ):
             return self.report("This message cannot have a reminder.")
         minutes = wx.GetNumberFromUser(

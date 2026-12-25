@@ -129,7 +129,7 @@ class ForwardDialog(wx.Dialog):
             pass
 
     def _append_contacts(self, extra: list[ForwardTarget]) -> None:
-        if not self:
+        if not self or self.IsBeingDeleted():
             return
         self._all_targets.extend(extra)
         self._rebuild_list()

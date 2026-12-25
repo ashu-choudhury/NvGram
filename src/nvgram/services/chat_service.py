@@ -449,13 +449,15 @@ class ChatService:
             {"@type": "addChatMembers", "chat_id": chat_id, "user_ids": user_ids}
         )
 
-    async def get_pinned_messages(self, chat_id: int, limit: int = 50) -> list[dict[str, Any]]:
+    async def get_pinned_messages(
+        self, chat_id: int, limit: int = 50, from_message_id: int = 0
+    ) -> list[dict[str, Any]]:
         res = await self._gateway.request(
             {
                 "@type": "searchChatMessages",
                 "chat_id": chat_id,
                 "query": "",
-                "from_message_id": 0,
+                "from_message_id": from_message_id,
                 "offset": 0,
                 "limit": limit,
                 "filter": {"@type": "searchMessagesFilterPinned"},
@@ -463,9 +465,156 @@ class ChatService:
         )
         return list(res.get("messages", []))
 
+    async def get_all_pinned_messages(
+        self, chat_id: int, *, max_messages: int = 500
+    ) -> list[dict[str, Any]]:
+        """Fetch all pinned messages in *chat_id* by paginating backwards."""
+        collected: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        from_id = 0
+        while len(collected) < max_messages:
+            batch = await self.get_pinned_messages(chat_id, limit=50, from_message_id=from_id)
+            if not batch:
+                break
+            fresh = [m for m in batch if int(m.get("id", 0)) not in seen]
+            if not fresh:
+                break
+            for m in fresh:
+                seen.add(int(m.get("id", 0)))
+                collected.append(m)
+            next_from = int(batch[-1].get("id", 0))
+            if not next_from or next_from == from_id or len(batch) < 50:
+                break
+            from_id = next_from
+        return collected
+
     async def unpin_message(self, chat_id: int, message_id: int) -> None:
         await self._gateway.request(
             {"@type": "unpinChatMessage", "chat_id": chat_id, "message_id": message_id}
+        )
+
+    async def unpin_all_messages(self, chat_id: int) -> None:
+        await self._gateway.request(
+            {"@type": "unpinAllChatMessages", "chat_id": chat_id}
+        )
+
+    async def set_chat_permissions(
+        self, chat_id: int, updates: dict[str, bool]
+    ) -> dict[str, Any]:
+        """Update group member permissions while preserving untouched flags."""
+        existing = dict((self._client.chats.get(chat_id) or {}).get("permissions") or {})
+        perms: dict[str, Any] = {"@type": "chatPermissions", **existing, **updates}
+        await self._gateway.request(
+            {"@type": "setChatPermissions", "chat_id": chat_id, "permissions": perms}
+        )
+        if chat_id in self._client.chats:
+            self._client.chats[chat_id]["permissions"] = dict(perms)
+        return perms
+
+    async def set_chat_slow_mode_delay(self, chat_id: int, delay_seconds: int) -> None:
+        await self._gateway.request(
+            {
+                "@type": "setChatSlowModeDelay",
+                "chat_id": chat_id,
+                "slow_mode_delay": int(delay_seconds),
+            }
+        )
+
+    async def set_chat_auto_delete_time(self, chat_id: int, seconds: int) -> None:
+        await self._gateway.request(
+            {
+                "@type": "setChatMessageAutoDeleteTime",
+                "chat_id": chat_id,
+                "message_auto_delete_time": int(seconds),
+            }
+        )
+
+    async def set_supergroup_username(self, supergroup_id: int, username: str) -> None:
+        await self._gateway.request(
+            {
+                "@type": "setSupergroupUsername",
+                "supergroup_id": int(supergroup_id),
+                "username": username.strip().lstrip("@"),
+            }
+        )
+
+    async def toggle_supergroup_history_available(
+        self, supergroup_id: int, is_available: bool
+    ) -> None:
+        await self._gateway.request(
+            {
+                "@type": "toggleSupergroupIsAllHistoryAvailable",
+                "supergroup_id": int(supergroup_id),
+                "is_all_history_available": bool(is_available),
+            }
+        )
+
+    async def toggle_supergroup_is_forum(self, supergroup_id: int, is_forum: bool) -> None:
+        await self._gateway.request(
+            {
+                "@type": "toggleSupergroupIsForum",
+                "supergroup_id": int(supergroup_id),
+                "is_forum": bool(is_forum),
+            }
+        )
+
+    async def get_chat_invite_links(
+        self,
+        chat_id: int,
+        *,
+        creator_user_id: int | None = None,
+        is_revoked: bool = False,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        uid = int(creator_user_id or getattr(self._client, "my_user_id", 0) or 0)
+        if not uid:
+            me = await self._gateway.request({"@type": "getMe"})
+            uid = int(me.get("id", 0))
+        res = await self._gateway.request(
+            {
+                "@type": "getChatInviteLinks",
+                "chat_id": chat_id,
+                "creator_user_id": uid,
+                "is_revoked": bool(is_revoked),
+                "offset_date": 0,
+                "offset_invite_link": "",
+                "limit": int(limit),
+            }
+        )
+        return list(res.get("invite_links", []))
+
+    async def create_chat_invite_link(
+        self,
+        chat_id: int,
+        *,
+        name: str = "",
+        expiration_date: int = 0,
+        member_limit: int = 0,
+        creates_join_request: bool = False,
+    ) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "createChatInviteLink",
+                "chat_id": chat_id,
+                "name": name.strip(),
+                "expiration_date": int(expiration_date),
+                "member_limit": int(member_limit),
+                "creates_join_request": bool(creates_join_request),
+            }
+        )
+
+    async def revoke_chat_invite_link(self, chat_id: int, invite_link: str) -> dict[str, Any]:
+        return await self._gateway.request(
+            {
+                "@type": "revokeChatInviteLink",
+                "chat_id": chat_id,
+                "invite_link": invite_link,
+            }
+        )
+
+    async def replace_primary_invite_link(self, chat_id: int) -> dict[str, Any]:
+        return await self._gateway.request(
+            {"@type": "replacePrimaryChatInviteLink", "chat_id": chat_id}
         )
 
     # --- Global Search & Profiles ---
@@ -524,16 +673,124 @@ class ChatService:
         supergroup_id: int,
         offset: int = 0,
         limit: int = 200,
+        *,
+        mention_query: str | None = None,
+        topic_id: int = 0,
     ) -> list[dict[str, Any]]:
-        res = await self._gateway.request(
-            {
-                "@type": "getSupergroupMembers",
-                "supergroup_id": supergroup_id,
-                "offset": offset,
-                "limit": limit,
+        payload: dict[str, Any] = {
+            "@type": "getSupergroupMembers",
+            "supergroup_id": supergroup_id,
+            "offset": offset,
+            "limit": limit,
+        }
+        if mention_query is not None:
+            topic_obj: dict[str, Any] | None = (
+                {"@type": "messageTopicForum", "forum_topic_id": int(topic_id)}
+                if topic_id > 0
+                else None
+            )
+            payload["filter"] = {
+                "@type": "supergroupMembersFilterMention",
+                "query": mention_query,
+                "topic_id": topic_obj,
             }
-        )
+        res = await self._gateway.request(payload)
         return list(res.get("members", []))
+
+    @staticmethod
+    def build_mention_candidate(user: dict[str, Any], user_id: int | None = None) -> dict[str, Any] | None:
+        """Format a TDLib user object into an autocomplete mention candidate."""
+        uid = int(user.get("id", 0) or user_id or 0)
+        if uid <= 0:
+            return None
+        if user.get("type", {}).get("@type") == "userTypeDeleted":
+            return None
+        first = str(user.get("first_name", "") or "").strip()
+        last = str(user.get("last_name", "") or "").strip()
+        name = " ".join(p for p in (first, last) if p).strip()
+        usernames = user.get("usernames") or {}
+        username = str(usernames.get("editable_username", "") or "").strip()
+        if not username:
+            active = usernames.get("active_usernames") or []
+            if active:
+                username = str(active[0]).strip()
+        if not name:
+            name = username or f"User {uid}"
+        label = f"{name} (@{username})" if username else name
+        insert_text = f"@{username} " if username else f"{name} "
+        return {
+            "user_id": uid,
+            "name": name,
+            "username": username,
+            "label": label,
+            "insert_text": insert_text,
+            "needs_entity": not bool(username),
+        }
+
+    async def search_mention_candidates(
+        self,
+        chat_id: int,
+        query: str = "",
+        *,
+        topic_id: int = 0,
+        limit: int = 25,
+    ) -> list[dict[str, Any]]:
+        """Return mention autocomplete candidates for *chat_id* matching *query*."""
+        chat = self._client.chats.get(chat_id, {})
+        ctype = chat.get("type", {})
+        tname = ctype.get("@type", "")
+        my_id = int(getattr(self._client, "my_user_id", 0) or 0)
+        q = query.strip().lower()
+        user_ids: list[int] = []
+
+        if tname == "chatTypeSupergroup":
+            sg_id = int(ctype.get("supergroup_id", 0))
+            if sg_id:
+                try:
+                    members = await self.get_supergroup_members(
+                        sg_id,
+                        offset=0,
+                        limit=limit,
+                        mention_query=query.strip(),
+                        topic_id=topic_id,
+                    )
+                except Exception:
+                    members = await self.get_supergroup_members(sg_id, offset=0, limit=50)
+                for m in members:
+                    mid = m.get("member_id") or {}
+                    if mid.get("@type") == "messageSenderUser":
+                        user_ids.append(int(mid.get("user_id", 0)))
+        elif tname == "chatTypeBasicGroup":
+            bg_id = int(ctype.get("basic_group_id", 0))
+            if bg_id:
+                full = await self.get_basic_group_full_info(bg_id)
+                for m in full.get("members", ()):
+                    mid = m.get("member_id") or {}
+                    if mid.get("@type") == "messageSenderUser":
+                        user_ids.append(int(mid.get("user_id", 0)))
+        elif tname == "chatTypePrivate":
+            uid = int(ctype.get("user_id", 0))
+            if uid:
+                user_ids.append(uid)
+
+        candidates: list[dict[str, Any]] = []
+        seen: set[int] = set()
+        for uid in user_ids:
+            if uid <= 0 or uid == my_id or uid in seen:
+                continue
+            user = self._client.users.get(uid)
+            if not user:
+                continue
+            cand = self.build_mention_candidate(user, uid)
+            if cand is None:
+                continue
+            if q and q not in cand["name"].lower() and q not in cand["username"].lower():
+                continue
+            seen.add(uid)
+            candidates.append(cand)
+            if len(candidates) >= limit:
+                break
+        return candidates
 
     async def set_chat_notification_settings(self, chat_id: int, mute_for: int) -> None:
         """Mute (seconds > 0) or unmute (0) a specific chat."""

@@ -40,7 +40,9 @@ modules:
   - name: wxpython
     buildsystem: simple
     build-commands:
-      - pip3 install --verbose --no-deps --exists-action=i --no-index --find-links="file://${PWD}" --prefix=${FLATPAK_DEST} --no-build-isolation wxpython-4.2.5.tar.gz
+      - mkdir -p "${PWD}/.tmp"
+      - TMPDIR="${PWD}/.tmp" pip3 install --verbose --no-deps --exists-action=i --no-index --find-links="file://${PWD}" --prefix=${FLATPAK_DEST} --no-build-isolation wxpython-4.2.5.tar.gz
+      - rm -rf "${PWD}/.tmp"
     sources:
       - type: file
         url: https://files.pythonhosted.org/packages/22/43/81657a6b126ffc19163500a8184d683cec08eb4e1d06905cd0c371c702d0/wxpython-4.2.5.tar.gz

@@ -51,16 +51,30 @@ def extract_urls_from_argv(argv: list[str] | None = None) -> tuple[bool, list[st
     return register_protocol, urls
 
 
+def _quote_desktop_exec(path: str) -> str:
+    """Safely double-quote an executable path for a .desktop Exec= or registry command."""
+    if sys.platform == "win32":
+        return f'"{path.replace(chr(34), "")}"'
+    escaped = (
+        path.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+        .replace("%", "%%")
+    )
+    return f'"{escaped}"'
+
+
 def build_launch_command(executable: str | None = None) -> str:
     """Return the shell command used by the OS to launch NVGram."""
     if executable:
-        return f'"{executable}"'
+        return _quote_desktop_exec(executable)
     if getattr(sys, "frozen", False):
-        return f'"{sys.executable}"'
+        return _quote_desktop_exec(sys.executable)
     nvgram_bin = os.environ.get("NVGRAM_LINUX_LAUNCHER") or shutil.which("nvgram")
     if nvgram_bin:
-        return f'"{nvgram_bin}"'
-    return f'"{sys.executable}" -m nvgram'
+        return _quote_desktop_exec(nvgram_bin)
+    return f"{_quote_desktop_exec(sys.executable)} -m nvgram"
 
 
 def _linux_desktop_dir(desktop_dir: Path | None = None) -> Path:
@@ -335,6 +349,8 @@ class SingleInstanceBridge:
             return False
         try:
             port = int(self._port_path.read_text(encoding="utf-8").strip())
+            if not (1 <= port <= 65535):
+                raise ValueError("Port out of range")
         except (OSError, ValueError):
             self._port_path.unlink(missing_ok=True)
             return False
@@ -351,7 +367,11 @@ class SingleInstanceBridge:
         on_action: Callable[[str], None] | None = None,
     ) -> None:
         """Start listening on the local IPC endpoint for incoming URLs."""
-        self._data_dir.mkdir(parents=True, exist_ok=True)
+        self._data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(self._data_dir, 0o700)
+        except OSError:
+            pass
 
         async def _handle_client(
             reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -360,14 +380,24 @@ class SingleInstanceBridge:
                 raw = await asyncio.wait_for(reader.readline(), timeout=2.0)
                 if raw:
                     data = json.loads(raw.decode("utf-8"))
+                    if not isinstance(data, dict):
+                        return
                     action = data.get("action")
                     if action:
-                        if sys.platform.startswith("linux") and on_action and action in CALL_ACTIONS:
+                        if (
+                            isinstance(action, str)
+                            and sys.platform.startswith("linux")
+                            and on_action
+                            and action in CALL_ACTIONS
+                        ):
                             on_action(action)
+                        return
+                    raw_urls = data.get("urls", ())
+                    if not isinstance(raw_urls, list):
                         return
                     urls = [
                         str(u).strip()
-                        for u in data.get("urls", ())
+                        for u in raw_urls[:20]
                         if isinstance(u, str) and is_telegram_url(u)
                     ]
                     focus = bool(data.get("focus", True))

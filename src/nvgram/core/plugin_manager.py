@@ -739,18 +739,37 @@ class PluginManager:
         if not archive_path.is_file():
             raise FileNotFoundError(f"Plugin archive not found: {archive_path}")
 
+        import stat
+
+        max_plugin_bytes = 64 * 1024 * 1024
         self.user_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="nvgram-plugin-extract-") as tmp:
             extract_root = Path(tmp).resolve()
             with zipfile.ZipFile(archive_path, "r") as zf:
+                written_total = 0
                 for info in zf.infolist():
                     name = info.filename.replace("\\", "/")
-                    if name.startswith("/") or ".." in Path(name).parts:
+                    parts = Path(name).parts
+                    if name.startswith("/") or ".." in parts or (parts and ":" in parts[0]):
                         raise ValueError(f"Unsafe archive entry rejected: {info.filename!r}")
+                    if stat.S_ISLNK(info.external_attr >> 16):
+                        raise ValueError(f"Symlink archive entry rejected: {info.filename!r}")
                     target = (extract_root / name).resolve()
                     if target != extract_root and extract_root not in target.parents:
                         raise ValueError(f"Unsafe archive entry rejected: {info.filename!r}")
-                zf.extractall(extract_root)
+                    if info.is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as src, target.open("wb") as dst:
+                        while True:
+                            chunk = src.read(65536)
+                            if not chunk:
+                                break
+                            written_total += len(chunk)
+                            if written_total > max_plugin_bytes:
+                                raise ValueError("Plugin archive exceeds maximum expanded size")
+                            dst.write(chunk)
 
             if (extract_root / "plugin.json").is_file():
                 plugin_root = extract_root
@@ -762,7 +781,10 @@ class PluginManager:
                     raise ValueError("Archive must contain plugin.json at root or inside a single top-level folder")
 
             manifest = PluginManifest.from_file(plugin_root / "plugin.json")
-            dest = self.user_dir / manifest.id
+            user_root = self.user_dir.resolve()
+            dest = (user_root / manifest.id).resolve()
+            if user_root not in dest.parents:
+                raise ValueError(f"Unsafe plugin destination rejected: {manifest.id!r}")
             if dest.exists():
                 if not overwrite:
                     raise FileExistsError(f"Plugin {manifest.id!r} is already installed")
@@ -770,7 +792,7 @@ class PluginManager:
                 if existing is not None and existing.source == "user":
                     self._unload_one(existing)
                 shutil.rmtree(dest)
-            shutil.copytree(plugin_root, dest)
+            shutil.copytree(plugin_root, dest, symlinks=False)
 
         self.discover()
         self._rebuild_shortcuts()

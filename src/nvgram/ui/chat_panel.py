@@ -55,12 +55,19 @@ from nvgram.media.call_service import CallService
 from nvgram.services.chat_service import ChatService
 from nvgram.services.client_service import ClientService, format_user_status
 from nvgram.services.link_service import is_telegram_url
-from nvgram.services.message_service import MessageService, split_telegram_message
+from nvgram.services.message_service import (
+    MessageService,
+    SAFE_MESSAGE_UTF16_UNITS,
+    _utf16_len as _msg_utf16_len,
+    normalize_message_newlines,
+    split_telegram_message,
+)
 from nvgram.services.secret_chat_service import SecretChatService
 from nvgram.ui.bot_keyboard_dialog import BotKeyboardDialog
 from nvgram.ui.forward_dialog import ForwardDialog, ForwardTarget
 from nvgram.ui.gif_dialog import GifDialog
 from nvgram.ui.group_manage_dialog import GroupManageDialog, PinnedMessagesDialog
+from nvgram.ui.menu_utils import extract_invite_link, popup_menu_at
 from nvgram.ui.message_formatting import (
     format_call_summary,
     format_duration,
@@ -77,6 +84,45 @@ from nvgram.core.user_message import plain
 logger = logging.getLogger(__name__)
 
 
+_DANGEROUS_FILE_EXTS = frozenset(
+    {
+        ".appimage",
+        ".bat",
+        ".cmd",
+        ".com",
+        ".desktop",
+        ".exe",
+        ".jar",
+        ".js",
+        ".jse",
+        ".msi",
+        ".ps1",
+        ".py",
+        ".scr",
+        ".sh",
+        ".vbs",
+        ".wsf",
+    }
+)
+
+
+def _safe_launch_local_file(parent: wx.Window, path: str) -> bool:
+    """Confirm before opening downloaded executable or script files."""
+    p = Path(path)
+    if not p.is_file():
+        return False
+    if p.suffix.lower() in _DANGEROUS_FILE_EXTS:
+        res = wx.MessageBox(
+            f"The file '{p.name}' can run code on your computer.\nOpen it anyway?",
+            "Security Warning",
+            wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING,
+            parent,
+        )
+        if res != wx.YES:
+            return False
+    return bool(wx.LaunchDefaultApplication(str(p)))
+
+
 def _utf16_slice(text: str, offset: int, length: int) -> str:
     """Slice a string using TDLib's UTF-16 code-unit offset and length."""
     if offset < 0 or length <= 0:
@@ -85,6 +131,96 @@ def _utf16_slice(text: str, offset: int, length: int) -> str:
     start = offset * 2
     end = (offset + length) * 2
     return raw[start:end].decode("utf-16-le", errors="ignore")
+
+
+def _utf16_len(text: str) -> int:
+    """Return length of *text* in UTF-16 code units (used by TDLib entities)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+_MENTION_BOUNDARY_CHARS = frozenset(" \t\r\n([{\"'")
+
+
+def extract_mention_token(text: str, cursor_pos: int) -> tuple[int, int, str] | None:
+    """Return (at_index, cursor_pos, query) if caret is inside an @mention token."""
+    pos = max(0, min(cursor_pos, len(text)))
+    before = text[:pos]
+    at_idx = before.rfind("@")
+    if at_idx < 0:
+        return None
+    if at_idx > 0 and before[at_idx - 1] not in _MENTION_BOUNDARY_CHARS:
+        return None
+    query = before[at_idx + 1 :]
+    if any(ch.isspace() for ch in query):
+        return None
+    return (at_idx, pos, query)
+
+
+def extract_command_token(text: str, cursor_pos: int) -> tuple[int, int, str] | None:
+    """Return (0, cursor_pos, query) if caret is inside a leading /command token."""
+    pos = max(0, min(cursor_pos, len(text)))
+    before = text[:pos]
+    if not before.startswith("/"):
+        return None
+    query = before[1:]
+    if any(ch.isspace() for ch in query):
+        return None
+    return (0, pos, query)
+
+
+def build_mention_entities(
+    text: str, tracked_mentions: list[tuple[int, str]]
+) -> list[dict[str, Any]]:
+    """Create TDLib textEntityTypeMentionName entities for username-less tags in *text*."""
+    if not text or not tracked_mentions:
+        return []
+    entities: list[dict[str, Any]] = []
+    search_from = 0
+    for uid, display_name in tracked_mentions:
+        name = display_name.strip()
+        if not uid or not name:
+            continue
+        idx = text.find(name, search_from)
+        if idx < 0:
+            idx = text.find(name)
+        if idx < 0:
+            continue
+        offset = _utf16_len(text[:idx])
+        length = _utf16_len(name)
+        entities.append(
+            {
+                "@type": "textEntity",
+                "offset": offset,
+                "length": length,
+                "type": {"@type": "textEntityTypeMentionName", "user_id": int(uid)},
+            }
+        )
+        search_from = idx + len(name)
+    return entities
+
+
+def merge_text_entities(
+    base: list[dict[str, Any]] | None, extra: list[dict[str, Any]]
+) -> list[dict[str, Any]] | None:
+    """Merge non-overlapping TDLib textEntity lists sorted by UTF-16 offset."""
+    if not extra:
+        return base
+    merged = list(base or ())
+    occupied = [
+        (int(e.get("offset", 0)), int(e.get("offset", 0)) + int(e.get("length", 0)))
+        for e in merged
+    ]
+    for ent in extra:
+        start = int(ent.get("offset", 0))
+        end = start + int(ent.get("length", 0))
+        if end <= start:
+            continue
+        if any(not (end <= s or start >= o_end) for s, o_end in occupied):
+            continue
+        merged.append(ent)
+        occupied.append((start, end))
+    merged.sort(key=lambda e: (int(e.get("offset", 0)), int(e.get("length", 0))))
+    return merged or None
 
 
 _CLIPBOARD_IMAGE_FORMATS: tuple[tuple[str, str], ...] = (
@@ -688,7 +824,15 @@ class ConversationPanel(wx.Panel):
         self._draft_timer: wx.CallLater | None = None
         self._updating_draft_from_remote = False
         self._bot_commands: list[tuple[str, str]] = []
-        self._suggestion_mode: str = ""  # "" | "cmd" | "inline"
+        self._suggestion_mode: str = ""  # "" | "cmd" | "mention"
+        self._suggestion_items: list[dict[str, Any]] = []
+        self._suggestion_span: tuple[int, int] = (0, 0)
+        self._mention_timer: wx.CallLater | None = None
+        self._mention_seq: int = 0
+        self._pending_mentions: list[tuple[int, str]] = []
+        self._recording_chat_id: int | None = None
+        self._member_cache: dict[int, list[dict[str, Any]]] = {}
+        self._last_suggestion_announce_key: tuple[str, int, str] | None = None
         self._inline_query_id: int = 0
         self._inline_results: list[dict[str, Any]] = []
         self._inline_timer: wx.CallLater | None = None
@@ -708,48 +852,49 @@ class ConversationPanel(wx.Panel):
 
         root = wx.BoxSizer(wx.VERTICAL)
 
-        # 1. Header Bar (Audio-only Call + E2EE key button for Secret Chats)
+        # 1. Exact Unigram ChatView.xaml Top Header Bar:
+        #    [Back] [Chat/Group Info (Title + Subtitle)] [Call] [Search] [More Options]
         header = wx.BoxSizer(wx.HORIZONTAL)
         self._back_btn = wx.Button(self, label="Back")
         self._profile_btn = wx.Button(self, label="Profile")
-        self._e2ee_btn = wx.Button(self, label="🔒 E2EE Key")
-        self._e2ee_btn.Hide()
-        self._start_bot_btn = wx.Button(self, label="Start Bot")
-        self._start_bot_btn.Hide()
-        self._join_btn = wx.Button(self, label="Join")
-        self._join_btn.Hide()
-        self._topics_btn = wx.Button(self, label="Topics")
-        self._topics_btn.Hide()
-        self._pinned_btn = wx.Button(self, label="Pinned")
-        self._mentions_btn = wx.Button(self, label="@ Mentions")
-        self._mentions_btn.Hide()
-        self._reactions_btn = wx.Button(self, label="♥ Reactions")
-        self._reactions_btn.Hide()
-        self._manage_btn = wx.Button(self, label="Manage")
-        self._manage_btn.Hide()
-        self._latest_btn = wx.Button(self, label="Recent")
-        self._latest_btn.SetName("Go to most recent message")
-        self._latest_btn.SetToolTip("Go to most recent message")
-        self._search_btn = wx.Button(self, label="Search")
+        self._profile_btn.SetMinSize((110, -1))
         self._voice_call_btn = wx.Button(self, label="Call")
+        self._search_btn = wx.Button(self, label="Search")
+        self._more_btn = wx.Button(self, label="More Options")
+        self._more_btn.SetName("More options")
+        self._more_btn.SetToolTip("Manage, topics, pinned messages, mute, and chat options")
 
         header.Add(self._back_btn, 0, wx.RIGHT, 6)
         header.Add(self._profile_btn, 1, wx.RIGHT, 6)
-        self._profile_btn.SetMinSize((110, -1))
-        root.Add(header, 0, wx.ALL | wx.EXPAND, 8)
-        header = wx.WrapSizer(wx.HORIZONTAL)
-        header.Add(self._e2ee_btn, 0, wx.RIGHT, 6)
-        header.Add(self._start_bot_btn, 0, wx.RIGHT, 6)
-        header.Add(self._join_btn, 0, wx.RIGHT, 6)
-        header.Add(self._topics_btn, 0, wx.RIGHT, 6)
-        header.Add(self._pinned_btn, 0, wx.RIGHT, 6)
-        header.Add(self._mentions_btn, 0, wx.RIGHT, 6)
-        header.Add(self._reactions_btn, 0, wx.RIGHT, 6)
-        header.Add(self._manage_btn, 0, wx.RIGHT, 6)
-        header.Add(self._latest_btn, 0, wx.RIGHT, 6)
+        header.Add(self._voice_call_btn, 0, wx.RIGHT, 6)
         header.Add(self._search_btn, 0, wx.RIGHT, 6)
-        header.Add(self._voice_call_btn, 0)
-        root.Add(header, 0, wx.ALL | wx.EXPAND, 8)
+        header.Add(self._more_btn, 0)
+        root.Add(header, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 8)
+
+        # 1a. Pinned Messages & contextual bar (directly below the top header / More Options)
+        self._pinned_bar = wx.Panel(self)
+        self._pinned_bar.SetName("Pinned messages bar")
+        pinned_row = wx.BoxSizer(wx.HORIZONTAL)
+        self._pinned_btn = wx.Button(self._pinned_bar, label="Pinned Messages")
+        self._pinned_btn.SetName("Open pinned messages list")
+        self._pinned_btn.SetToolTip("View all pinned messages")
+        self._join_btn = wx.Button(self._pinned_bar, label="Join")
+        self._join_btn.Hide()
+        self._start_bot_btn = wx.Button(self._pinned_bar, label="Start Bot")
+        self._start_bot_btn.Hide()
+        pinned_row.Add(self._pinned_btn, 0, wx.RIGHT, 6)
+        pinned_row.Add(self._join_btn, 0, wx.RIGHT, 6)
+        pinned_row.Add(self._start_bot_btn, 0)
+        self._pinned_bar.SetSizer(pinned_row)
+        root.Add(self._pinned_bar, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 8)
+
+        # Secondary action buttons kept off the top header (surfaced through More Options)
+        self._e2ee_btn = wx.Button(self, label="🔒 E2EE Key")
+        self._e2ee_btn.Hide()
+        self._topics_btn = wx.Button(self, label="Topics")
+        self._topics_btn.Hide()
+        self._manage_btn = wx.Button(self, label="Manage")
+        self._manage_btn.Hide()
 
         # 1b. Non-member Join Preview Panel (shown for unjoined groups instead of messages/composer)
         self._join_panel = wx.Panel(self)
@@ -776,8 +921,26 @@ class ConversationPanel(wx.Panel):
         )
         root.Add(self._msg_list, 1, wx.LEFT | wx.RIGHT | wx.EXPAND, 8)
 
-        # 2a0. Held-back live messages: the newer side of the list, where they
-        # would have gone. The header is for connection status, not this.
+        # 2a0. Bottom Chat Navigation Bar (Unigram-style jump badges below message list)
+        self._jump_bar = wx.Panel(self)
+        self._jump_bar.SetName("Chat navigation")
+        jump_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        self._mentions_btn = wx.Button(self._jump_bar, label="@ Mentions")
+        self._mentions_btn.SetName("Jump to unread mention")
+        self._mentions_btn.Hide()
+        self._reactions_btn = wx.Button(self._jump_bar, label="♥ Next Reaction")
+        self._reactions_btn.SetName("Jump to next unread reaction")
+        self._reactions_btn.SetToolTip("Jump to next unread reaction")
+        self._reactions_btn.Hide()
+        self._latest_btn = wx.Button(self._jump_bar, label="Latest")
+        self._latest_btn.SetName("Go to most recent message")
+        self._latest_btn.SetToolTip("Go to most recent message")
+        jump_sizer.Add(self._mentions_btn, 0, wx.RIGHT, 6)
+        jump_sizer.Add(self._reactions_btn, 0, wx.RIGHT, 6)
+        jump_sizer.AddStretchSpacer(1)
+        jump_sizer.Add(self._latest_btn, 0)
+        self._jump_bar.SetSizer(jump_sizer)
+        root.Add(self._jump_bar, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 8)
 
         # 2a. Selected Message Interactive Links & Buttons Bar (Unigram-style Tab target)
         self._msg_actions_panel = wx.Panel(self)
@@ -794,32 +957,44 @@ class ConversationPanel(wx.Panel):
         self._reply_kb_panel.Hide()
         root.Add(self._reply_kb_panel, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 8)
 
-        # 2d. Reply Preview Banner (hidden unless replying)
-        self._reply_banner = wx.StaticText(self, label="")
-        self._reply_banner.Hide()
-        root.Add(self._reply_banner, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 8)
+        # 2c. Accessible Inline Autocomplete List (Unigram-style above composer for @mentions and /commands)
+        self._suggestions_list = wx.ListBox(self, style=wx.LB_SINGLE, size=(-1, 130))
+        self._suggestions_list.SetName("Mention suggestions")
+        self._suggestions_list.Hide()
+        root.Add(self._suggestions_list, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 8)
 
-        # 3. Composer (Label + Input Box + Attach + unified Voice Message / Send button)
+        # 2d. Reply Preview Banner (hidden unless replying)
+        self._reply_panel = wx.Panel(self)
+        reply_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        self._reply_banner = wx.StaticText(self._reply_panel, label="")
+        self._cancel_reply_btn = wx.Button(self._reply_panel, label="Cancel")
+        self._cancel_reply_btn.SetName("Cancel reply")
+        reply_sizer.Add(self._reply_banner, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        reply_sizer.Add(self._cancel_reply_btn, 0)
+        self._reply_panel.SetSizer(reply_sizer)
+        self._reply_panel.Hide()
+        root.Add(self._reply_panel, 0, wx.LEFT | wx.RIGHT | wx.TOP | wx.EXPAND, 8)
+
+        # 3. Single-row Unigram ChatView.xaml Composer: [Attach] [&Message:] [Input] [Voice Message / Send]
         composer = wx.BoxSizer(wx.HORIZONTAL)
+        self._attach_btn = wx.Button(self, label="Attach")
         self._msg_label = wx.StaticText(self, label="&Message:")
-        self._input_ctrl = wx.TextCtrl(self, style=wx.TE_MULTILINE, size=(-1, 58))
+        self._input_ctrl = wx.TextCtrl(self, style=wx.TE_MULTILINE, size=(-1, 52))
         self._input_ctrl.SetName("Message")
         self._input_ctrl.SetHint("Type a message...")
-        self._attach_btn = wx.Button(self, label="Attach")
         self._voice_msg_btn = wx.Button(self, label="Voice Message")
 
+        composer.Add(self._attach_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         composer.Add(self._msg_label, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
         composer.Add(self._input_ctrl, 1, wx.RIGHT | wx.EXPAND, 6)
-        root.Add(composer, 0, wx.ALL | wx.EXPAND, 8)
-        composer = wx.WrapSizer(wx.HORIZONTAL)
-        composer.Add(self._attach_btn, 0, wx.RIGHT, 6)
-        composer.Add(self._voice_msg_btn, 0)
+        composer.Add(self._voice_msg_btn, 0, wx.ALIGN_CENTER_VERTICAL)
         root.Add(composer, 0, wx.ALL | wx.EXPAND, 8)
 
         self.SetSizer(root)
 
         self._back_btn.Bind(wx.EVT_BUTTON, lambda _e: self._on_back())
         self._profile_btn.Bind(wx.EVT_BUTTON, self._on_open_profile)
+        self._more_btn.Bind(wx.EVT_BUTTON, self._on_more_options)
         self._e2ee_btn.Bind(wx.EVT_BUTTON, self._on_show_e2ee_key)
         self._start_bot_btn.Bind(wx.EVT_BUTTON, self._on_start_bot)
         self._join_btn.Bind(wx.EVT_BUTTON, self._on_join_chat)
@@ -834,6 +1009,9 @@ class ConversationPanel(wx.Panel):
         self._voice_call_btn.Bind(wx.EVT_BUTTON, lambda _e: self._start_call())
         self._attach_btn.Bind(wx.EVT_BUTTON, self._on_attach_file)
         self._voice_msg_btn.Bind(wx.EVT_BUTTON, self._on_send_or_voice)
+        self._cancel_reply_btn.Bind(wx.EVT_BUTTON, lambda _e: self._cancel_reply())
+        self._suggestions_list.Bind(wx.EVT_LISTBOX_DCLICK, lambda _e: self._accept_suggestion())
+        self._suggestions_list.Bind(wx.EVT_KEY_DOWN, self._on_suggestions_key)
         self._input_ctrl.Bind(wx.EVT_TEXT, self._on_input_text)
         self._input_ctrl.Bind(wx.EVT_KEY_DOWN, self._on_input_key)
 
@@ -1195,17 +1373,24 @@ class ConversationPanel(wx.Panel):
             fid = int(item.get("file_id", 0))
             if fid:
                 self._msg_list._model.file_progress.pop(fid, None)
+                raw_msg = self._msg_list.get_selected_raw_message()
+                if raw_msg is not None:
+                    f_obj, _ = self._extract_downloadable_file(raw_msg)
+                    if f_obj is not None:
+                        f_obj.setdefault("local", {})["is_downloading_active"] = False
                 self._run_async(self._msg_svc.pause_download(fid))
-                self._on_message_selected(self._msg_list.get_selected_raw_message())
+                self._on_message_selected(raw_msg)
         elif kind == "file_open":
             if val and Path(val).is_file():
-                wx.LaunchDefaultApplication(val)
+                _safe_launch_local_file(self, val)
         elif kind == "call_back":
             self._start_call()
         elif kind == "copy":
             if val and wx.TheClipboard.Open():
-                wx.TheClipboard.SetData(wx.TextDataObject(val))
-                wx.TheClipboard.Close()
+                try:
+                    wx.TheClipboard.SetData(wx.TextDataObject(val))
+                finally:
+                    wx.TheClipboard.Close()
                 self._run_async(self._bus.publish(SpeechAnnounceRequested("Copied", False)))
         else:
             self._run_async(
@@ -1224,8 +1409,13 @@ class ConversationPanel(wx.Panel):
     def close_current_chat(self) -> None:
         self.jump_history.clear()
         self._inline_seq += 1
+        self._mention_seq += 1
         if self._inline_timer and self._inline_timer.IsRunning():
             self._inline_timer.Stop()
+        if self._mention_timer and self._mention_timer.IsRunning():
+            self._mention_timer.Stop()
+        self._hide_suggestions()
+        self._pending_mentions.clear()
         if self._draft_timer is not None and self._draft_timer.IsRunning():
             self._draft_timer.Stop()
         if self._chat_id is not None:
@@ -1262,8 +1452,13 @@ class ConversationPanel(wx.Panel):
         self._active_action = ""
         self._bot_commands = []
         self._bot_user_id = 0
+        self._pending_mentions.clear()
+        self._viewer_counts.clear()
+        self._pinned_btn.SetLabel("Pinned Messages")
+        self._pinned_btn.SetName("Open pinned messages list")
+        self._hide_suggestions()
         self._update_reply_keyboard(None)
-        self._reply_banner.Hide()
+        self._reply_panel.Hide()
         self._msg_label.SetLabel("&Message:")
         self._loading_older = False
         self._older_exhausted = False
@@ -1289,8 +1484,77 @@ class ConversationPanel(wx.Panel):
         else:
             self._run_async(self._load_chat(chat_id, target_message_id=message_id))
             self._run_async(self._load_bot_commands(chat_id))
+            self._run_async(self._refresh_pinned_bar(chat_id))
             if message_id <= 0:
                 self._focus_open_target()
+
+    async def _refresh_pinned_bar(self, chat_id: int) -> None:
+        fetch = getattr(self._chat_svc, "get_pinned_messages", None)
+        if not callable(fetch):
+            return
+        try:
+            msgs = await fetch(chat_id, limit=5)
+            wx.CallAfter(self._apply_pinned_preview, chat_id, list(msgs or ()))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _set_label_if_changed(ctrl: wx.Window, label: str) -> bool:
+        if ctrl.GetLabel() != label:
+            ctrl.SetLabel(label)
+            return True
+        return False
+
+    @staticmethod
+    def _set_name_if_changed(ctrl: wx.Window, name: str) -> bool:
+        if ctrl.GetName() != name:
+            ctrl.SetName(name)
+            return True
+        return False
+
+    @staticmethod
+    def _set_hint_if_changed(ctrl: wx.TextCtrl, hint: str) -> bool:
+        if ctrl.GetHint() != hint:
+            ctrl.SetHint(hint)
+            return True
+        return False
+
+    @staticmethod
+    def _show_if_changed(ctrl: wx.Window, shown: bool) -> bool:
+        if bool(ctrl.IsShown()) != bool(shown):
+            ctrl.Show(shown)
+            return True
+        return False
+
+    @staticmethod
+    def _enable_if_changed(ctrl: wx.Window, enabled: bool) -> bool:
+        if bool(ctrl.IsEnabled()) != bool(enabled):
+            ctrl.Enable(enabled)
+            return True
+        return False
+
+    def _apply_pinned_preview(self, chat_id: int, msgs: list[dict[str, Any]]) -> None:
+        if not self or self.IsBeingDeleted() or chat_id != self._chat_id:
+            return
+        if not msgs:
+            changed = self._set_label_if_changed(self._pinned_btn, "Pinned Messages")
+            self._set_name_if_changed(self._pinned_btn, "Open pinned messages list (none)")
+            if changed:
+                self._pinned_bar.Layout()
+                self.Layout()
+            return
+        latest = msgs[0]
+        preview = format_message_preview(latest, max_len=60) or "Message"
+        sender = self._get_sender_name(latest)
+        snippet = f"{sender}: {preview}" if sender else preview
+        label = f"Pinned: {snippet}"
+        changed = self._set_label_if_changed(self._pinned_btn, label)
+        self._set_name_if_changed(
+            self._pinned_btn, f"Pinned message, {snippet}. Activate to view all pinned messages"
+        )
+        if changed:
+            self._pinned_bar.Layout()
+            self.Layout()
 
     async def _load_bot_commands(self, chat_id: int) -> None:
         chat = self._client.chats.get(chat_id, {})
@@ -1326,12 +1590,23 @@ class ConversationPanel(wx.Panel):
         wx.CallAfter(self._apply_bot_commands, chat_id, bot_uid, cmds)
 
     def _apply_bot_commands(self, chat_id: int, bot_uid: int, cmds: list[tuple[str, str]]) -> None:
-        if chat_id != self._chat_id:
+        if not self or self.IsBeingDeleted() or chat_id != self._chat_id:
             return
         self._bot_user_id = bot_uid
         self._bot_commands = cmds
-        self._start_bot_btn.Show(bot_uid > 0 and len(self._msg_list._model.messages) == 0)
-        self.Layout()
+        need_layout = self._show_if_changed(
+            self._start_bot_btn, bot_uid > 0 and len(self._msg_list._model.messages) == 0
+        )
+        pinned_bar_shown = (
+            self._pinned_btn.IsShown()
+            or self._join_btn.IsShown()
+            or self._start_bot_btn.IsShown()
+        )
+        need_layout = self._show_if_changed(self._pinned_bar, pinned_bar_shown) or need_layout
+        if need_layout:
+            if pinned_bar_shown:
+                self._pinned_bar.Layout()
+            self.Layout()
 
     async def _load_chat(self, chat_id: int, target_message_id: int = 0) -> None:
         await self._chat_svc.open_chat(chat_id)
@@ -1681,27 +1956,32 @@ class ConversationPanel(wx.Panel):
             parts.append(self._active_action)
 
         subtitle = f" — {', '.join(parts)}" if parts else ""
-        self._profile_btn.SetLabel(f"{title}{subtitle}")
-        self._e2ee_btn.Show(ctype_name == "chatTypeSecret")
+        need_layout = self._set_label_if_changed(self._profile_btn, f"{title}{subtitle}")
+        self._set_name_if_changed(self._profile_btn, f"Chat info: {title}{subtitle}")
         is_group = ctype_name in ("chatTypeBasicGroup", "chatTypeSupergroup")
         is_forum = False
         can_join, is_channel, title_str = self._can_join_current_chat()
         if ctype_name == "chatTypeSupergroup":
             sg = self._client.supergroups.get(int(ctype["supergroup_id"]), {})
             is_forum = bool(sg.get("is_forum", False))
-        self._join_btn.Show(can_join)
+        need_layout = self._show_if_changed(self._join_btn, can_join) or need_layout
         hide_group_body = can_join and not is_channel
         if hide_group_body:
-            self._join_prompt.SetLabel(
-                f"You are not a member of {title_str}. Join to view messages and participate."
+            need_layout = (
+                self._set_label_if_changed(
+                    self._join_prompt,
+                    f"You are not a member of {title_str}. Join to view messages and participate.",
+                )
+                or need_layout
             )
-            self._join_panel_btn.SetLabel("Join Group")
-        self._join_panel.Show(hide_group_body)
-        self._msg_list.Show(not hide_group_body)
+            self._set_label_if_changed(self._join_panel_btn, "Join Group")
+        need_layout = self._show_if_changed(self._join_panel, hide_group_body) or need_layout
+        need_layout = self._show_if_changed(self._msg_list, not hide_group_body) or need_layout
         if hide_group_body:
-            self._msg_actions_panel.Hide()
-            self._reply_kb_panel.Hide()
-            self._reply_banner.Hide()
+            need_layout = self._show_if_changed(self._msg_actions_panel, False) or need_layout
+            need_layout = self._show_if_changed(self._reply_kb_panel, False) or need_layout
+            self._hide_suggestions()
+            need_layout = self._show_if_changed(self._reply_panel, False) or need_layout
         show_composer = not can_join
         for ctrl in (
             self._msg_label,
@@ -1709,7 +1989,7 @@ class ConversationPanel(wx.Panel):
             self._attach_btn,
             self._voice_msg_btn,
         ):
-            ctrl.Show(show_composer)
+            need_layout = self._show_if_changed(ctrl, show_composer) or need_layout
         restriction = self._composer_restriction_reason() if show_composer else ""
         can_type = not bool(restriction)
         for ctrl in (
@@ -1717,23 +1997,213 @@ class ConversationPanel(wx.Panel):
             self._attach_btn,
             self._voice_msg_btn,
         ):
-            ctrl.Enable(can_type)
-        self._input_ctrl.SetHint(restriction if restriction else "Type a message...")
-        self._topics_btn.Show(is_forum and not hide_group_body)
-        self._pinned_btn.Show(not hide_group_body)
+            self._enable_if_changed(ctrl, can_type)
+        self._set_hint_if_changed(self._input_ctrl, restriction if restriction else "Type a message...")
+        need_layout = self._show_if_changed(self._topics_btn, False) or need_layout
+        need_layout = self._show_if_changed(self._e2ee_btn, False) or need_layout
+        need_layout = self._show_if_changed(self._manage_btn, False) or need_layout
+        need_layout = self._show_if_changed(self._pinned_btn, not hide_group_body) or need_layout
+        pinned_bar_shown = (
+            self._pinned_btn.IsShown()
+            or self._join_btn.IsShown()
+            or self._start_bot_btn.IsShown()
+        )
+        pinned_changed = self._show_if_changed(self._pinned_bar, pinned_bar_shown)
+        need_layout = pinned_changed or need_layout
         unread_mentions = int(chat.get("unread_mention_count", 0) or 0)
         unread_reactions = int(chat.get("unread_reaction_count", 0) or 0)
-        self._mentions_btn.SetLabel(f"@ Mentions ({unread_mentions})")
-        self._mentions_btn.Show(unread_mentions > 0 and not hide_group_body)
-        self._reactions_btn.SetLabel(f"♥ Reactions ({unread_reactions})")
-        self._reactions_btn.Show(unread_reactions > 0 and not hide_group_body)
-        self._latest_btn.Show(not hide_group_body)
-        self._search_btn.Show(not hide_group_body)
-        self._manage_btn.Show(is_group and not hide_group_body)
-        self._voice_call_btn.Show(
-            (not hide_group_body) and self._chat_svc.can_start_or_join_call(self._chat_id)
+        need_layout = (
+            self._set_label_if_changed(self._mentions_btn, f"@ Mentions ({unread_mentions})")
+            or need_layout
         )
-        self.Layout()
+        self._set_name_if_changed(
+            self._mentions_btn, f"Jump to unread mention, {unread_mentions} unread"
+        )
+        need_layout = (
+            self._show_if_changed(self._mentions_btn, unread_mentions > 0 and not hide_group_body)
+            or need_layout
+        )
+        need_layout = (
+            self._set_label_if_changed(
+                self._reactions_btn, f"♥ Next Reaction ({unread_reactions})"
+            )
+            or need_layout
+        )
+        self._set_name_if_changed(
+            self._reactions_btn, f"Jump to next unread reaction, {unread_reactions} unread"
+        )
+        need_layout = (
+            self._show_if_changed(
+                self._reactions_btn, unread_reactions > 0 and not hide_group_body
+            )
+            or need_layout
+        )
+        need_layout = self._show_if_changed(self._latest_btn, not hide_group_body) or need_layout
+        jump_changed = self._sync_jump_bar_visibility()
+        need_layout = jump_changed or need_layout
+        need_layout = self._show_if_changed(self._search_btn, not hide_group_body) or need_layout
+        need_layout = (
+            self._show_if_changed(
+                self._voice_call_btn,
+                (not hide_group_body) and self._chat_svc.can_start_or_join_call(self._chat_id),
+            )
+            or need_layout
+        )
+        if need_layout:
+            if pinned_bar_shown:
+                self._pinned_bar.Layout()
+            self.Layout()
+
+    def _on_more_options(self, _event: wx.CommandEvent | None = None) -> None:
+        if self._chat_id is None:
+            return
+        chat = self._client.chats.get(self._chat_id, {})
+        ctype = chat.get("type") or {}
+        ctype_name = str(ctype.get("@type", ""))
+        is_group = ctype_name in ("chatTypeBasicGroup", "chatTypeSupergroup")
+        is_channel = False
+        is_forum = False
+        is_public_supergroup = False
+        can_manage_group = False
+        if ctype_name == "chatTypeSupergroup":
+            sg = self._client.supergroups.get(int(ctype.get("supergroup_id", 0)), {})
+            is_channel = bool(sg.get("is_channel", False))
+            is_forum = bool(sg.get("is_forum", False))
+            usernames = sg.get("usernames") or {}
+            is_public_supergroup = bool(
+                usernames.get("editable_username") or (usernames.get("active_usernames") or [])
+            )
+            st_type = str((sg.get("status") or {}).get("@type", ""))
+            can_manage_group = st_type in ("chatMemberStatusCreator", "chatMemberStatusAdministrator")
+        elif ctype_name == "chatTypeBasicGroup":
+            bg = self._client.basic_groups.get(int(ctype.get("basic_group_id", 0)), {})
+            st_type = str((bg.get("status") or {}).get("@type", ""))
+            can_manage_group = st_type in ("chatMemberStatusCreator", "chatMemberStatusAdministrator")
+        can_join, _, _ = self._can_join_current_chat()
+        muted = int(chat.get("notification_settings", {}).get("mute_for", 0) or 0) > 0
+
+        menu = wx.Menu()
+        if is_group and not can_join and can_manage_group:
+            lbl = "&Manage / Edit Channel..." if is_channel else "&Manage / Edit Group..."
+            m_manage = menu.Append(wx.ID_ANY, lbl)
+            menu.Bind(wx.EVT_MENU, self._on_manage_group, m_manage)
+        if is_forum and not can_join:
+            m_topics = menu.Append(wx.ID_ANY, "&Topics...")
+            menu.Bind(wx.EVT_MENU, self._on_open_topics, m_topics)
+        if not (can_join and not is_channel):
+            m_pinned = menu.Append(wx.ID_ANY, "&Pinned Messages...")
+            menu.Bind(wx.EVT_MENU, self._on_open_pinned, m_pinned)
+        if can_join:
+            m_join = menu.Append(wx.ID_ANY, "&Join Channel" if is_channel else "&Join Group")
+            menu.Bind(wx.EVT_MENU, self._on_join_chat, m_join)
+        if self._bot_user_id > 0:
+            m_bot = menu.Append(wx.ID_ANY, "Start &Bot")
+            menu.Bind(wx.EVT_MENU, self._on_start_bot, m_bot)
+        if ctype_name == "chatTypeSecret":
+            m_e2ee = menu.Append(wx.ID_ANY, "&Encryption Key && Timer...")
+            menu.Bind(wx.EVT_MENU, self._on_show_e2ee_key, m_e2ee)
+
+        m_profile = menu.Append(wx.ID_ANY, "Chat &Info / Profile...")
+        menu.Bind(wx.EVT_MENU, self._on_open_profile, m_profile)
+        m_search = menu.Append(wx.ID_ANY, "&Search in Chat...")
+        menu.Bind(wx.EVT_MENU, self._on_search_chat, m_search)
+        if self._chat_svc.can_start_or_join_call(self._chat_id):
+            m_call = menu.Append(wx.ID_ANY, "&Call")
+            menu.Bind(wx.EVT_MENU, lambda _e: self._start_call(), m_call)
+
+        menu.AppendSeparator()
+        m_mute = menu.Append(
+            wx.ID_ANY, "&Unmute Notifications" if muted else "&Mute Notifications"
+        )
+        menu.Bind(wx.EVT_MENU, self._on_toggle_mute_current, m_mute)
+        if not can_join and not is_channel and not is_public_supergroup:
+            m_clear = menu.Append(wx.ID_ANY, "&Clear Chat History...")
+            menu.Bind(wx.EVT_MENU, self._on_clear_current_history, m_clear)
+        if is_group and not can_join:
+            m_leave = menu.Append(
+                wx.ID_ANY, "&Leave Channel..." if is_channel else "&Leave Group..."
+            )
+            menu.Bind(wx.EVT_MENU, self._on_leave_current_chat, m_leave)
+
+        popup_menu_at(self._more_btn, menu, from_button=True)
+
+    def _on_toggle_mute_current(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is None:
+            return
+        chat = self._client.chats.get(self._chat_id, {})
+        muted = int(chat.get("notification_settings", {}).get("mute_for", 0) or 0) > 0
+        self._run_async(
+            self._chat_svc.set_chat_notification_settings(
+                self._chat_id, 0 if muted else 2147483647
+            )
+        )
+        self._bus.publish_soon(
+            SpeechAnnounceRequested(
+                "Notifications unmuted" if muted else "Notifications muted", True
+            )
+        )
+
+    def _on_clear_current_history(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is None:
+            return
+        if (
+            wx.MessageBox(
+                "Clear all chat history?",
+                "Clear History",
+                wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING,
+                self,
+            )
+            == wx.YES
+        ):
+            self._run_async(self._clear_history_async(self._chat_id))
+
+    async def _clear_history_async(self, chat_id: int) -> None:
+        try:
+            await self._chat_svc.delete_chat_history(chat_id, remove_from_chat_list=False)
+            await self._bus.publish(SpeechAnnounceRequested("Chat history cleared", True))
+        except Exception as exc:
+            await self._bus.publish(
+                SpeechAnnounceRequested(f"Could not clear history. {plain(exc)}", True)
+            )
+
+    def _on_leave_current_chat(self, _event: wx.CommandEvent) -> None:
+        if self._chat_id is None:
+            return
+        if (
+            wx.MessageBox(
+                "Leave this group or channel?",
+                "Leave Chat",
+                wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING,
+                self,
+            )
+            == wx.YES
+        ):
+            self._run_async(self._leave_chat_async(self._chat_id))
+
+    async def _leave_chat_async(self, chat_id: int) -> None:
+        try:
+            await self._chat_svc.leave_chat(chat_id)
+        except Exception as exc:
+            await self._bus.publish(
+                SpeechAnnounceRequested(f"Could not leave chat. {plain(exc)}", True)
+            )
+            return
+        wx.CallAfter(self._finish_leave_chat)
+
+    def _finish_leave_chat(self) -> None:
+        if self and not self.IsBeingDeleted():
+            self._on_back()
+
+    def _sync_jump_bar_visibility(self) -> bool:
+        any_shown = (
+            self._mentions_btn.IsShown()
+            or self._reactions_btn.IsShown()
+            or self._latest_btn.IsShown()
+        )
+        changed = self._show_if_changed(self._jump_bar, any_shown)
+        if changed and any_shown:
+            self._jump_bar.Layout()
+        return changed
 
     def _can_join_current_chat(self) -> tuple[bool, bool, str]:
         if self._chat_id is None:
@@ -1845,17 +2315,19 @@ class ConversationPanel(wx.Panel):
             mentions = int(chat.get("unread_mention_count") or 0)
             reactions = int(chat.get("unread_reaction_count") or 0)
             changed = False
-            for button, label, count in (
-                (self._mentions_btn, "@ &Mentions", mentions),
-                (self._reactions_btn, "♥ &Reactions", reactions),
+            for button, label, count, a11y_prefix in (
+                (self._mentions_btn, "@ Mentions", mentions, "Jump to unread mention"),
+                (self._reactions_btn, "♥ Next Reaction", reactions, "Jump to next unread reaction"),
             ):
                 text = f"{label} ({count})"
                 if button.GetLabel() != text:
                     button.SetLabel(text)
+                    button.SetName(f"{a11y_prefix}, {count} unread")
                     changed = True
                 if button.Show(count > 0 and self._msg_list.IsShown()):
                     changed = True
             if changed:
+                self._sync_jump_bar_visibility()
                 self.Layout()
 
             # Don't invalidate the focused row for unrelated chat updates.
@@ -2116,7 +2588,16 @@ class ConversationPanel(wx.Panel):
             f_obj, _ = self._extract_playable_file(msgs[idx])
             if f_obj is not None:
                 self._msg_list.select_row(idx)
-                self._run_async(self._download_and_toggle_play(int(msgs[idx]["id"]), f_obj))
+                title, artist, dur = self._extract_media_metadata(msgs[idx])
+                self._run_async(
+                    self._download_and_toggle_play(
+                        int(msgs[idx]["id"]),
+                        f_obj,
+                        title=title,
+                        artist=artist,
+                        duration_hint=dur,
+                    )
+                )
                 break
 
     def _on_draft_updated(self, event: ChatDraftUpdated) -> None:
@@ -2138,9 +2619,9 @@ class ConversationPanel(wx.Panel):
         if self._updating_draft_from_remote or self._chat_id is None:
             return
         val = self._input_ctrl.GetValue()
-        if val == "/" and self._bot_commands:
-            wx.CallAfter(self._show_command_menu)
-        elif val.startswith("@") and " " in val:
+        caret = self._input_ctrl.GetInsertionPoint()
+        self._update_inline_suggestions(val, caret)
+        if val.startswith("@") and " " in val:
             bot_part, query = val[1:].split(" ", 1)
             bot_part = bot_part.strip()
             if bot_part:
@@ -2167,20 +2648,270 @@ class ConversationPanel(wx.Panel):
             ),
         )
 
+    def _update_inline_suggestions(self, val: str, caret: int) -> None:
+        if self._chat_id is None:
+            self._hide_suggestions()
+            return
+        mention_tok = extract_mention_token(val, caret)
+        if mention_tok is not None:
+            start, end, query = mention_tok
+            self._suggestion_span = (start, end)
+            self._suggestion_mode = "mention"
+            local_items = self._seed_local_mention_candidates(self._chat_id, query)
+            if local_items:
+                self._show_suggestions("mention", local_items)
+            elif self._suggestions_list.IsShown():
+                self._hide_suggestions(keep_mode=True)
+            if self._mention_timer is not None and self._mention_timer.IsRunning():
+                self._mention_timer.Stop()
+            self._mention_seq += 1
+            seq = self._mention_seq
+            cid = self._chat_id
+            self._mention_timer = wx.CallLater(
+                120, self._trigger_mention_lookup, cid, query, seq
+            )
+            return
+
+        cmd_tok = extract_command_token(val, caret)
+        if cmd_tok is not None and self._bot_commands:
+            start, end, query = cmd_tok
+            q = query.lower()
+            items = []
+            for cmd, desc in self._bot_commands:
+                if q and not cmd.lower().startswith(q) and q not in desc.lower():
+                    continue
+                label = f"/{cmd} — {desc}" if desc else f"/{cmd}"
+                items.append(
+                    {
+                        "kind": "cmd",
+                        "name": f"/{cmd}",
+                        "username": "",
+                        "label": label,
+                        "insert_text": f"/{cmd} ",
+                        "needs_entity": False,
+                    }
+                )
+            self._suggestion_span = (start, end)
+            if items:
+                self._show_suggestions("cmd", items)
+            else:
+                self._hide_suggestions()
+            return
+
+        if self._mention_timer is not None and self._mention_timer.IsRunning():
+            self._mention_timer.Stop()
+        self._mention_seq += 1
+        self._hide_suggestions()
+
+    def _seed_local_mention_candidates(self, chat_id: int, query: str) -> list[dict[str, Any]]:
+        """Return immediate cached/loaded member candidates matching *query*."""
+        q = query.strip().lower()
+        my_id = int(getattr(self._client, "my_user_id", 0) or 0)
+        users = getattr(self._client, "users", {}) or {}
+        builder = getattr(ChatService, "build_mention_candidate", None)
+        merged: list[dict[str, Any]] = []
+        seen: set[int] = set()
+
+        for cand in self._member_cache.get(chat_id, ()):
+            uid = int(cand.get("user_id", 0))
+            if uid and uid not in seen and uid != my_id:
+                seen.add(uid)
+                merged.append(cand)
+
+        if builder is not None:
+            for msg in reversed(self._msg_list._model.messages[-120:]):
+                sender = msg.get("sender_id") or {}
+                if sender.get("@type") != "messageSenderUser":
+                    continue
+                uid = int(sender.get("user_id", 0))
+                if not uid or uid == my_id or uid in seen:
+                    continue
+                user = users.get(uid)
+                if not user:
+                    continue
+                cand = builder(user, uid)
+                if cand is not None:
+                    seen.add(uid)
+                    merged.append(cand)
+
+        if not q:
+            return merged[:25]
+        return [
+            c
+            for c in merged
+            if q in str(c.get("name", "")).lower() or q in str(c.get("username", "")).lower()
+        ][:25]
+
+    def _trigger_mention_lookup(self, chat_id: int, query: str, seq: int) -> None:
+        if not self or chat_id != self._chat_id or seq != self._mention_seq:
+            return
+        search_fn = getattr(self._chat_svc, "search_mention_candidates", None)
+        if not callable(search_fn):
+            return
+        self._run_async(self._fetch_mention_candidates(chat_id, query, seq, search_fn))
+
+    async def _fetch_mention_candidates(
+        self, chat_id: int, query: str, seq: int, search_fn: Callable[..., Any]
+    ) -> None:
+        try:
+            items = await search_fn(
+                chat_id, query, topic_id=self._message_thread_id, limit=25
+            )
+            wx.CallAfter(self._apply_mention_candidates, chat_id, query, seq, list(items or ()))
+        except Exception:
+            pass
+
+    def _apply_mention_candidates(
+        self, chat_id: int, query: str, seq: int, items: list[dict[str, Any]]
+    ) -> None:
+        if not self or chat_id != self._chat_id or seq != self._mention_seq:
+            return
+        if not query:
+            self._member_cache[chat_id] = items
+        elif items:
+            existing = {int(c.get("user_id", 0)): c for c in self._member_cache.get(chat_id, ())}
+            for cand in items:
+                uid = int(cand.get("user_id", 0))
+                if uid:
+                    existing[uid] = cand
+            self._member_cache[chat_id] = list(existing.values())
+
+        val = self._input_ctrl.GetValue()
+        caret = self._input_ctrl.GetInsertionPoint()
+        tok = extract_mention_token(val, caret)
+        if tok is None:
+            self._hide_suggestions()
+            return
+        self._suggestion_span = (tok[0], tok[1])
+        combined = list(items)
+        seen = {int(c.get("user_id", 0)) for c in combined}
+        for local in self._seed_local_mention_candidates(chat_id, tok[2]):
+            uid = int(local.get("user_id", 0))
+            if uid not in seen:
+                seen.add(uid)
+                combined.append(local)
+        if combined:
+            self._show_suggestions("mention", combined[:25])
+        else:
+            self._hide_suggestions()
+
+    def _show_suggestions(self, mode: str, items: list[dict[str, Any]]) -> None:
+        if not items:
+            self._hide_suggestions()
+            return
+        prev_selected_label = ""
+        cur_sel = self._suggestions_list.GetSelection()
+        if 0 <= cur_sel < len(self._suggestion_items):
+            prev_selected_label = str(self._suggestion_items[cur_sel].get("label", ""))
+
+        self._suggestion_mode = mode
+        self._suggestion_items = list(items)
+        labels = [str(it.get("label", "")) for it in self._suggestion_items]
+        a11y_name = "Mention suggestions" if mode == "mention" else "Command suggestions"
+        self._suggestions_list.SetName(a11y_name)
+        was_shown = self._suggestions_list.IsShown()
+        self._suggestions_list.Set(labels)
+        if prev_selected_label and prev_selected_label in labels:
+            self._suggestions_list.SetSelection(labels.index(prev_selected_label))
+        else:
+            self._suggestions_list.SetSelection(wx.NOT_FOUND)
+        if not was_shown:
+            self._suggestions_list.Show()
+            self.Layout()
+
+        announce_key = (mode, len(labels), labels[0])
+        if announce_key != self._last_suggestion_announce_key:
+            self._last_suggestion_announce_key = announce_key
+            noun = {"mention": "mention", "inline": "inline"}.get(mode, "command")
+            plural = "" if len(labels) == 1 else "s"
+            self._bus.publish_soon(
+                SpeechAnnounceRequested(
+                    f"{len(labels)} {noun} suggestion{plural}. Down arrow to choose.",
+                    False,
+                )
+            )
+
+    def _hide_suggestions(self, *, keep_mode: bool = False) -> None:
+        if not keep_mode:
+            self._suggestion_mode = ""
+        self._suggestion_items = []
+        self._last_suggestion_announce_key = None
+        self._suggestions_list.SetSelection(wx.NOT_FOUND)
+        if self._suggestions_list.IsShown():
+            self._suggestions_list.Hide()
+            self.Layout()
+
+    def _move_suggestion_selection(self, delta: int) -> None:
+        count = len(self._suggestion_items)
+        if count <= 0:
+            return
+        cur = self._suggestions_list.GetSelection()
+        if cur == wx.NOT_FOUND:
+            nxt = 0 if delta > 0 else count - 1
+        else:
+            nxt = max(0, min(count - 1, cur + delta))
+        self._suggestions_list.SetSelection(nxt)
+        self._suggestions_list.EnsureVisible(nxt)
+        label = str(self._suggestion_items[nxt].get("label", ""))
+        self._bus.publish_soon(
+            SpeechAnnounceRequested(f"{label}, {nxt + 1} of {count}", True)
+        )
+
+    def _accept_suggestion(self, index: int | None = None) -> bool:
+        if not self._suggestion_items:
+            return False
+        idx = self._suggestions_list.GetSelection() if index is None else index
+        if not (0 <= idx < len(self._suggestion_items)):
+            return False
+        item = self._suggestion_items[idx]
+        if item.get("kind") == "inline":
+            qid = int(item.get("query_id", 0))
+            rid = str(item.get("result_id", ""))
+            self._hide_suggestions()
+            self._send_inline_choice(qid, rid)
+            return
+        insert_text = str(item.get("insert_text", ""))
+        if not insert_text:
+            return False
+        val = self._input_ctrl.GetValue()
+        start, end = self._suggestion_span
+        start = max(0, min(start, len(val)))
+        end = max(start, min(end, len(val)))
+        new_val = val[:start] + insert_text + val[end:]
+        new_caret = start + len(insert_text)
+        if item.get("needs_entity") and item.get("user_id") and item.get("name"):
+            self._pending_mentions.append((int(item["user_id"]), str(item["name"])))
+        if self._mention_timer is not None and self._mention_timer.IsRunning():
+            self._mention_timer.Stop()
+        self._mention_seq += 1
+        self._hide_suggestions()
+        self._updating_draft_from_remote = True
+        try:
+            self._input_ctrl.SetValue(new_val)
+            self._input_ctrl.SetInsertionPoint(new_caret)
+        finally:
+            self._updating_draft_from_remote = False
+        self._sync_send_voice_button()
+        self._input_ctrl.SetFocus()
+        spoken = f"@{item['username']}" if item.get("username") else str(item.get("name", "")).strip()
+        self._bus.publish_soon(SpeechAnnounceRequested(f"Inserted {spoken}", True))
+        return True
+
+    def _on_suggestions_key(self, event: wx.KeyEvent) -> None:
+        code = event.GetKeyCode()
+        if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER, wx.WXK_TAB):
+            if self._accept_suggestion():
+                return
+        if code == wx.WXK_ESCAPE:
+            self._hide_suggestions()
+            self._input_ctrl.SetFocus()
+            return
+        event.Skip()
+
     def _show_command_menu(self) -> None:
         if not self._bot_commands or self._input_ctrl.GetValue() != "/":
             return
-        menu = wx.Menu()
-        for cmd, desc in self._bot_commands:
-            label = f"/{cmd} — {desc}" if desc else f"/{cmd}"
-            item = menu.Append(wx.ID_ANY, label)
-            self.Bind(
-                wx.EVT_MENU,
-                lambda _e, c=cmd: self._insert_bot_command(c),
-                item,
-            )
-        self._input_ctrl.PopupMenu(menu)
-        menu.Destroy()
+        self._update_inline_suggestions("/", 1)
 
     def _insert_bot_command(self, cmd: str) -> None:
         self._updating_draft_from_remote = True
@@ -2194,6 +2925,31 @@ class ConversationPanel(wx.Panel):
 
     def _on_input_key(self, event: wx.KeyEvent) -> None:
         code = event.GetKeyCode()
+        if self._suggestions_list.IsShown() and self._suggestion_items:
+            if code == wx.WXK_DOWN:
+                self._move_suggestion_selection(1)
+                return
+            if code == wx.WXK_UP:
+                self._move_suggestion_selection(-1)
+                return
+            if code == wx.WXK_ESCAPE:
+                self._hide_suggestions()
+                return
+            if (
+                code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER)
+                and not event.ShiftDown()
+                and self._suggestions_list.GetSelection() != wx.NOT_FOUND
+            ):
+                self._accept_suggestion()
+                return
+            if (
+                code == wx.WXK_TAB
+                and not event.ShiftDown()
+                and not event.ControlDown()
+                and self._suggestions_list.GetSelection() != wx.NOT_FOUND
+            ):
+                self._accept_suggestion()
+                return
         if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
             ctrl_required = bool(self._preferences and self._preferences.ctrl_enter)
             if event.ShiftDown() or (ctrl_required and not event.ControlDown()):
@@ -2202,6 +2958,9 @@ class ConversationPanel(wx.Panel):
                 self._on_send(event)
             return
         if code == wx.WXK_TAB and event.ShiftDown() and not event.ControlDown():
+            if self._suggestions_list.IsShown():
+                self._suggestions_list.SetFocus()
+                return
             if self._reply_kb_panel.IsShown():
                 kb_children = self._focusable(self._reply_kb_ctrls)
                 if kb_children:
@@ -2295,7 +3054,7 @@ class ConversationPanel(wx.Panel):
     def _retrieve_portal_file_transfer(key: str) -> list[str]:
         """Resolve an xdg-desktop-portal FileTransfer key via gdbus (no gi/GTK GType conflicts)."""
         cleaned = key.replace("\x00", "").strip()
-        if not cleaned:
+        if not cleaned or cleaned.startswith("-") or not re.fullmatch(r"[A-Za-z0-9._:/-]+", cleaned):
             return []
         try:
             proc = subprocess.run(
@@ -2525,22 +3284,28 @@ class ConversationPanel(wx.Panel):
             pass
 
     def _apply_inline_results(self, seq: int, qid: int, items: list[dict[str, Any]]) -> None:
-        if seq != self._inline_seq or not items or self._chat_id is None:
+        if not self or self.IsBeingDeleted() or seq != self._inline_seq or not items or self._chat_id is None:
             return
-        menu = wx.Menu()
-        for r in items[:15]:
+        suggestions: list[dict[str, Any]] = []
+        for r in items[:20]:
             title = r.get("title") or r.get("type") or r.get("@type", "Result")
             desc = r.get("description", "")
             label = f"{title} — {desc}" if desc else str(title)
             rid = str(r.get("id", ""))
-            item = menu.Append(wx.ID_ANY, label)
-            self.Bind(
-                wx.EVT_MENU,
-                lambda _e, r_id=rid, q_id=qid: self._send_inline_choice(q_id, r_id),
-                item,
-            )
-        self._input_ctrl.PopupMenu(menu)
-        menu.Destroy()
+            if rid:
+                suggestions.append(
+                    {
+                        "kind": "inline",
+                        "query_id": qid,
+                        "result_id": rid,
+                        "name": str(title),
+                        "label": label,
+                        "insert_text": "",
+                        "needs_entity": False,
+                    }
+                )
+        if suggestions:
+            self._show_suggestions("inline", suggestions)
 
     def _send_inline_choice(self, query_id: int, result_id: str) -> None:
         if self._chat_id is None or not result_id:
@@ -2607,7 +3372,9 @@ class ConversationPanel(wx.Panel):
 
     def _send_quick_text(self, text: str) -> None:
         if self._chat_id is not None and text:
-            self._run_async(self._msg_svc.send_text(self._chat_id, text))
+            self._run_async(
+                self._send_text_async(self._chat_id, text, 0, "", self._message_thread_id)
+            )
 
     def _on_start_bot(self, _event: wx.CommandEvent) -> None:
         if self._chat_id is not None and self._bot_user_id:
@@ -2669,9 +3436,11 @@ class ConversationPanel(wx.Panel):
             self._chat_svc,
             self._run_async,
             on_jump=self._jump_to_message_id,
+            client=self._client,
         )
         dlg.ShowModal()
         dlg.Destroy()
+        self._run_async(self._refresh_pinned_bar(self._chat_id))
 
     def _on_manage_group(self, _event: wx.CommandEvent) -> None:
         if self._chat_id is None:
@@ -2683,6 +3452,7 @@ class ConversationPanel(wx.Panel):
             self._chat_svc,
             self._run_async,
             on_left_chat=self._on_back,
+            on_updated=self._update_header,
         )
         dlg.ShowModal()
         dlg.Destroy()
@@ -2969,12 +3739,14 @@ class ConversationPanel(wx.Panel):
         content = msg.get("content", {})
         match content.get("@type"):
             case "messageVoiceNote":
-                return content.get("voice_note", {}).get("voice"), "voice.ogg"
+                return (content.get("voice_note") or {}).get("voice"), "voice.ogg"
+            case "messageVideoNote":
+                return (content.get("video_note") or {}).get("video"), "video_note.mp4"
             case "messageAudio":
-                a = content.get("audio", {})
+                a = content.get("audio") or {}
                 return a.get("audio"), a.get("file_name") or "audio.mp3"
             case "messageVideo":
-                v = content.get("video", {})
+                v = content.get("video") or {}
                 return v.get("video"), v.get("file_name") or "video.mp4"
             case _:
                 return None, ""
@@ -3040,7 +3812,7 @@ class ConversationPanel(wx.Panel):
             if m.get("@type") != "unread_separator":
                 f_obj, _ = self._extract_playable_file(m)
                 if f_obj is not None:
-                    self._msg_list.select_index(idx)
+                    self._msg_list.select_row(idx)
                     mid = int(m["id"])
                     title, artist, dur = self._extract_media_metadata(m)
                     self._run_async(
@@ -3202,7 +3974,7 @@ class ConversationPanel(wx.Panel):
             if self._edge_is_waiting(code):
                 return
         if code in (wx.WXK_MENU, wx.WXK_WINDOWS_MENU) or (code == wx.WXK_F10 and event.ShiftDown()):
-            self._on_msg_context_menu(None)
+            wx.CallAfter(self._on_msg_context_menu, None)
             return
         if code == wx.WXK_TAB and not event.ShiftDown() and not event.ControlDown():
             self._on_message_selected(self._msg_list.get_selected_raw_message())
@@ -3398,15 +4170,14 @@ class ConversationPanel(wx.Panel):
             return
         self._run_async(self._jump_to_most_recent(self._chat_id))
 
-    def _on_msg_context_menu(self, _event: wx.ContextMenuEvent) -> None:
+    def _on_msg_context_menu(self, _event: wx.ContextMenuEvent | None) -> None:
+        if not self or self.IsBeingDeleted():
+            return
         msg = self._msg_list.get_selected_message()
         if msg is None:
             return
         menu = self._build_message_menu(msg)
-        try:
-            self._msg_list.PopupMenu(menu)
-        finally:
-            menu.Destroy()
+        popup_menu_at(self._msg_list, menu)
 
     def _build_message_menu(self, msg: dict[str, Any]) -> wx.Menu:
         """Clean, flat Unigram-style per-message context menu."""
@@ -3439,6 +4210,19 @@ class ConversationPanel(wx.Panel):
         menu.Bind(wx.EVT_MENU, lambda _e: self._copy_selected(), m_copy)
         item = menu.Append(wx.ID_ANY, "Copy &link")
         menu.Bind(wx.EVT_MENU, lambda _e: self._copy_link_selected(), item)
+        msg_raw_text = (
+            str((msg.get("content") or {}).get("text", {}).get("text", "") or "")
+            + "\n"
+            + str((msg.get("content") or {}).get("caption", {}).get("text", "") or "")
+        )
+        invite_url = extract_invite_link(msg_raw_text)
+        if invite_url:
+            m_inv = menu.Append(wx.ID_ANY, "Copy &Invite Link")
+            menu.Bind(
+                wx.EVT_MENU,
+                lambda _e, u=invite_url: self._put_clipboard_and_announce(u, "Invite link copied"),
+                m_inv,
+            )
         m_fwd = menu.Append(wx.ID_ANY, "&Forward...")
         menu.Bind(wx.EVT_MENU, lambda _e: self._forward_selected(), m_fwd)
         menu.AppendSubMenu(self._build_reaction_menu(msg), "Re&act")
@@ -3516,6 +4300,14 @@ class ConversationPanel(wx.Panel):
         can_pin = bool(msg.get("can_be_pinned", True))
         chat = self._client.chats.get(self._chat_id or 0, {})
         ctype = chat.get("type", {})
+        if ctype.get("@type") == "chatTypeBasicGroup":
+            bg = self._client.basic_groups.get(int(ctype.get("basic_group_id", 0)), {})
+            bst = (bg.get("status") or {}).get("@type", "")
+            if bst == "chatMemberStatusCreator":
+                return can_pin
+            if bst == "chatMemberStatusAdministrator":
+                return can_pin and bool(((bg.get("status") or {}).get("rights") or {}).get("can_pin_messages", False))
+            return can_pin and bool((chat.get("permissions") or {}).get("can_pin_messages", False))
         if ctype.get("@type") != "chatTypeSupergroup":
             return can_pin
         sg = self._client.supergroups.get(int(ctype.get("supergroup_id", 0)), {})
@@ -3534,8 +4326,8 @@ class ConversationPanel(wx.Panel):
         self._reply_to_id = int(msg["id"])
         self._reply_quote = ""
         snippet = self._format_message(msg)[:80]
-        self._reply_banner.SetLabel(f"Replying to: {snippet} (Esc to cancel)")
-        self._reply_banner.Show()
+        self._reply_banner.SetLabel(f"Replying to: {snippet}")
+        self._reply_panel.Show()
         self._msg_label.SetLabel("&Reply:")
         self.Layout()
         self._input_ctrl.SetFocus()
@@ -3553,8 +4345,8 @@ class ConversationPanel(wx.Panel):
         if dlg.ShowModal() == wx.ID_OK and dlg.GetValue().strip():
             self._reply_to_id = int(msg["id"])
             self._reply_quote = dlg.GetValue().strip()
-            self._reply_banner.SetLabel(f"Quoting: {self._reply_quote[:80]} (Esc to cancel)")
-            self._reply_banner.Show()
+            self._reply_banner.SetLabel(f"Quoting: {self._reply_quote[:80]}")
+            self._reply_panel.Show()
             self._msg_label.SetLabel("&Reply:")
             self.Layout()
             self._input_ctrl.SetFocus()
@@ -3563,7 +4355,7 @@ class ConversationPanel(wx.Panel):
     def _cancel_reply(self) -> None:
         self._reply_to_id = 0
         self._reply_quote = ""
-        self._reply_banner.Hide()
+        self._reply_panel.Hide()
         self._msg_label.SetLabel("&Message:")
         self.Layout()
 
@@ -3624,15 +4416,13 @@ class ConversationPanel(wx.Panel):
             return
         if reply_chat_id in (0, self._chat_id):
             origin = self._msg_list.get_selected_message()
-            history = list(self.jump_history)
             if remember and origin and origin["id"] > 0 and origin["id"] != target_id:
-                history = [*history[-29:], origin["id"]]
-            self.open_chat(
-                self._chat_id,
-                message_thread_id=self._message_thread_id,
-                message_id=target_id,
-            )
-            self.jump_history = history
+                self.jump_history = [*self.jump_history[-29:], origin["id"]]
+            for idx, m in enumerate(self._msg_list._model.messages):
+                if m.get("@type") != "unread_separator" and int(m.get("id", 0)) == target_id:
+                    self._focus_message_row(idx)
+                    return
+            self._run_async(self._fetch_and_jump_to_message(self._chat_id, target_id))
             return
         wx.CallAfter(self._msg_list.SetFocus)
         self._run_async(self._fetch_and_announce_reply(reply_chat_id, target_id))
@@ -3770,7 +4560,7 @@ class ConversationPanel(wx.Panel):
             return
         path = f_obj.get("local", {}).get("path", "")
         if path and Path(path).is_file():
-            wx.LaunchDefaultApplication(path)
+            _safe_launch_local_file(self, path)
         else:
             self._download_selected()
 
@@ -3778,10 +4568,38 @@ class ConversationPanel(wx.Panel):
         msg = self._msg_list.get_selected_message()
         if msg is None or self._chat_id is None:
             return
+        if msg.get("can_be_edited") is False:
+            self._run_async(
+                self._bus.publish(SpeechAnnounceRequested("This message cannot be edited", True))
+            )
+            return
         current = msg.get("content", {}).get("text", {}).get("text", "")
-        new_text = wx.GetTextFromUser("Edit message:", "Edit Message", current, self)
+        with wx.TextEntryDialog(
+            self,
+            "Edit message:",
+            "Edit Message",
+            current,
+            style=wx.OK | wx.CANCEL | wx.TE_MULTILINE,
+        ) as dlg:
+            dlg.SetSize((460, 260))
+            if dlg.ShowModal() != wx.ID_OK:
+                return
+            new_text = dlg.GetValue()
         if new_text and new_text != current:
-            self._run_async(self._msg_svc.edit_message_text(self._chat_id, int(msg["id"]), new_text))
+            if _msg_utf16_len(normalize_message_newlines(new_text)) > 4096:
+                self._run_async(
+                    self._bus.publish(
+                        SpeechAnnounceRequested(
+                            "Edited message exceeds Telegram's 4,096 character limit.", True
+                        )
+                    )
+                )
+                return
+            self._run_async(
+                self._msg_svc.edit_message_text(
+                    self._chat_id, int(msg["id"]), normalize_message_newlines(new_text)
+                )
+            )
 
     def _copy_selected(self) -> None:
         msg = self._msg_list.get_selected_message()
@@ -3789,8 +4607,10 @@ class ConversationPanel(wx.Panel):
             return
         text = msg.get("content", {}).get("text", {}).get("text", "") or self._format_message(msg)
         if wx.TheClipboard.Open():
-            wx.TheClipboard.SetData(wx.TextDataObject(text))
-            wx.TheClipboard.Close()
+            try:
+                wx.TheClipboard.SetData(wx.TextDataObject(text))
+            finally:
+                wx.TheClipboard.Close()
             self._run_async(self._bus.publish(SpeechAnnounceRequested("Copied to clipboard", False)))
 
     def _copy_link_selected(self) -> None:
@@ -3822,8 +4642,10 @@ class ConversationPanel(wx.Panel):
 
     def _put_clipboard_and_announce(self, text: str, announcement: str) -> None:
         if text and wx.TheClipboard.Open():
-            wx.TheClipboard.SetData(wx.TextDataObject(text))
-            wx.TheClipboard.Close()
+            try:
+                wx.TheClipboard.SetData(wx.TextDataObject(text))
+            finally:
+                wx.TheClipboard.Close()
             self._run_async(self._bus.publish(SpeechAnnounceRequested(announcement, True)))
 
     def _forward_selected(self) -> None:
@@ -3892,8 +4714,26 @@ class ConversationPanel(wx.Panel):
 
     def _pin_selected(self) -> None:
         msg = self._msg_list.get_selected_message()
-        if msg is not None and self._chat_id is not None:
-            self._run_async(self._msg_svc.pin_message(self._chat_id, int(msg["id"])))
+        if msg is None or self._chat_id is None:
+            return
+        mid = int(msg["id"])
+        cid = self._chat_id
+        if msg.get("is_pinned"):
+            self._run_async(self._toggle_pin_async(cid, mid, pin=False))
+        else:
+            self._run_async(self._toggle_pin_async(cid, mid, pin=True))
+
+    async def _toggle_pin_async(self, chat_id: int, message_id: int, *, pin: bool) -> None:
+        try:
+            if pin:
+                await self._msg_svc.pin_message(chat_id, message_id)
+                await self._bus.publish(SpeechAnnounceRequested("Message pinned", False))
+            else:
+                await self._chat_svc.unpin_message(chat_id, message_id)
+                await self._bus.publish(SpeechAnnounceRequested("Message unpinned", False))
+            await self._refresh_pinned_bar(chat_id)
+        except Exception as exc:
+            await self._bus.publish(SpeechAnnounceRequested(f"Pin failed. {plain(exc)}", True))
 
     @staticmethod
     def _chosen_reactions(msg):
@@ -4045,10 +4885,7 @@ class ConversationPanel(wx.Panel):
         if self._chat_id is None:
             return
         menu = self._build_attach_menu()
-        try:
-            self._attach_btn.PopupMenu(menu)
-        finally:
-            menu.Destroy()
+        popup_menu_at(self._attach_btn, menu, from_button=True)
 
     def _pick_and_send_files(self) -> None:
         if self._chat_id is None:
@@ -4179,14 +5016,27 @@ class ConversationPanel(wx.Panel):
     def _on_create_poll(self, _event: wx.CommandEvent) -> None:
         if self._chat_id is None:
             return
-        dlg = CreatePollDialog(self, self._chat_id, self._msg_svc, self._run_async)
+        dlg = CreatePollDialog(
+            self,
+            self._chat_id,
+            self._msg_svc,
+            self._run_async,
+            message_thread_id=self._message_thread_id,
+        )
         dlg.ShowModal()
         dlg.Destroy()
 
     def _on_open_stickers(self, _event: wx.CommandEvent) -> None:
         if self._chat_id is None:
             return
-        dlg = StickerDialog(self, self._chat_id, self._msg_svc, self._run_async, self._reply_to_id)
+        dlg = StickerDialog(
+            self,
+            self._chat_id,
+            self._msg_svc,
+            self._run_async,
+            self._reply_to_id,
+            self._message_thread_id,
+        )
         dlg.ShowModal()
         dlg.Destroy()
 
@@ -4281,6 +5131,7 @@ class ConversationPanel(wx.Panel):
         if not self._audio_svc.is_recording:
             try:
                 self._audio_svc.start_recording()
+                self._recording_chat_id = self._chat_id
                 self._set_recording_ui(True)
                 self._run_async(
                     self._bus.publish(
@@ -4291,19 +5142,25 @@ class ConversationPanel(wx.Panel):
                     )
                 )
             except Exception as err:
+                self._recording_chat_id = None
                 self._run_async(
                     self._bus.publish(SpeechAnnounceRequested(f"Microphone error. {plain(err)}", True))
                 )
         else:
-            chat_id = self._chat_id
+            chat_id = self._recording_chat_id if self._recording_chat_id is not None else self._chat_id
+            self._recording_chat_id = None
             # Immediately restore composer UI and show optimistic voice message in list
             self._set_recording_ui(False)
-            temp_id = self._append_optimistic_message(
-                chat_id,
-                {
-                    "@type": "messageVoiceNote",
-                    "voice_note": {"duration": 0, "voice": {}},
-                },
+            temp_id = (
+                self._append_optimistic_message(
+                    chat_id,
+                    {
+                        "@type": "messageVoiceNote",
+                        "voice_note": {"duration": 0, "voice": {}},
+                    },
+                )
+                if chat_id == self._chat_id
+                else 0
             )
             self._run_async(self._finish_voice_recording(chat_id, temp_id))
 
@@ -4362,11 +5219,14 @@ class ConversationPanel(wx.Panel):
         reply_quote = self._reply_quote
         thread_id = self._message_thread_id
         chat_id = self._chat_id
+        pending_mentions = list(self._pending_mentions)
+        self._pending_mentions.clear()
+        self._hide_suggestions()
         self._cancel_reply()
         self._input_ctrl.Clear()
         self._sync_send_voice_button()
         temp_id = 0
-        if not when_online and not options.get("scheduling_state"):
+        if not when_online and not options.get("schedule_date"):
             temp_id = self._append_optimistic_message(
                 chat_id,
                 {"@type": "messageText", "text": {"text": text, "entities": []}},
@@ -4375,20 +5235,67 @@ class ConversationPanel(wx.Panel):
         if self._active_action.startswith("Message not sent"):
             self._active_action = ""
             self._update_header()
-        future = self._run_async(self._send_text_async(chat_id, text, reply_id, reply_quote, thread_id, when_online, **options))
+        future = self._run_async(
+            self._send_text_async(
+                chat_id,
+                text,
+                reply_id,
+                reply_quote,
+                thread_id,
+                when_online,
+                pending_mentions=pending_mentions,
+                **options,
+            )
+        )
         if future is not None:
-            future.add_done_callback(lambda f: wx.CallAfter(self._send_finished, f, chat_id, thread_id, text, when_online, temp_id))
+            future.add_done_callback(
+                lambda f: wx.CallAfter(
+                    self._send_finished,
+                    f,
+                    chat_id,
+                    thread_id,
+                    text,
+                    when_online,
+                    temp_id,
+                    reply_id,
+                    reply_quote,
+                    pending_mentions,
+                )
+            )
 
-    def _send_finished(self, future, cid, thread, text, online, temp_id=0):
-        if not self or future.cancelled():
+    def _send_finished(
+        self,
+        future,
+        cid,
+        thread,
+        text,
+        online,
+        temp_id=0,
+        reply_id=0,
+        reply_quote="",
+        pending_mentions=None,
+    ):
+        if not self or self.IsBeingDeleted() or future.cancelled():
             return
         error = future.exception()
         if error:
             if cid == self._chat_id:
                 self._remove_optimistic_message(temp_id)
+                restore_text = getattr(error, "unsent_text", None) or text
+                sent_some = getattr(error, "sent_count", 0) > 0
                 if thread == self._message_thread_id and not self._input_ctrl.GetValue():
-                    self._input_ctrl.SetValue(text)
+                    self._input_ctrl.SetValue(restore_text)
                     self._sync_send_voice_button()
+                    if reply_id and not sent_some:
+                        self._reply_to_id = reply_id
+                        self._reply_quote = reply_quote
+                        self._reply_banner.SetLabel(
+                            f"Quoting: {reply_quote[:80]}" if reply_quote else "Replying to message"
+                        )
+                        self._reply_panel.Show()
+                        self._msg_label.SetLabel("&Reply:")
+                    if pending_mentions:
+                        self._pending_mentions = list(pending_mentions)
                 self._show_send_error(error)
             return
         if online:
@@ -4411,6 +5318,85 @@ class ConversationPanel(wx.Panel):
             self._bus.publish(SpeechAnnounceRequested(f"Message not sent. {reason}", True))
         )
 
+    async def _send_chunk_with_split_fallback(
+        self,
+        chat_id: int,
+        chunk: str,
+        *,
+        reply_to_message_id: int,
+        reply_quote_text: str,
+        message_thread_id: int,
+        when_online: bool,
+        remaining_mentions: list[tuple[int, str]],
+        **options,
+    ) -> list[Any]:
+        """Send one chunk, parsing entities safely and recursively splitting on MESSAGE_TOO_LONG."""
+        send_text = chunk
+        entities: list[dict[str, Any]] | None = None
+        if any(tok in chunk for tok in ("**", "__", "`", "||", "~~", "[")):
+            try:
+                parsed = await self._msg_svc.parse_markdown_entities(chunk)
+                if parsed.get("text"):
+                    send_text = str(parsed["text"])
+                    entities = list(parsed.get("entities", ()))
+            except Exception:
+                pass
+        if _msg_utf16_len(send_text) > SAFE_MESSAGE_UTF16_UNITS:
+            sub_parts = split_telegram_message(chunk, max_units=max(256, SAFE_MESSAGE_UTF16_UNITS // 2))
+            if len(sub_parts) > 1:
+                results: list[Any] = []
+                for sub_idx, sub in enumerate(sub_parts):
+                    results.extend(
+                        await self._send_chunk_with_split_fallback(
+                            chat_id,
+                            sub,
+                            reply_to_message_id=reply_to_message_id if sub_idx == 0 else 0,
+                            reply_quote_text=reply_quote_text if sub_idx == 0 else "",
+                            message_thread_id=message_thread_id,
+                            when_online=when_online,
+                            remaining_mentions=remaining_mentions,
+                            **options,
+                        )
+                    )
+                return results
+        if remaining_mentions:
+            mention_entities = build_mention_entities(send_text, remaining_mentions)
+            if mention_entities:
+                entities = merge_text_entities(entities, mention_entities)
+        try:
+            res = await self._msg_svc.send_text(
+                chat_id,
+                send_text,
+                reply_to_message_id=reply_to_message_id,
+                reply_quote_text=reply_quote_text,
+                message_thread_id=message_thread_id,
+                entities=entities,
+                when_online=when_online,
+                **options,
+            )
+            return [res]
+        except Exception as exc:
+            if "MESSAGE_TOO_LONG" in str(exc).upper() and _msg_utf16_len(chunk) > 256:
+                half_limit = max(256, _msg_utf16_len(chunk) // 2)
+                sub_parts = split_telegram_message(chunk, max_units=half_limit)
+                if len(sub_parts) > 1:
+                    results = []
+                    for sub_idx, sub in enumerate(sub_parts):
+                        results.extend(
+                            await self._send_chunk_with_split_fallback(
+                                chat_id,
+                                sub,
+                                reply_to_message_id=reply_to_message_id if sub_idx == 0 else 0,
+                                reply_quote_text=reply_quote_text if sub_idx == 0 else "",
+                                message_thread_id=message_thread_id,
+                                when_online=when_online,
+                                remaining_mentions=remaining_mentions,
+                                **options,
+                            )
+                        )
+                    return results
+            raise
+
     async def _send_text_async(
         self,
         chat_id: int,
@@ -4419,37 +5405,37 @@ class ConversationPanel(wx.Panel):
         reply_quote: str,
         thread_id: int,
         when_online: bool = False,
+        *,
+        pending_mentions: list[tuple[int, str]] | None = None,
         **options,
     ) -> Any:
-        parts = split_telegram_message(text)
+        normalized = normalize_message_newlines(text)
+        parts = split_telegram_message(normalized, max_units=SAFE_MESSAGE_UTF16_UNITS)
         if not parts:
-            parts = [text]
+            parts = [normalized]
         first_result: Any = None
+        sent_count = 0
+        remaining_mentions = list(pending_mentions or ())
         for idx, part in enumerate(parts):
-            send_text = part
-            entities: list[dict[str, Any]] | None = None
-            if any(tok in part for tok in ("**", "__", "`", "||", "~~", "[")):
-                try:
-                    parsed = await self._msg_svc.parse_markdown_entities(part)
-                    if parsed.get("text"):
-                        send_text = str(parsed["text"])
-                        entities = list(parsed.get("entities", ()))
-                except Exception:
-                    pass
-            # After markdown stripping, a single part should normally fit; if it
-            # still exceeds Telegram's limit, let TDLib report MESSAGE_TOO_LONG clearly.
-            result = await self._msg_svc.send_text(
-                chat_id,
-                send_text,
-                reply_to_message_id=reply_id if idx == 0 else 0,
-                reply_quote_text=reply_quote if idx == 0 else "",
-                message_thread_id=thread_id,
-                entities=entities,
-                when_online=when_online,
-                **options,
-            )
-            if idx == 0:
-                first_result = result
+            try:
+                results = await self._send_chunk_with_split_fallback(
+                    chat_id,
+                    part,
+                    reply_to_message_id=reply_id if idx == 0 else 0,
+                    reply_quote_text=reply_quote if idx == 0 else "",
+                    message_thread_id=thread_id,
+                    when_online=when_online,
+                    remaining_mentions=remaining_mentions,
+                    **options,
+                )
+            except Exception as exc:
+                if sent_count > 0:
+                    setattr(exc, "sent_count", sent_count)
+                    setattr(exc, "unsent_text", "\n\n".join(parts[idx:]))
+                raise
+            if first_result is None and results:
+                first_result = results[0]
+            sent_count += len(results)
         return first_result
 
     def _on_open_profile(self, _event: wx.CommandEvent) -> None:
@@ -4478,8 +5464,11 @@ class ConversationPanel(wx.Panel):
             self._run_async(self._perform_search(self._chat_id, query))
 
     async def _perform_search(self, chat_id: int, query: str) -> None:
-        results = await self._msg_svc.search_chat_messages(chat_id, query)
-        wx.CallAfter(self._show_search_results, chat_id, results)
+        try:
+            results = await self._msg_svc.search_chat_messages(chat_id, query)
+            wx.CallAfter(self._show_search_results, chat_id, results)
+        except Exception as exc:
+            await self._bus.publish(SpeechAnnounceRequested(f"Search failed. {plain(exc)}", True))
 
     def _show_search_results(self, cid, results):
         if not self or cid != self._chat_id:

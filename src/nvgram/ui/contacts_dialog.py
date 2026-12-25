@@ -69,6 +69,7 @@ class ContactsDialog(wx.Dialog):
         add_btn = wx.Button(self, label="Add Contact...")
         del_btn = wx.Button(self, label="Remove")
         close_btn = wx.Button(self, wx.ID_CLOSE, "&Close")
+        self.SetEscapeId(wx.ID_CLOSE)
         btn_row.Add(open_btn, 0, wx.RIGHT, 6)
         btn_row.Add(add_btn, 0, wx.RIGHT, 6)
         btn_row.Add(del_btn, 0)
@@ -108,6 +109,8 @@ class ContactsDialog(wx.Dialog):
             pass
 
     def _set_contacts(self, users: list[dict[str, Any]]) -> None:
+        if not self or self.IsBeingDeleted():
+            return
         self._all_users = sorted(
             users,
             key=lambda u: f"{u.get('first_name', '')} {u.get('last_name', '')}".strip().lower(),
@@ -147,14 +150,23 @@ class ContactsDialog(wx.Dialog):
             self._run_async(self._open_private(uid))
 
     async def _open_private(self, user_id: int) -> None:
-        chat = await self._chat_svc.open_or_create_private_chat(user_id)
-        cid = int(chat.get("id", 0))
-        if cid:
-            wx.CallAfter(self._finish_open, cid)
+        try:
+            chat = await self._chat_svc.open_or_create_private_chat(user_id)
+            cid = int(chat.get("id", 0))
+            if cid:
+                wx.CallAfter(self._finish_open, cid)
+        except Exception as exc:
+            wx.CallAfter(self._show_error, f"Could not open chat: {exc}")
 
     def _finish_open(self, chat_id: int) -> None:
+        if not self or self.IsBeingDeleted():
+            return
         self.EndModal(wx.ID_OK)
         self._on_open_chat(chat_id)
+
+    def _show_error(self, message: str) -> None:
+        if self and not self.IsBeingDeleted():
+            wx.MessageBox(message, "Contacts", wx.OK | wx.ICON_ERROR, self)
 
     def _on_add(self, _event: wx.CommandEvent) -> None:
         dlg = wx.Dialog(self, title="Add Contact", size=(360, 220))
@@ -186,14 +198,31 @@ class ContactsDialog(wx.Dialog):
         dlg.Destroy()
 
     async def _add_and_reload(self, phone: str, fn: str, ln: str) -> None:
-        await self._chat_svc.add_contact(phone, fn, ln)
-        await self._load_contacts()
+        try:
+            await self._chat_svc.add_contact(phone, fn, ln)
+            await self._load_contacts()
+        except Exception as exc:
+            wx.CallAfter(self._show_error, f"Could not add contact: {exc}")
 
     def _on_delete(self, _event: wx.CommandEvent) -> None:
         uid = self._selected_user_id()
-        if uid is not None:
-            self._run_async(self._del_and_reload(uid))
+        if uid is None:
+            return
+        if (
+            wx.MessageBox(
+                "Remove this contact?",
+                "Remove Contact",
+                wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION,
+                self,
+            )
+            != wx.YES
+        ):
+            return
+        self._run_async(self._del_and_reload(uid))
 
     async def _del_and_reload(self, uid: int) -> None:
-        await self._chat_svc.remove_contacts([uid])
-        await self._load_contacts()
+        try:
+            await self._chat_svc.remove_contacts([uid])
+            await self._load_contacts()
+        except Exception as exc:
+            wx.CallAfter(self._show_error, f"Could not remove contact: {exc}")

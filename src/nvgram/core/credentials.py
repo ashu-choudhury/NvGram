@@ -53,9 +53,13 @@ class CredentialStore:
         return self.data_dir / "tdlib_files"
 
     def ensure_directories(self) -> None:
-        """Create required application data directories if missing."""
-        self.database_dir.mkdir(parents=True, exist_ok=True)
-        self.files_dir.mkdir(parents=True, exist_ok=True)
+        """Create required application data directories with owner-only permissions."""
+        for directory in (self.data_dir, self.database_dir, self.files_dir):
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                os.chmod(directory, 0o700)
+            except OSError:
+                pass
 
     # --- Native Vault Helpers (Zero GLib/libsecret on Linux) ---
 
@@ -98,7 +102,11 @@ class CredentialStore:
         return kdf.derive(machine_id + b":" + uid)
 
     def _encrypt_save(self, creds: ApiCredentials) -> None:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(self.data_dir, 0o700)
+        except OSError:
+            pass
         salt = os.urandom(16)
         nonce = os.urandom(12)
         key = self._derive_key(salt)

@@ -208,8 +208,12 @@ class LoginFrame(wx.Frame):
         self._apply_stage(event)
 
     def _on_auth_error(self, event: AuthErrorEvent) -> None:
+        if not self or self.IsBeingDeleted():
+            return
         self._status_label.SetLabel(f"Sign-in error. {plain(event.message)}")
         self._next_btn.Enable(True)
+        self.Layout()
+        self.Fit()
         self._run_async(self._bus.publish(SpeechAnnounceRequested(f"Sign-in error. {plain(event.message)}", True)))
 
     def _apply_stage(self, event: AuthStateChanged) -> None:
