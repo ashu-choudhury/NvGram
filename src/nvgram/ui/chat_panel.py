@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-import shutil
 import subprocess
 import tempfile
 import time
@@ -69,6 +68,7 @@ from nvgram.services.message_service import (
 )
 from nvgram.services.secret_chat_service import SecretChatService
 from nvgram.ui.bot_keyboard_dialog import BotKeyboardDialog
+from nvgram.ui.file_dialogs import copy_saved_file, prompt_open_files, prompt_save_file
 from nvgram.ui.forward_dialog import ForwardDialog, ForwardTarget
 from nvgram.ui.gif_dialog import GifDialog
 from nvgram.ui.group_manage_dialog import GroupManageDialog, PinnedMessagesDialog
@@ -5146,16 +5146,9 @@ class ConversationPanel(wx.Panel):
         f_obj, default_name = self._extract_downloadable_file(msg)
         if f_obj is None:
             return
-        dlg = wx.FileDialog(
-            self,
-            "Save File As",
-            defaultFile=default_name,
-            style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT,
-        )
-        if dlg.ShowModal() == wx.ID_OK:
-            dest = dlg.GetPath()
+        dest = prompt_save_file(self, "Save File As", default_file=default_name)
+        if dest:
             self._run_async(self._download_and_save(int(f_obj["id"]), dest))
-        dlg.Destroy()
 
     async def _download_and_save(self, file_id: int, dest_path: str) -> None:
         try:
@@ -5168,7 +5161,7 @@ class ConversationPanel(wx.Panel):
             await self._bus.publish(SpeechAnnounceRequested("Download incomplete. File was not saved.", True))
             return
         try:
-            await asyncio.to_thread(shutil.copy2, src, dest_path)
+            await asyncio.to_thread(copy_saved_file, src, dest_path)
         except OSError as exc:
             await self._bus.publish(SpeechAnnounceRequested(f"Could not save file. {plain(exc)}", True))
             return
@@ -5266,16 +5259,7 @@ class ConversationPanel(wx.Panel):
     def _pick_and_send_files(self) -> None:
         if self._chat_id is None:
             return
-        dlg = wx.FileDialog(
-            self,
-            "Attach File(s) to Send",
-            style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST | wx.FD_MULTIPLE,
-        )
-        if dlg.ShowModal() != wx.ID_OK:
-            dlg.Destroy()
-            return
-        paths = dlg.GetPaths()
-        dlg.Destroy()
+        paths = prompt_open_files(self, "Attach File(s) to Send", multiple=True)
         if not paths:
             return
         caption = self._prompt_attachment_caption(paths, "Attachment Caption")

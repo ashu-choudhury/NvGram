@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import shutil
+import asyncio
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -14,6 +14,7 @@ from nvgram.core.event_bus import EventBus
 from nvgram.core.events import FileDownloadProgress, SpeechAnnounceRequested
 from nvgram.services.chat_service import ChatService
 from nvgram.services.client_service import ClientService, format_user_status
+from nvgram.ui.file_dialogs import copy_saved_file, prompt_save_file
 from nvgram.ui.message_formatting import format_message_preview
 from nvgram.ui.group_manage_dialog import GroupManageDialog
 from nvgram.ui.menu_utils import extract_invite_link, popup_menu_at
@@ -476,23 +477,26 @@ class _MediaTabPanel(wx.Panel):
         f_obj, default_name = self._extract_file(self._messages[idx])
         if f_obj is None:
             return
-        dlg = wx.FileDialog(
-            self,
-            "Save File As",
-            defaultFile=default_name,
-            style=wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT,
-        )
-        if dlg.ShowModal() == wx.ID_OK:
-            dest = dlg.GetPath()
+        dest = prompt_save_file(self, "Save File As", default_file=default_name)
+        if dest:
             self._run_async(self._download_and_save(int(f_obj["id"]), dest))
-        dlg.Destroy()
 
     async def _download_and_save(self, file_id: int, dest_path: str) -> None:
-        downloaded = await self._msg_svc.download_file(file_id)
+        try:
+            downloaded = await self._msg_svc.download_file(file_id)
+        except Exception as exc:
+            await self._bus.publish(SpeechAnnounceRequested(f"Download failed. {plain(exc)}", True))
+            return
         src = downloaded.get("local", {}).get("path", "")
-        if src and Path(src).is_file():
-            shutil.copy2(src, dest_path)
-            await self._bus.publish(SpeechAnnounceRequested("File saved", False))
+        if not downloaded.get("local", {}).get("is_downloading_completed") or not src or not Path(src).is_file():
+            await self._bus.publish(SpeechAnnounceRequested("Download incomplete. File was not saved.", True))
+            return
+        try:
+            await asyncio.to_thread(copy_saved_file, src, dest_path)
+        except OSError as exc:
+            await self._bus.publish(SpeechAnnounceRequested(f"Could not save file. {plain(exc)}", True))
+            return
+        await self._bus.publish(SpeechAnnounceRequested("File saved", False))
 
     def _delete_local_selected(self) -> None:
         idx = self._list.selected_index()
